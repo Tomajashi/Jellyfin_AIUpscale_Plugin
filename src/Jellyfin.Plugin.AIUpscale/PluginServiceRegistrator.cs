@@ -1,3 +1,4 @@
+using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
 using Jellyfin.Plugin.AIUpscale.MediaSources;
@@ -12,7 +13,7 @@ namespace Jellyfin.Plugin.AIUpscale;
 
 /// <summary>
 /// Registers plugin services, worker HTTP client, SQLite job store, queue manager,
-/// media source provider, and hosted startup hooks with Jellyfin DI.
+/// content classification, media source provider, and hosted startup hooks with Jellyfin DI.
 /// </summary>
 public class PluginServiceRegistrator : IPluginServiceRegistrator
 {
@@ -26,6 +27,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         serviceCollection.AddHttpClient(WorkerHttpClientName);
         serviceCollection.AddSingleton<IWorkerClient, WorkerClient>();
+        serviceCollection.AddSingleton<ContentClassifier>();
+        serviceCollection.AddSingleton<ModelRecommender>();
         serviceCollection.AddSingleton(sp =>
         {
             IApplicationPaths paths = sp.GetRequiredService<IApplicationPaths>();

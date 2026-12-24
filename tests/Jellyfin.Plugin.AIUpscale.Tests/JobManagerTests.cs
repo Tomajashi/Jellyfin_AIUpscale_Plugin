@@ -82,6 +82,9 @@ public class JobManagerTests : IDisposable
 
         public Task<bool> CancelBatchJobAsync(string jobId, bool deleteCache = false, CancellationToken ct = default)
             => Task.FromResult(Jobs.Remove(jobId));
+
+        public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(string videoPath, int numSamples = 8, CancellationToken ct = default)
+            => Task.FromResult(new WorkerVisualClassificationResult { Classification = "uncertain", AnimationProbability = 0.5 });
     }
 
     [Fact]

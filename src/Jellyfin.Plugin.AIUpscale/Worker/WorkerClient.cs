@@ -293,4 +293,16 @@ public sealed class WorkerClient : IWorkerClient
         await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
         return true;
     }
+
+    /// <inheritdoc />
+    public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(
+        string videoPath,
+        int numSamples = 8,
+        CancellationToken cancellationToken = default)
+        => SendAndReadJsonAsync<WorkerVisualClassificationResult>(
+            HttpMethod.Post,
+            "classify/visual",
+            new { video_path = videoPath, num_samples = numSamples },
+            timeout: TimeSpan.FromSeconds(45),
+            cancellationToken: cancellationToken);
 }

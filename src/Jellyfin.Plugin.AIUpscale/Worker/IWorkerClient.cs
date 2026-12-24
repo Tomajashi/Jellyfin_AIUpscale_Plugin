@@ -56,4 +56,9 @@ public interface IWorkerClient
         string jobId,
         bool deleteCache = false,
         CancellationToken cancellationToken = default);
+
+    Task<WorkerVisualClassificationResult> ClassifyVisualAsync(
+        string videoPath,
+        int numSamples = 8,
+        CancellationToken cancellationToken = default);
 }

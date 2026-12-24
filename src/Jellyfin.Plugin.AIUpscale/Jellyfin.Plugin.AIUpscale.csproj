@@ -28,6 +28,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\configPage.js" />
+    <EmbeddedResource Include="Detection\StudioList.json" />
   </ItemGroup>
 
 </Project>
