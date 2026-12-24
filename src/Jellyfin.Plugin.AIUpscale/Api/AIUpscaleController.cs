@@ -4,6 +4,7 @@ using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
+using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Worker;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -26,6 +27,7 @@ public class AIUpscaleController : ControllerBase
 {
     private readonly IWorkerClient _worker;
     private readonly JobManager _jobManager;
+    private readonly RealtimeSessionManager _sessionManager;
     private readonly ContentClassifier _classifier;
     private readonly ModelRecommender _recommender;
     private readonly ILibraryManager _libraryManager;
@@ -37,6 +39,7 @@ public class AIUpscaleController : ControllerBase
     public AIUpscaleController(
         IWorkerClient worker,
         JobManager jobManager,
+        RealtimeSessionManager sessionManager,
         ContentClassifier classifier,
         ModelRecommender recommender,
         ILibraryManager libraryManager,
@@ -44,6 +47,7 @@ public class AIUpscaleController : ControllerBase
     {
         _worker = worker;
         _jobManager = jobManager;
+        _sessionManager = sessionManager;
         _classifier = classifier;
         _recommender = recommender;
         _libraryManager = libraryManager;
@@ -389,6 +393,113 @@ public class AIUpscaleController : ControllerBase
         return Ok(result);
     }
 
+    /// <summary>
+    /// Starts a real-time AI upscaling HLS session tailored to the client's screen resolution.
+    /// </summary>
+    [HttpPost("Sessions")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    public async Task<ActionResult<RealtimeSessionRecord>> StartRealtimeSession(
+        [FromBody] StartRealtimeUpscaleRequest request,
+        CancellationToken cancellationToken)
+    {
+        BaseItem? item = _libraryManager.GetItemById(request.ItemId);
+        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        {
+            return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
+        }
+
+        (Guid userId, _) = GetCallerIdentity();
+        try
+        {
+            RealtimeSessionRecord session = await _sessionManager.StartSessionAsync(
+                item.Id,
+                item.Path,
+                userId,
+                ContentMetadataSnapshot.FromBaseItem(item),
+                ExtractSourceMetrics(item),
+                request,
+                cancellationToken).ConfigureAwait(false);
+            return Created(session.PlaylistUrl, session);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { error = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Lists active real-time AI upscaling sessions.
+    /// </summary>
+    [HttpGet("Sessions")]
+    [Authorize]
+    public ActionResult<IReadOnlyList<RealtimeSessionRecord>> GetRealtimeSessions()
+        => Ok(_sessionManager.GetActiveSessions());
+
+    /// <summary>
+    /// Seeks an active real-time AI upscaling session to a new timestamp.
+    /// </summary>
+    [HttpPost("Sessions/{sessionId}/Seek")]
+    [Authorize]
+    public async Task<ActionResult<RealtimeSessionRecord>> SeekRealtimeSession(
+        [FromRoute] string sessionId,
+        [FromBody] SeekRealtimeRequest request,
+        CancellationToken cancellationToken)
+    {
+        double posSeconds = request.PositionSeconds
+            ?? (request.PositionTicks.HasValue ? request.PositionTicks.Value / (double)TimeSpan.TicksPerSecond : 0.0);
+
+        RealtimeSessionRecord? updated = await _sessionManager
+            .SeekSessionAsync(sessionId, posSeconds, cancellationToken)
+            .ConfigureAwait(false);
+        return updated is null ? NotFound() : Ok(updated);
+    }
+
+    /// <summary>
+    /// Stops an active real-time AI upscaling session and frees worker GPU resources.
+    /// </summary>
+    [HttpDelete("Sessions/{sessionId}")]
+    [Authorize]
+    public async Task<IActionResult> StopRealtimeSession(
+        [FromRoute] string sessionId,
+        CancellationToken cancellationToken)
+    {
+        bool stopped = await _sessionManager.StopSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return stopped ? Ok(new { sessionId, stopped = true }) : NotFound();
+    }
+
+    /// <summary>
+    /// Proxies HLS playlists (.m3u8) and fMP4 media segments (init.mp4 / .m4s) from the Docker worker
+    /// so Jellyfin clients stay authenticated through Jellyfin and never connect directly to port 7865.
+    /// </summary>
+    [HttpGet("Stream/{sessionId}/{file}")]
+    [Authorize]
+    public async Task<IActionResult> ProxyRealtimeStream(
+        [FromRoute] string sessionId,
+        [FromRoute] string file,
+        CancellationToken cancellationToken)
+    {
+        WorkerStreamAsset? asset = await _sessionManager
+            .GetStreamAssetAsync(sessionId, file, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (asset is null)
+        {
+            return NotFound();
+        }
+
+        Response.Headers.CacheControl = file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
+            ? "no-store"
+            : "private, max-age=60";
+        return File(asset.Content, asset.ContentType);
+    }
+
     private async Task<ModelRecommendationResult> RecommendForItemAsync(
         BaseItem item,
         UpscaleMode mode,
@@ -490,4 +601,14 @@ public sealed class PluginStatusDto
     public string? TensorRtVersion { get; set; }
 
     public string? WorkerError { get; set; }
+}
+
+/// <summary>
+/// Seek payload accepted by <c>POST /AIUpscale/Sessions/{sessionId}/Seek</c>.
+/// </summary>
+public sealed class SeekRealtimeRequest
+{
+    public double? PositionSeconds { get; set; }
+
+    public long? PositionTicks { get; set; }
 }

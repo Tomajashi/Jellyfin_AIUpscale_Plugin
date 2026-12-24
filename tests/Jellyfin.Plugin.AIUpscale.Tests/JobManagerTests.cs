@@ -85,6 +85,18 @@ public class JobManagerTests : IDisposable
 
         public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(string videoPath, int numSamples = 8, CancellationToken ct = default)
             => Task.FromResult(new WorkerVisualClassificationResult { Classification = "uncertain", AnimationProbability = 0.5 });
+
+        public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(WorkerStartSessionRequest request, CancellationToken ct = default)
+            => Task.FromResult(new WorkerRealtimeSessionInfo { SessionId = "rt-1", ModelId = request.ModelId, OutputWidth = request.TargetWidth ?? 1920, OutputHeight = request.TargetHeight, State = "streaming" });
+
+        public Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(string sessionId, double positionSeconds, CancellationToken ct = default)
+            => Task.FromResult<WorkerRealtimeSessionInfo?>(new WorkerRealtimeSessionInfo { SessionId = sessionId, StartSeconds = positionSeconds, State = "streaming" });
+
+        public Task<bool> StopRealtimeSessionAsync(string sessionId, CancellationToken ct = default)
+            => Task.FromResult(true);
+
+        public Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(string sessionId, string filename, CancellationToken ct = default)
+            => Task.FromResult<WorkerStreamAsset?>(null);
     }
 
     [Fact]

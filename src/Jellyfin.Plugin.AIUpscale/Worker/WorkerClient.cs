@@ -305,4 +305,83 @@ public sealed class WorkerClient : IWorkerClient
             new { video_path = videoPath, num_samples = numSamples },
             timeout: TimeSpan.FromSeconds(45),
             cancellationToken: cancellationToken);
+
+    /// <inheritdoc />
+    public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
+        WorkerStartSessionRequest request,
+        CancellationToken cancellationToken = default)
+        => SendAndReadJsonAsync<WorkerRealtimeSessionInfo>(
+            HttpMethod.Post,
+            "sessions",
+            request,
+            timeout: TimeSpan.FromSeconds(45),
+            cancellationToken: cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(
+        string sessionId,
+        double positionSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        using HttpClient client = CreateClient(TimeSpan.FromSeconds(45));
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Post,
+            $"sessions/{Uri.EscapeDataString(sessionId)}/seek",
+            new { position_seconds = positionSeconds });
+        using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+        return await res.Content
+            .ReadFromJsonAsync<WorkerRealtimeSessionInfo>(JsonOptions, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> StopRealtimeSessionAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        using HttpClient client = CreateClient();
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Delete,
+            $"sessions/{Uri.EscapeDataString(sessionId)}");
+        using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(
+        string sessionId,
+        string filename,
+        CancellationToken cancellationToken = default)
+    {
+        using HttpClient client = CreateClient(TimeSpan.FromSeconds(20));
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Get,
+            $"sessions/{Uri.EscapeDataString(sessionId)}/{Uri.EscapeDataString(filename)}");
+        using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+        byte[] bytes = await res.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        string contentType = res.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+        return new WorkerStreamAsset
+        {
+            Content = bytes,
+            ContentType = contentType
+        };
+    }
 }
