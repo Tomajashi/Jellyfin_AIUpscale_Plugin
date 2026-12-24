@@ -264,18 +264,23 @@ export default function (view) {
           );
         }
 
+        const injectionActive = Boolean(status.MiddlewareInjectionActive || status.FileTransformationRegistered);
         if (injBanner) {
           injBanner.classList.remove('aiu-status-ok', 'aiu-status-info');
-          injBanner.classList.add(status.FileTransformationRegistered ? 'aiu-status-ok' : 'aiu-status-info');
+          injBanner.classList.add(injectionActive ? 'aiu-status-ok' : 'aiu-status-info');
         }
         if (injText) {
-          injText.textContent = status.FileTransformationRegistered
-            ? 'Web player injection: active via File Transformation plugin.'
-            : 'Web player injection: File Transformation plugin not installed (native Version selector remains active).';
+          if (status.MiddlewareInjectionActive) {
+            injText.textContent = 'Web & Media Player OSD button: active automatically (built-in injection middleware).';
+          } else if (status.FileTransformationRegistered) {
+            injText.textContent = 'Web & Media Player OSD button: active via File Transformation plugin.';
+          } else {
+            injText.textContent = 'Web player injection: automatic middleware inactive (native Version selector remains active).';
+          }
         }
         const snippetBox = view.querySelector('#ManualSnippetContainer');
         if (snippetBox) {
-          snippetBox.style.display = status.FileTransformationRegistered ? 'none' : 'block';
+          snippetBox.style.display = injectionActive ? 'none' : 'block';
         }
       })
       .catch((err) => {

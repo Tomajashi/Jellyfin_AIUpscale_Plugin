@@ -16,15 +16,21 @@ public class WebAssetsTests
         Assert.Contains("javascript", js!.Value.ContentType, StringComparison.OrdinalIgnoreCase);
         string jsText = Encoding.UTF8.GetString(js.Value.Content);
         Assert.Contains("AIUpscale/Sessions", jsText);
+        Assert.Contains("AIUpscale/Playback/Current", jsText);
+        Assert.Contains("AIUpscale/Playback/Switch", jsText);
+        Assert.Contains("AIUpscale/Playback/Restore", jsText);
         Assert.Contains("AIUpscale/Recommend/", jsText);
         Assert.Contains("AIUpscale/Jobs", jsText);
         Assert.Contains("aiupscale-osd-toggle", jsText);
+        Assert.Contains("aiupscale-rt-popover", jsText);
+        Assert.Contains("btnVideoOsdSettings", jsText);
 
         (byte[] Content, string ContentType)? css = WebAssetProvider.ReadEmbeddedAsset("aiupscale.css");
         Assert.NotNull(css);
         Assert.Contains("css", css!.Value.ContentType, StringComparison.OrdinalIgnoreCase);
         string cssText = Encoding.UTF8.GetString(css.Value.Content);
         Assert.Contains(".aiu-osd-btn", cssText);
+        Assert.Contains(".aiu-rt-popover", cssText);
         Assert.Contains(".aiu-modal", cssText);
     }
 

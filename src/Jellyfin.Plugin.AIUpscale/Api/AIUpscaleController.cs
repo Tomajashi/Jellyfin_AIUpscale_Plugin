@@ -5,12 +5,16 @@ using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
 using Jellyfin.Plugin.AIUpscale.Library;
+using Jellyfin.Plugin.AIUpscale.MediaSources;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Web;
 using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -34,6 +38,8 @@ public class AIUpscaleController : ControllerBase
     private readonly ModelRecommender _recommender;
     private readonly MediaScanner _mediaScanner;
     private readonly ILibraryManager _libraryManager;
+    private readonly ISessionManager _jellyfinSessions;
+    private readonly IServerApplicationHost _appHost;
     private readonly ILogger<AIUpscaleController> _logger;
 
     /// <summary>
@@ -47,6 +53,8 @@ public class AIUpscaleController : ControllerBase
         ModelRecommender recommender,
         MediaScanner mediaScanner,
         ILibraryManager libraryManager,
+        ISessionManager jellyfinSessions,
+        IServerApplicationHost appHost,
         ILogger<AIUpscaleController> logger)
     {
         _worker = worker;
@@ -56,6 +64,8 @@ public class AIUpscaleController : ControllerBase
         _recommender = recommender;
         _mediaScanner = mediaScanner;
         _libraryManager = libraryManager;
+        _jellyfinSessions = jellyfinSessions;
+        _appHost = appHost;
         _logger = logger;
     }
 
@@ -73,7 +83,8 @@ public class AIUpscaleController : ControllerBase
             PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.1.0.0",
             WorkerUrl = config.WorkerUrl,
             RealtimeEnabled = config.RealtimeEnabled,
-            FileTransformationRegistered = FileTransformationRegistration.IsRegistered
+            FileTransformationRegistered = FileTransformationRegistration.IsRegistered,
+            MiddlewareInjectionActive = WebClientInjectionStartupFilter.IsActive
         };
 
         try
@@ -677,16 +688,256 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
+    /// Returns the caller's active playback state (works on both Jellyfin Web and Jellyfin Media Player / mpv,
+    /// including for non-admin users who cannot list all server sessions).
+    /// </summary>
+    [HttpGet("Playback/Current")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<CurrentPlaybackStateDto> GetCurrentPlayback([FromQuery] string? deviceId = null)
+    {
+        (Guid userId, _) = GetCallerIdentity();
+        SessionInfo? session = FindCallerPlaybackSession(userId, deviceId);
+        if (session?.NowPlayingItem is null)
+        {
+            return Ok(new CurrentPlaybackStateDto { HasActivePlayback = false });
+        }
+
+        Guid itemId = session.NowPlayingItem.Id;
+        string? mediaSourceId = session.PlayState?.MediaSourceId;
+        RealtimeSessionRecord? activeRt = _sessionManager.GetActiveSessionForItem(itemId, userId);
+
+        bool isAiActive = (!string.IsNullOrWhiteSpace(mediaSourceId) &&
+            mediaSourceId.StartsWith(UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
+            || activeRt is not null;
+
+        if (!string.IsNullOrWhiteSpace(mediaSourceId) && !isAiActive)
+        {
+            _sessionManager.RememberOriginalMediaSource(userId, itemId, mediaSourceId);
+        }
+
+        BaseItem? libraryItem = _libraryManager.GetItemById(itemId);
+        SourceVideoMetrics metrics = libraryItem is not null
+            ? ExtractSourceMetrics(libraryItem)
+            : new SourceVideoMetrics
+            {
+                Width = session.NowPlayingItem.Width ?? 0,
+                Height = session.NowPlayingItem.Height ?? 0
+            };
+
+        return Ok(new CurrentPlaybackStateDto
+        {
+            HasActivePlayback = true,
+            JellyfinSessionId = session.Id,
+            Client = session.Client,
+            DeviceName = session.DeviceName,
+            SupportsRemoteControl = session.SupportsRemoteControl,
+            ItemId = itemId,
+            ItemName = session.NowPlayingItem.Name ?? libraryItem?.Name ?? string.Empty,
+            SourceWidth = metrics.Width,
+            SourceHeight = metrics.Height,
+            PositionTicks = session.PlayState?.PositionTicks ?? 0,
+            IsPaused = session.PlayState?.IsPaused ?? false,
+            MediaSourceId = mediaSourceId,
+            AudioStreamIndex = session.PlayState?.AudioStreamIndex,
+            SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
+            IsAiUpscaleActive = isAiActive,
+            ActiveRealtimeSession = activeRt,
+            OriginalMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId)
+        });
+    }
+
+    /// <summary>
+    /// Stages user-chosen real-time upscaling options and seamlessly switches the active player
+    /// (Jellyfin Media Player / mpv or Jellyfin Web) to the real-time AI upscale stream at the current timestamp.
+    /// </summary>
+    [HttpPost("Playback/Switch")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<SwitchPlaybackResultDto>> SwitchRealtimePlayback(
+        [FromBody] SwitchRealtimePlaybackRequest request,
+        CancellationToken cancellationToken)
+    {
+        (Guid userId, _) = GetCallerIdentity();
+        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId);
+
+        Guid itemId = request.ItemId != Guid.Empty
+            ? request.ItemId
+            : (session?.NowPlayingItem?.Id ?? Guid.Empty);
+        if (itemId == Guid.Empty)
+        {
+            return NotFound(new { error = "No active playback item found for this client." });
+        }
+
+        BaseItem? item = _libraryManager.GetItemById(itemId);
+        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        {
+            return NotFound(new { error = $"Library item {itemId} not found or has no media path." });
+        }
+
+        string? currentMediaSourceId = session?.PlayState?.MediaSourceId;
+        if (!string.IsNullOrWhiteSpace(currentMediaSourceId) &&
+            !currentMediaSourceId.StartsWith(UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            _sessionManager.RememberOriginalMediaSource(userId, itemId, currentMediaSourceId);
+        }
+
+        long positionTicks = request.PositionTicks is > 0
+            ? request.PositionTicks.Value
+            : (session?.PlayState?.PositionTicks ?? 0);
+
+        string publicBaseUrl = ResolvePublicBaseUrl();
+
+        _sessionManager.SetPendingPlaybackOptions(new PendingRealtimePlaybackOptions
+        {
+            UserId = userId,
+            ItemId = itemId,
+            PositionTicks = positionTicks,
+            TargetWidth = request.TargetWidth,
+            TargetHeight = request.TargetHeight,
+            ModelId = request.ModelId,
+            Codec = request.Codec,
+            Precision = request.Precision,
+            PublicBaseUrl = publicBaseUrl
+        });
+
+        string aiMediaSourceId = $"{UpscaleMediaSourceProvider.MediaSourceIdPrefix}{itemId:N}";
+        bool switchedViaSession = false;
+
+        if (session is not null)
+        {
+            try
+            {
+                await _jellyfinSessions.SendPlayCommand(
+                    session.Id,
+                    session.Id,
+                    new PlayRequest
+                    {
+                        PlayCommand = PlayCommand.PlayNow,
+                        ItemIds = [itemId],
+                        MediaSourceId = aiMediaSourceId,
+                        StartPositionTicks = positionTicks,
+                        AudioStreamIndex = session.PlayState?.AudioStreamIndex,
+                        SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
+                        ControllingUserId = userId
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                switchedViaSession = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "SendPlayCommand failed for session {SessionId}; returning media source info for client fallback.", session.Id);
+            }
+        }
+
+        return Ok(new SwitchPlaybackResultDto
+        {
+            SwitchedViaSession = switchedViaSession,
+            JellyfinSessionId = session?.Id,
+            Client = session?.Client,
+            ItemId = itemId,
+            MediaSourceId = aiMediaSourceId,
+            PositionTicks = positionTicks,
+            TargetWidth = request.TargetWidth,
+            TargetHeight = request.TargetHeight,
+            ModelId = string.IsNullOrWhiteSpace(request.ModelId) ? "auto" : request.ModelId,
+            Codec = request.Codec,
+            Precision = request.Precision
+        });
+    }
+
+    /// <summary>
+    /// Stops active real-time AI upscaling for the playing item and restores the original media stream
+    /// at the current timestamp on both Jellyfin Media Player (mpv) and Jellyfin Web.
+    /// </summary>
+    [HttpPost("Playback/Restore")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<IActionResult> RestoreOriginalPlayback(
+        [FromBody] RestorePlaybackRequest request,
+        CancellationToken cancellationToken)
+    {
+        (Guid userId, _) = GetCallerIdentity();
+        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId);
+
+        Guid itemId = request.ItemId != Guid.Empty
+            ? request.ItemId
+            : (session?.NowPlayingItem?.Id ?? Guid.Empty);
+
+        long positionTicks = request.PositionTicks is > 0
+            ? request.PositionTicks.Value
+            : (session?.PlayState?.PositionTicks ?? 0);
+
+        if (itemId != Guid.Empty)
+        {
+            await _sessionManager
+                .StopSessionsForItemAsync(itemId, userId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        string? originalMediaSourceId = itemId != Guid.Empty
+            ? _sessionManager.GetOriginalMediaSource(userId, itemId)
+            : null;
+
+        bool restoredViaSession = false;
+        if (session is not null && itemId != Guid.Empty)
+        {
+            try
+            {
+                await _jellyfinSessions.SendPlayCommand(
+                    session.Id,
+                    session.Id,
+                    new PlayRequest
+                    {
+                        PlayCommand = PlayCommand.PlayNow,
+                        ItemIds = [itemId],
+                        MediaSourceId = originalMediaSourceId,
+                        StartPositionTicks = positionTicks,
+                        AudioStreamIndex = session.PlayState?.AudioStreamIndex,
+                        SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
+                        ControllingUserId = userId
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                restoredViaSession = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Restore SendPlayCommand failed for session {SessionId}.", session.Id);
+            }
+        }
+
+        return Ok(new
+        {
+            restored = true,
+            restoredViaSession,
+            itemId,
+            mediaSourceId = originalMediaSourceId,
+            positionTicks
+        });
+    }
+
+    /// <summary>
     /// Proxies HLS playlists (.m3u8) and fMP4 media segments (init.mp4 / .m4s) from the Docker worker
     /// so Jellyfin clients stay authenticated through Jellyfin and never connect directly to port 7865.
+    /// Accepts either standard Jellyfin user authentication or the session's per-stream cryptographic token (<c>?st=...</c>)
+    /// so native players like mpv in Jellyfin Media Player can fetch segments cleanly.
     /// </summary>
     [HttpGet("Stream/{sessionId}/{file}")]
-    [Authorize]
+    [AllowAnonymous]
     public async Task<IActionResult> ProxyRealtimeStream(
         [FromRoute] string sessionId,
         [FromRoute] string file,
-        CancellationToken cancellationToken)
+        [FromQuery] string? st = null,
+        CancellationToken cancellationToken = default)
     {
+        bool authorized = (User.Identity?.IsAuthenticated == true)
+            || _sessionManager.ValidateStreamToken(sessionId, st);
+        if (!authorized)
+        {
+            return Unauthorized();
+        }
+
         WorkerStreamAsset? asset = await _sessionManager
             .GetStreamAssetAsync(sessionId, file, cancellationToken)
             .ConfigureAwait(false);
@@ -790,6 +1041,54 @@ public class AIUpscaleController : ControllerBase
         };
     }
 
+    private SessionInfo? FindCallerPlaybackSession(Guid userId, string? deviceId)
+    {
+        List<SessionInfo> userSessions = _jellyfinSessions.Sessions
+            .Where(s => s.UserId == userId)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            SessionInfo? exactDevice = userSessions.FirstOrDefault(s =>
+                string.Equals(s.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase) &&
+                s.NowPlayingItem is not null);
+            if (exactDevice is not null)
+            {
+                return exactDevice;
+            }
+
+            exactDevice = userSessions.FirstOrDefault(s =>
+                string.Equals(s.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+            if (exactDevice is not null)
+            {
+                return exactDevice;
+            }
+        }
+
+        return userSessions
+            .Where(s => s.NowPlayingItem is not null)
+            .OrderByDescending(s => s.LastPlaybackCheckIn)
+            .FirstOrDefault();
+    }
+
+    private string ResolvePublicBaseUrl()
+    {
+        try
+        {
+            string smart = _appHost.GetSmartApiUrl(Request);
+            if (!string.IsNullOrWhiteSpace(smart))
+            {
+                return smart.TrimEnd('/');
+            }
+        }
+        catch
+        {
+            // Fall through to Request host reconstruction.
+        }
+
+        return $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
+    }
+
     private (Guid UserId, bool IsAdmin) GetCallerIdentity()
     {
         string? rawId = User.FindFirstValue("Jellyfin-UserId")
@@ -814,6 +1113,8 @@ public sealed class PluginStatusDto
 
     public bool FileTransformationRegistered { get; set; }
 
+    public bool MiddlewareInjectionActive { get; set; }
+
     public bool WorkerReachable { get; set; }
 
     public string? WorkerVersion { get; set; }
@@ -831,6 +1132,108 @@ public sealed class PluginStatusDto
 public sealed class SeekRealtimeRequest
 {
     public double? PositionSeconds { get; set; }
+
+    public long? PositionTicks { get; set; }
+}
+
+/// <summary>
+/// Active playback snapshot returned by <c>GET /AIUpscale/Playback/Current</c> for Web &amp; JMP OSD controls.
+/// </summary>
+public sealed class CurrentPlaybackStateDto
+{
+    public bool HasActivePlayback { get; set; }
+
+    public string? JellyfinSessionId { get; set; }
+
+    public string? Client { get; set; }
+
+    public string? DeviceName { get; set; }
+
+    public bool SupportsRemoteControl { get; set; }
+
+    public Guid ItemId { get; set; }
+
+    public string ItemName { get; set; } = string.Empty;
+
+    public int SourceWidth { get; set; }
+
+    public int SourceHeight { get; set; }
+
+    public long PositionTicks { get; set; }
+
+    public bool IsPaused { get; set; }
+
+    public string? MediaSourceId { get; set; }
+
+    public int? AudioStreamIndex { get; set; }
+
+    public int? SubtitleStreamIndex { get; set; }
+
+    public bool IsAiUpscaleActive { get; set; }
+
+    public RealtimeSessionRecord? ActiveRealtimeSession { get; set; }
+
+    public string? OriginalMediaSourceId { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Playback/Switch</c>.
+/// </summary>
+public sealed class SwitchRealtimePlaybackRequest
+{
+    public string? DeviceId { get; set; }
+
+    public Guid ItemId { get; set; }
+
+    public long? PositionTicks { get; set; }
+
+    public int? TargetWidth { get; set; }
+
+    public int? TargetHeight { get; set; }
+
+    public string? ModelId { get; set; }
+
+    public string? Codec { get; set; }
+
+    public string? Precision { get; set; }
+}
+
+/// <summary>
+/// Result returned by <c>POST /AIUpscale/Playback/Switch</c>.
+/// </summary>
+public sealed class SwitchPlaybackResultDto
+{
+    public bool SwitchedViaSession { get; set; }
+
+    public string? JellyfinSessionId { get; set; }
+
+    public string? Client { get; set; }
+
+    public Guid ItemId { get; set; }
+
+    public string MediaSourceId { get; set; } = string.Empty;
+
+    public long PositionTicks { get; set; }
+
+    public int? TargetWidth { get; set; }
+
+    public int? TargetHeight { get; set; }
+
+    public string ModelId { get; set; } = "auto";
+
+    public string? Codec { get; set; }
+
+    public string? Precision { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Playback/Restore</c>.
+/// </summary>
+public sealed class RestorePlaybackRequest
+{
+    public string? DeviceId { get; set; }
+
+    public Guid ItemId { get; set; }
 
     public long? PositionTicks { get; set; }
 }

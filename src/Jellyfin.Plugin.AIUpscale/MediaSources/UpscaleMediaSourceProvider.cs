@@ -2,18 +2,20 @@ using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
+using Microsoft.AspNetCore.Http;
 
 namespace Jellyfin.Plugin.AIUpscale.MediaSources;
 
 /// <summary>
 /// Registers a synthetic "AI Upscale (Real-time)" selectable version on video items so every Jellyfin client
-/// (Web, Android, Android TV, Jellyfin Media Player) can activate server-side real-time upscaling natively.
+/// (Web, Android, Android TV, Jellyfin Media Player / mpv) can activate server-side real-time upscaling natively.
 /// </summary>
 public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
 {
@@ -25,17 +27,23 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
     private readonly ILibraryManager _libraryManager;
     private readonly IWorkerClient _worker;
     private readonly RealtimeSessionManager _sessionManager;
+    private readonly IServerApplicationHost? _appHost;
+    private readonly IHttpContextAccessor? _httpContextAccessor;
     private readonly Func<PluginConfiguration> _configProvider;
 
     public UpscaleMediaSourceProvider(
         ILibraryManager libraryManager,
         IWorkerClient worker,
-        RealtimeSessionManager sessionManager)
+        RealtimeSessionManager sessionManager,
+        IServerApplicationHost appHost,
+        IHttpContextAccessor httpContextAccessor)
         : this(
             libraryManager,
             worker,
             sessionManager,
-            () => Plugin.Instance?.Configuration ?? new PluginConfiguration())
+            () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+            appHost,
+            httpContextAccessor)
     {
     }
 
@@ -43,12 +51,16 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         ILibraryManager libraryManager,
         IWorkerClient worker,
         RealtimeSessionManager sessionManager,
-        Func<PluginConfiguration> configProvider)
+        Func<PluginConfiguration> configProvider,
+        IServerApplicationHost? appHost = null,
+        IHttpContextAccessor? httpContextAccessor = null)
     {
         _libraryManager = libraryManager;
         _worker = worker;
         _sessionManager = sessionManager;
         _configProvider = configProvider;
+        _appHost = appHost;
+        _httpContextAccessor = httpContextAccessor;
     }
 
     /// <inheritdoc />
@@ -68,7 +80,8 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         }
 
         IReadOnlyList<MediaStream> originalStreams = video.GetMediaStreams();
-        return [BuildSyntheticMediaSource(video, originalStreams, config)];
+        PendingRealtimePlaybackOptions? pending = _sessionManager.PeekPendingPlaybackOptions(video.Id);
+        return [BuildSyntheticMediaSource(video, originalStreams, config, pending)];
     }
 
     /// <summary>
@@ -77,15 +90,24 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
     public static MediaSourceInfo BuildSyntheticMediaSource(
         BaseItem item,
         IReadOnlyList<MediaStream> originalStreams,
-        PluginConfiguration config)
+        PluginConfiguration config,
+        PendingRealtimePlaybackOptions? pendingOptions = null)
     {
         MediaStream? origVideo = originalStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
         (int targetW, int targetH) = RealtimeSessionManager.ResolveTargetResolution(
             origVideo?.Width ?? item.Width,
             origVideo?.Height ?? item.Height,
-            requestedWidth: null,
-            requestedHeight: config.DefaultTargetHeight,
+            requestedWidth: pendingOptions?.TargetWidth,
+            requestedHeight: pendingOptions?.TargetHeight ?? config.DefaultTargetHeight,
             fallbackTargetHeight: config.DefaultTargetHeight);
+
+        string effectiveCodec = !string.IsNullOrWhiteSpace(pendingOptions?.Codec)
+            ? pendingOptions.Codec!
+            : config.RealtimeCodec;
+
+        string videoCodec = effectiveCodec.Contains("av1", StringComparison.OrdinalIgnoreCase)
+            ? "av1"
+            : (effectiveCodec.Contains("hevc", StringComparison.OrdinalIgnoreCase) ? "hevc" : "h264");
 
         var streams = new List<MediaStream>
         {
@@ -93,7 +115,7 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
             {
                 Index = 0,
                 Type = MediaStreamType.Video,
-                Codec = config.RealtimeCodec.Contains("hevc", StringComparison.OrdinalIgnoreCase) ? "hevc" : "h264",
+                Codec = videoCodec,
                 Width = targetW,
                 Height = targetH,
                 AverageFrameRate = origVideo?.AverageFrameRate ?? 24f,
@@ -142,9 +164,9 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
             RequiresOpening = true,
             RequiresClosing = true,
             OpenToken = item.Id.ToString("N"),
-            SupportsDirectPlay = false,
+            SupportsDirectPlay = true,
             SupportsDirectStream = true,
-            SupportsTranscoding = false,
+            SupportsTranscoding = true,
             SupportsProbing = false,
             Container = "hls",
             RunTimeTicks = item.RunTimeTicks,
@@ -170,6 +192,13 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         }
 
         PluginConfiguration config = _configProvider();
+        PendingRealtimePlaybackOptions? pending = _sessionManager.ConsumePendingPlaybackOptions(itemId);
+
+        // Free any prior real-time session for this item so changing resolution/model stays within GPU session limits.
+        await _sessionManager
+            .StopSessionsForItemAsync(itemId, pending?.UserId, cancellationToken)
+            .ConfigureAwait(false);
+
         IReadOnlyList<MediaStream> origStreams = item.GetMediaStreams();
         MediaStream? origVideo = origStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
         var metrics = new SourceVideoMetrics
@@ -183,21 +212,52 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         RealtimeSessionRecord record = await _sessionManager.StartSessionAsync(
             item.Id,
             item.Path,
-            Guid.Empty,
+            pending?.UserId ?? Guid.Empty,
             ContentMetadataSnapshot.FromBaseItem(item),
             metrics,
             new StartRealtimeUpscaleRequest
             {
                 ItemId = item.Id,
-                TargetHeight = config.DefaultTargetHeight
+                PositionTicks = pending?.PositionTicks ?? 0,
+                TargetWidth = pending?.TargetWidth,
+                TargetHeight = pending?.TargetHeight ?? config.DefaultTargetHeight,
+                ModelId = pending?.ModelId,
+                Codec = pending?.Codec,
+                Precision = pending?.Precision
             },
             cancellationToken).ConfigureAwait(false);
 
-        MediaSourceInfo sourceInfo = BuildSyntheticMediaSource(item, origStreams, config);
-        sourceInfo.Path = record.PlaylistUrl;
+        MediaSourceInfo sourceInfo = BuildSyntheticMediaSource(item, origStreams, config, pending);
+        string? baseUrl = ResolvePublicBaseUrl(pending?.PublicBaseUrl);
+        sourceInfo.Path = string.IsNullOrWhiteSpace(baseUrl)
+            ? record.PlaylistUrl
+            : $"{baseUrl.TrimEnd('/')}{record.PlaylistUrl}";
         sourceInfo.LiveStreamId = record.SessionId;
         sourceInfo.RequiresOpening = false;
 
         return new UpscaleLiveStream(_sessionManager, record.SessionId, sourceInfo.Id, sourceInfo);
+    }
+
+    private string? ResolvePublicBaseUrl(string? preferredBaseUrl)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredBaseUrl))
+        {
+            return preferredBaseUrl;
+        }
+
+        HttpRequest? req = _httpContextAccessor?.HttpContext?.Request;
+        if (req is not null && _appHost is not null)
+        {
+            try
+            {
+                return _appHost.GetSmartApiUrl(req);
+            }
+            catch
+            {
+                return $"{req.Scheme}://{req.Host}{req.PathBase}";
+            }
+        }
+
+        return null;
     }
 }

@@ -381,16 +381,11 @@ Expected response:
 
 ---
 
-### Step 4 — Enable the One-Click Web Player Button (Optional)
+### Step 4 — In-Player Real-Time Options Button (Web & Jellyfin Media Player)
 
-- **Native Version Selector (Works Everywhere Immediately):** On Jellyfin Web, Jellyfin Media Player, Android, Android TV, iOS, and Roku, real-time upscaling is already available under every video's **Version** dropdown (`AI Upscale (Real-time)`), and pre-upscaled versions appear automatically as selectable versions.
-- **One-Click Web Player OSD Toggle + "AI Upscale…" Item Dialog:** Choose either of these non-destructive client injection options:
-  - **Option A — [File Transformation Plugin](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) (Automatic):** Install the community File Transformation plugin and restart Jellyfin. `AI Upscale` detects it automatically via reflection (`FileTransformationRegistration`) and injects `/AIUpscale/Web/aiupscale.js` and `/AIUpscale/Web/aiupscale.css` into `index.html` with zero manual edits.
-  - **Option B — [JavaScript Injector Plugin](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) (Manual Snippet):** Paste the snippet below into your JavaScript Injector configuration:
-    ```html
-    <link rel="stylesheet" href="/AIUpscale/Web/aiupscale.css" data-aiupscale-client="true" />
-    <script defer src="/AIUpscale/Web/aiupscale.js" data-aiupscale-client="true"></script>
-    ```
+- **Automatic Built-In Injection (No Extra Plugins Required):** The plugin registers an in-memory ASP.NET Core middleware (`WebClientInjectionMiddleware`) that idempotently injects `/AIUpscale/Web/aiupscale.css` and `/AIUpscale/Web/aiupscale.js` into Jellyfin's `index.html`. Both **Jellyfin Web** and **Jellyfin Media Player (JMP)** automatically display the **AI Upscale** button in the video player OSD (right beside Settings) and the **AI Upscale…** modal on item pages.
+- **Native Version Selector (Works Everywhere):** On Android, Android TV, iOS, Roku, and older bundled-web JMP builds, real-time upscaling is also exposed natively under every video's **Version** dropdown (`AI Upscale (Real-time)`), and pre-upscaled versions appear automatically as selectable versions.
+- **Optional External Injection Plugins:** If you also run [File Transformation](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) or [JavaScript Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector), injection is idempotent (`data-aiupscale-client="true"`) and never duplicates script tags.
 
 ---
 
@@ -482,7 +477,10 @@ Expected response:
 | `POST /AIUpscale/Sessions` / `GET /AIUpscale/Sessions` | User | Start or list active real-time upscaling sessions |
 | `POST /AIUpscale/Sessions/{sessionId}/Seek` | User | Seek real-time HLS session to a new timestamp |
 | `DELETE /AIUpscale/Sessions/{sessionId}` | User | Stop real-time session and release GPU |
-| `GET /AIUpscale/Stream/{sessionId}/{file}` | User | Authenticated proxy for worker HLS `.m3u8`, `init.mp4`, and `.m4s` segments |
+| `GET /AIUpscale/Playback/Current` | User | Return caller's active Web/JMP playback state, item, position, and AI status |
+| `POST /AIUpscale/Playback/Switch` | User | Stage real-time options (resolution/model/codec/precision) and switch Web/JMP playback |
+| `POST /AIUpscale/Playback/Restore` | User | Stop real-time session and restore original stream on Web/JMP at current position |
+| `GET /AIUpscale/Stream/{sessionId}/{file}` | User / StreamToken | Authenticated proxy for worker HLS `.m3u8` (with segment token rewrite), `init.mp4`, and `.m4s` |
 | `GET /AIUpscale/Web/{filename}` | Anonymous | Serves embedded `aiupscale.js` and `aiupscale.css` |
 
 #### Docker Worker Endpoints (Port `7865`, `X-API-Key` Auth except `/health`)
