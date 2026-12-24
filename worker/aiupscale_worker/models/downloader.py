@@ -37,16 +37,28 @@ def download_model(
             httpx.Client(
                 follow_redirects=True,
                 timeout=timeout_seconds,
+                headers={"User-Agent": "Jellyfin-AIUpscale-Worker/1.0"},
                 transport=transport,
             ) as client,
             client.stream("GET", spec.download_url) as response,
         ):
             response.raise_for_status()
+            ctype = (response.headers.get("content-type") or "").lower()
+            if ctype.startswith("text/html"):
+                raise RuntimeError(
+                    f"Download for '{spec.id}' returned an HTML page instead of model weights."
+                )
+            bytes_written = 0
             with part_path.open("wb") as handle:
                 for chunk in response.iter_bytes(chunk_size=1024 * 256):
                     if chunk:
                         handle.write(chunk)
                         digest.update(chunk)
+                        bytes_written += len(chunk)
+
+        if bytes_written == 0:
+            part_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Download for '{spec.id}' returned an empty file.")
 
         actual_sha = digest.hexdigest()
         if spec.sha256 and actual_sha.lower() != spec.sha256.lower():

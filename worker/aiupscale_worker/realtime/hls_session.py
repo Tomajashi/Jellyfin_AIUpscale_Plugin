@@ -154,8 +154,15 @@ def build_hls_encoder_command(
     elif resolved_codec == "libsvtav1":
         cmd.extend(["-crf", str(cq), "-preset", "8"])
 
-    # Force keyframes at exact segment boundaries for smooth fMP4 HLS playback
-    cmd.extend(["-force_key_frames", f"expr:gte(t,n_forced*{segment_seconds:.3f})"])
+    # Force keyframes at exact segment boundaries and align timestamps cleanly to 0 for HLS
+    cmd.extend(
+        [
+            "-avoid_negative_ts",
+            "make_zero",
+            "-force_key_frames",
+            f"expr:gte(t,n_forced*{segment_seconds:.3f})",
+        ]
+    )
 
     if has_audio:
         selected_audio = source_audio_codecs[audio_idx].lower()

@@ -201,3 +201,102 @@ def test_hls_encoder_command_supports_selected_audio_track_and_bitmap_subtitle_b
     assert "1:a:1?" in cmd
     # Selected audio track index 1 is aac -> copied cleanly
     assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert "-avoid_negative_ts" in cmd
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for mid-video HLS seek test",
+)
+def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path) -> None:
+    """Starting an HLS session at 3.5s on a red(0-3s)->blue(3-6s) clip must emit blue frames."""
+    src = tmp_path / "red_then_blue.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=160x90:r=24:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x90:r=24:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-g",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src),
+        ],
+        check=True,
+    )
+
+    mgr = RealtimeSessionManager(
+        cache_dir=tmp_path / "cache",
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        runtime_tier="cpu-dev",
+    )
+    try:
+        info = mgr.start_session(
+            RealtimeSessionRequest(
+                source_path=str(src),
+                model_id="lanczos_2x",
+                backend="lanczos",
+                target_height=240,
+                target_width=426,
+                start_seconds=3.5,
+                codec="libx264",
+                segment_seconds=1.0,
+                lookahead_segments=1,
+            )
+        )
+        assert info.start_seconds == 3.5
+        playlist = mgr.resolve_session_file(info.session_id, "index.m3u8")
+        assert playlist is not None
+
+        # Decode first RGB frame from the generated HLS playlist and verify it is blue (not red!)
+        probe = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(playlist),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        assert len(probe.stdout) >= info.output_width * info.output_height * 3
+        mid_y, mid_x = info.output_height // 2, info.output_width // 2
+        center_offset = (mid_y * info.output_width + mid_x) * 3
+        r, g, b = probe.stdout[center_offset : center_offset + 3]
+        assert b > 180 and r < 60, f"Expected blue frame from 3.5s seek, got RGB=({r},{g},{b})"
+    finally:
+        mgr.shutdown()

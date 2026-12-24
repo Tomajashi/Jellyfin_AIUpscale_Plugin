@@ -60,6 +60,19 @@ def test_download_model_verifies_sha256_and_rejects_corruption(tmp_path: Path) -
     assert not (tmp_path / "bad.pth").exists()
     assert not (tmp_path / "bad.pth.part").exists()
 
+    # HTML error page with 200 status must be rejected instead of saved as corrupt weights
+    html_transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            content=b"<html><body>Not Found</body></html>",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    html_spec = spec.model_copy(update={"filename": "html.pth", "sha256": None})
+    with pytest.raises(RuntimeError, match="HTML page"):
+        download_model(html_spec, tmp_path, transport=html_transport)
+    assert not (tmp_path / "html.pth").exists()
+
 
 def test_engine_cache_keys_on_gpu_trt_precision_and_invalidates(tmp_path: Path) -> None:
     cache = EngineCache(tmp_path)

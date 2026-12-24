@@ -420,12 +420,29 @@ export default function (view) {
             actionsCell.appendChild(btn);
           };
 
+          const showActionError = (action, err) => {
+            Dashboard.hideLoadingMsg();
+            let detail = 'Request failed';
+            if (err && typeof err === 'object') {
+              if (err.responseJSON && (err.responseJSON.error || err.responseJSON.detail)) {
+                detail = err.responseJSON.error || err.responseJSON.detail;
+              } else if (err.statusText) {
+                detail = `${err.status || ''} ${err.statusText}`.trim();
+              } else if (err.message) {
+                detail = err.message;
+              }
+            } else if (err) {
+              detail = String(err);
+            }
+            Dashboard.alert(`${action} failed for ${spec.name}: ${detail}`);
+          };
+
           if (!spec.builtin && !m.installed) {
             addModelBtn('Install', 'button-submit', () => {
               Dashboard.showLoadingMsg();
               apiFetch(`AIUpscale/Models/${encodeURIComponent(spec.id)}/Install`, 'POST')
                 .then(() => { Dashboard.hideLoadingMsg(); refreshModels(); })
-                .catch(() => { Dashboard.hideLoadingMsg(); });
+                .catch((err) => showActionError('Model install', err));
             });
           }
           if (!spec.builtin && m.installed) {
@@ -433,7 +450,7 @@ export default function (view) {
               Dashboard.showLoadingMsg();
               apiFetch(`AIUpscale/Models/${encodeURIComponent(spec.id)}/Engine`, 'POST')
                 .then(() => { Dashboard.hideLoadingMsg(); refreshModels(); })
-                .catch(() => { Dashboard.hideLoadingMsg(); });
+                .catch((err) => showActionError('TensorRT build', err));
             });
           }
           if (m.installed || spec.builtin) {
@@ -444,7 +461,7 @@ export default function (view) {
                   Dashboard.hideLoadingMsg();
                   Dashboard.alert(`${spec.name}: ${res.fps} FPS (${res.realtime_24fps ? 'real-time capable' : 'pre-upscale only'})`);
                 })
-                .catch(() => { Dashboard.hideLoadingMsg(); });
+                .catch((err) => showActionError('Benchmark', err));
             });
           }
           if (!spec.builtin && m.installed) {
@@ -452,7 +469,7 @@ export default function (view) {
               Dashboard.showLoadingMsg();
               apiFetch(`AIUpscale/Models/${encodeURIComponent(spec.id)}`, 'DELETE')
                 .then(() => { Dashboard.hideLoadingMsg(); refreshModels(); })
-                .catch(() => { Dashboard.hideLoadingMsg(); });
+                .catch((err) => showActionError('Model delete', err));
             });
           }
 

@@ -1,18 +1,33 @@
 [
   {
     "id": "2x_animejanai_v2_span",
-    "name": "2x AnimeJaNai V2 (SPAN)",
+    "name": "2x ModernSpanimation V1 (SPAN)",
     "architecture": "SPAN",
     "scale": 2,
     "content_type": "animation",
     "speed_tier": "realtime",
     "degradation_tags": ["compressed", "clean"],
-    "license": "CC-BY-NC-4.0",
-    "non_commercial": true,
-    "filename": "2x_AnimeJaNai_V2_Compact_36k.pth",
-    "download_url": "https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/2.0.0/2x_AnimeJaNai_V2_Compact_36k.pth",
+    "license": "MIT",
+    "non_commercial": false,
+    "filename": "2x_ModernSpanimationV1.pth",
+    "download_url": "https://github.com/TNTwise/Models/releases/download/2x_ModernSpanimationV1/2x_ModernSpanimationV1.pth",
     "sha256": null,
-    "description": "Fast 2x anime restoration model suitable for real-time TensorRT upscaling on Turing+ GPUs."
+    "description": "Fast 2x SPAN anime restoration model (MIT license) suitable for real-time TensorRT upscaling."
+  },
+  {
+    "id": "2x_hfa2k_span",
+    "name": "2x HFA2k SPAN (Anime)",
+    "architecture": "SPAN",
+    "scale": 2,
+    "content_type": "animation",
+    "speed_tier": "realtime",
+    "degradation_tags": ["compressed", "clean"],
+    "license": "CC-BY-4.0",
+    "non_commercial": false,
+    "filename": "2xHFA2kSPAN.pth",
+    "download_url": "https://github.com/Phhofm/models/releases/download/2xHFA2kSPAN/2xHFA2kSPAN.pth",
+    "sha256": null,
+    "description": "Fast 2x SPAN model trained on HFA2k anime dataset for clean and compressed animation."
   },
   {
     "id": "2x_realesr_animevideo_v3",
@@ -46,18 +61,18 @@
   },
   {
     "id": "2x_liveaction_span",
-    "name": "2x LiveAction SPAN",
+    "name": "2x NomosUni SPAN (Live Action)",
     "architecture": "SPAN",
     "scale": 2,
     "content_type": "live_action",
     "speed_tier": "realtime",
     "degradation_tags": ["clean", "compressed"],
-    "license": "CC0-1.0",
+    "license": "CC-BY-4.0",
     "non_commercial": false,
-    "filename": "2x_OpenProteus_Compact_i2_70k.pth",
-    "download_url": "https://github.com/Phhofm/models/releases/download/2xOpenProteus_Compact/2xOpenProteus_Compact_i2_70k.pth",
+    "filename": "2xNomosUni_span_multijpg.pth",
+    "download_url": "https://github.com/Phhofm/models/releases/download/2xNomosUni_span_multijpg/2xNomosUni_span_multijpg.pth",
     "sha256": null,
-    "description": "Lightweight 2x live-action restoration model suitable for real-time TensorRT playback."
+    "description": "Lightweight 2x SPAN live-action restoration model suitable for real-time TensorRT playback."
   },
   {
     "id": "4x_realesr_general_v3",
@@ -76,7 +91,7 @@
   },
   {
     "id": "4x_nomos8k_span",
-    "name": "4x Nomos8k SPAN",
+    "name": "4x NomosUni SPAN (Live Action)",
     "architecture": "SPAN",
     "scale": 4,
     "content_type": "live_action",
@@ -84,8 +99,8 @@
     "degradation_tags": ["clean", "compressed"],
     "license": "CC-BY-4.0",
     "non_commercial": false,
-    "filename": "4xNomos8k_span_otf_weak.pth",
-    "download_url": "https://github.com/Phhofm/models/releases/download/4xNomos8k_span_otf_weak/4xNomos8k_span_otf_weak.pth",
+    "filename": "4xNomosUni_span_multijpg.pth",
+    "download_url": "https://github.com/Phhofm/models/releases/download/4xNomosUni_span_multijpg/4xNomosUni_span_multijpg.pth",
     "sha256": null,
     "description": "High-quality 4x photographic SPAN model for live-action pre-upscaling."
   },
