@@ -1,0 +1,218 @@
+"""Threaded bounded-queue video upscaling pipeline (NVDEC -> AI inference -> resize -> NVENC)."""
+
+from __future__ import annotations
+
+import contextlib
+import queue
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from aiupscale_worker.backends.base import UpscaleBackend
+from aiupscale_worker.gpu.capabilities import GpuCapabilities
+from aiupscale_worker.pipeline.decoder import FrameDecoder, VideoMetadata, probe_video
+from aiupscale_worker.pipeline.encoder import FrameEncoder, build_encoder_command
+from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
+
+ProgressCallback = Callable[[int, int | None, float], None]
+
+
+@dataclass
+class PipelineResult:
+    """Summary returned after a video or chunk completes through the frame pipeline."""
+
+    input_path: str
+    output_path: str
+    frames_processed: int
+    source_width: int
+    source_height: int
+    output_width: int
+    output_height: int
+    elapsed_seconds: float
+    avg_fps: float
+    backend: str
+    precision: str
+
+
+def run_video_pipeline(
+    input_path: Path | str,
+    output_path: Path | str,
+    backend: UpscaleBackend,
+    *,
+    target_height: int = 1080,
+    target_width: int | None = None,
+    codec: str = "hevc_nvenc",
+    cq: int = 20,
+    preset: str = "p4",
+    gpu: GpuCapabilities | None = None,
+    allow_cpu_fallback: bool = True,
+    use_hwaccel_cuda: bool = False,
+    ffmpeg_path: str = "ffmpeg",
+    ffprobe_path: str = "ffprobe",
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+    max_frames: int | None = None,
+    metadata: VideoMetadata | None = None,
+    queue_size: int = 8,
+    batch_size: int = 1,
+    cancel_event: threading.Event | None = None,
+    on_progress: ProgressCallback | None = None,
+    extra_output_args: list[str] | None = None,
+) -> PipelineResult:
+    """Decode, upscale, resize, and encode a video or time-bounded segment."""
+    meta = metadata or probe_video(input_path, ffprobe_path=ffprobe_path)
+    out_w, out_h = compute_target_dimensions(
+        meta.width,
+        meta.height,
+        target_height=target_height,
+        target_width=target_width,
+    )
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    enc_cmd = build_encoder_command(
+        out_path,
+        width=out_w,
+        height=out_h,
+        fps_rational=meta.fps_rational,
+        codec=codec,
+        cq=cq,
+        preset=preset,
+        gpu=gpu,
+        allow_cpu_fallback=allow_cpu_fallback,
+        ffmpeg_path=ffmpeg_path,
+        extra_output_args=extra_output_args,
+    )
+
+    decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(2, queue_size))
+    encode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(2, queue_size))
+    errors: list[BaseException] = []
+    stop_flag = cancel_event or threading.Event()
+    frames_done = 0
+    started = time.perf_counter()
+
+    def _put_with_cancel(q: queue.Queue[np.ndarray | None], item: np.ndarray | None) -> bool:
+        while not stop_flag.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def decoder_worker() -> None:
+        try:
+            with FrameDecoder(
+                input_path,
+                meta.width,
+                meta.height,
+                ffmpeg_path=ffmpeg_path,
+                use_hwaccel_cuda=use_hwaccel_cuda and gpu is not None,
+                gpu_index=gpu.index if gpu is not None else 0,
+                start_seconds=start_seconds,
+                duration_seconds=duration_seconds,
+                max_frames=max_frames,
+            ) as dec:
+                for frame in dec.frames():
+                    if stop_flag.is_set():
+                        dec.terminate()
+                        break
+                    if not _put_with_cancel(decode_q, frame):
+                        dec.terminate()
+                        break
+        except BaseException as exc:
+            errors.append(exc)
+            stop_flag.set()
+        finally:
+            with contextlib.suppress(queue.Full):
+                decode_q.put(None, timeout=1.0)
+
+    def encoder_worker() -> None:
+        nonlocal frames_done
+        try:
+            with FrameEncoder(enc_cmd) as enc:
+                while True:
+                    if stop_flag.is_set() and encode_q.empty():
+                        enc.terminate()
+                        break
+                    try:
+                        frame = encode_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if frame is None:
+                        break
+                    enc.write_frame(frame)
+                    frames_done += 1
+                    if on_progress is not None:
+                        elapsed = max(time.perf_counter() - started, 1e-6)
+                        total = max_frames or meta.frame_count
+                        on_progress(frames_done, total, frames_done / elapsed)
+        except BaseException as exc:
+            errors.append(exc)
+            stop_flag.set()
+
+    dec_thread = threading.Thread(target=decoder_worker, name="aiupscale-decode", daemon=True)
+    enc_thread = threading.Thread(target=encoder_worker, name="aiupscale-encode", daemon=True)
+    dec_thread.start()
+    enc_thread.start()
+
+    try:
+        pending_batch: list[np.ndarray] = []
+        eff_batch = max(1, batch_size)
+
+        def flush_batch() -> None:
+            if not pending_batch:
+                return
+            upscaled = (
+                backend.upscale_batch(pending_batch)
+                if len(pending_batch) > 1
+                else [backend.upscale_frame(pending_batch[0])]
+            )
+            pending_batch.clear()
+            for up_frame in upscaled:
+                resized = resize_frame(up_frame, out_w, out_h)
+                if not _put_with_cancel(encode_q, resized):
+                    return
+
+        while not stop_flag.is_set():
+            try:
+                item = decode_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                flush_batch()
+                break
+            pending_batch.append(item)
+            if len(pending_batch) >= eff_batch:
+                flush_batch()
+    except BaseException as exc:
+        errors.append(exc)
+        stop_flag.set()
+    finally:
+        with contextlib.suppress(queue.Full):
+            encode_q.put(None, timeout=1.0)
+        dec_thread.join(timeout=10.0)
+        enc_thread.join(timeout=10.0)
+
+    if errors:
+        raise errors[0]
+
+    elapsed = max(time.perf_counter() - started, 1e-6)
+    return PipelineResult(
+        input_path=str(input_path),
+        output_path=str(out_path),
+        frames_processed=frames_done,
+        source_width=meta.width,
+        source_height=meta.height,
+        output_width=out_w,
+        output_height=out_h,
+        elapsed_seconds=round(elapsed, 3),
+        avg_fps=round(frames_done / elapsed, 2),
+        backend=backend.name,
+        precision=backend.precision,
+    )
