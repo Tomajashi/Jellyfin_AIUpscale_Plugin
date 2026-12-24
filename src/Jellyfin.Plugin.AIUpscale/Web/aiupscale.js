@@ -105,9 +105,11 @@
 
   function getClientFullscreenResolution() {
     const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 3);
+    const rawW = Math.round((window.screen.width || window.innerWidth || 1920) * dpr);
+    const rawH = Math.round((window.screen.height || window.innerHeight || 1080) * dpr);
     return {
-      width: Math.round((window.screen.width || window.innerWidth || 1920) * dpr),
-      height: Math.round((window.screen.height || window.innerHeight || 1080) * dpr),
+      width: Math.max(2, Math.floor(rawW / 2) * 2),
+      height: Math.max(2, Math.floor(rawH / 2) * 2),
     };
   }
 
@@ -228,56 +230,17 @@
     updateOsdButtonState();
   }
 
-  async function startFallbackHtml5Session(itemId, options, positionTicks) {
-    const videoEl = document.querySelector('video');
-    if (!videoEl) {
-      throw new Error('Active player session not found. Try picking "AI Upscale (Real-time)" from Jellyfin Versions.');
-    }
-
-    const session = await apiJson('AIUpscale/Sessions', {
-      method: 'POST',
-      body: JSON.stringify({
-        ItemId: itemId,
-        PositionTicks: positionTicks,
-        TargetWidth: options.targetWidth,
-        TargetHeight: options.targetHeight,
-        ModelId: options.modelId,
-        Codec: options.codec || undefined,
-        Precision: options.precision || undefined,
-      }),
-    });
-
-    const originalSrc = videoEl.currentSrc || videoEl.src;
-    const playlistUrl = apiUrl(session.PlaylistUrl || `AIUpscale/Stream/${session.SessionId}/index.m3u8`);
-
-    let hlsInstance = null;
-    if (window.Hls && window.Hls.isSupported()) {
-      hlsInstance = new window.Hls();
-      hlsInstance.loadSource(playlistUrl);
-      hlsInstance.attachMedia(videoEl);
-      hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => {}));
-    } else {
-      videoEl.src = playlistUrl;
-      videoEl.play().catch(() => {});
-    }
-
-    state.fallbackSession = {
-      sessionId: session.SessionId,
-      itemId,
-      originalSrc,
-      startSeconds: session.StartSeconds || 0,
-      modelId: session.ModelId,
-      outputWidth: session.OutputWidth,
-      outputHeight: session.OutputHeight,
-      hlsInstance,
-    };
-    updateOsdButtonState();
-    return session;
-  }
-
   async function applyRealtimeOptions(itemId, resChoice, modelId, codec, precision) {
     const btn = document.querySelector('#aiupscale-osd-toggle');
+    const applyBtn = document.querySelector('#aiu-rt-apply');
+    const recBox = document.querySelector('#aiu-rt-rec-box');
+    const prevApplyText = applyBtn ? applyBtn.textContent : '';
+
     if (btn) btn.classList.add('aiu-busy');
+    if (applyBtn) {
+      applyBtn.disabled = true;
+      applyBtn.textContent = 'Starting AI stream…';
+    }
 
     state.lastOptions = { res: resChoice, modelId, codec, precision };
     const bounds = resolveTargetBounds(resChoice);
@@ -285,7 +248,7 @@
     const positionTicks = getLivePositionTicks(serverTicks);
     const deviceId = getDeviceId();
 
-    showToast(`Switching to Real-Time AI Upscale (${bounds.height}p)…`, 4500);
+    showToast(`Starting GPU AI Upscale stream (${bounds.height}p)…`, 6000);
 
     try {
       const res = await apiJson('AIUpscale/Playback/Switch', {
@@ -302,34 +265,58 @@
         }),
       });
 
+      const outLabel = res && res.TargetWidth && res.TargetHeight
+        ? `${res.TargetWidth}×${res.TargetHeight}`
+        : `${bounds.height}p`;
+
       if (res && res.SwitchedViaSession) {
         closeRealtimePopover();
         showToast(
-          `AI Upscale active on ${res.Client || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'player')} (${bounds.height}p, ${res.ModelId || 'auto'}).`,
+          `AI Upscale active on ${res.Client || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'player')}: ${res.ModelId || 'auto'} → ${outLabel}`,
           5000
         );
         setTimeout(() => fetchCurrentPlaybackState(), 1500);
-      } else {
+      } else if (res && res.PlaylistUrl) {
         // Fallback for direct HTML5 playback if server session could not receive PlayNow.
-        const direct = await startFallbackHtml5Session(
+        const videoEl = document.querySelector('video');
+        if (!videoEl) {
+          throw new Error('Could not send Play command to active player session.');
+        }
+        const originalSrc = videoEl.currentSrc || videoEl.src;
+        const playlistUrl = apiUrl(res.PlaylistUrl);
+        let hlsInstance = null;
+        if (window.Hls && window.Hls.isSupported()) {
+          hlsInstance = new window.Hls();
+          hlsInstance.loadSource(playlistUrl);
+          hlsInstance.attachMedia(videoEl);
+          hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => {}));
+        } else {
+          videoEl.src = playlistUrl;
+          videoEl.play().catch(() => {});
+        }
+        state.fallbackSession = {
+          sessionId: res.SessionId,
           itemId,
-          {
-            targetWidth: bounds.width,
-            targetHeight: bounds.height,
-            modelId: modelId || 'auto',
-            codec,
-            precision,
-          },
-          positionTicks
-        );
+          originalSrc,
+          startSeconds: (res.PositionTicks || 0) / 10000000,
+          modelId: res.ModelId,
+          outputWidth: res.TargetWidth,
+          outputHeight: res.TargetHeight,
+          hlsInstance,
+        };
         closeRealtimePopover();
-        showToast(
-          `AI Upscale active: ${direct.ModelId} → ${direct.OutputWidth}x${direct.OutputHeight}`,
-          5000
-        );
+        showToast(`AI Upscale active: ${res.ModelId} → ${outLabel}`, 5000);
       }
     } catch (err) {
-      showToast(`Real-time AI Upscale failed: ${err.message}`, 6000);
+      if (recBox) {
+        recBox.classList.remove('is-active');
+        recBox.textContent = `Error: ${err.message}`;
+      }
+      if (applyBtn) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = prevApplyText || 'Enable Real-Time Upscale';
+      }
+      showToast(`Real-time AI Upscale failed: ${err.message}`, 7000);
     } finally {
       if (btn) btn.classList.remove('aiu-busy');
       updateOsdButtonState();
