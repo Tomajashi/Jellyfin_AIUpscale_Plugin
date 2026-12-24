@@ -136,6 +136,11 @@
                 <option value="fp32">FP32</option>
               </select>
             </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="RealtimeGpuIndex">Dedicated Real-Time GPU Index (-1 = auto)</label>
+              <input id="RealtimeGpuIndex" name="RealtimeGpuIndex" type="number" is="emby-input" min="-1" max="15" />
+              <div class="fieldDescription">On multi-GPU servers (e.g. multi-Tesla hosts), reserve one GPU for real-time playback while batch jobs run on other GPUs.</div>
+            </div>
             <div class="checkboxContainer checkboxContainer-withDescription">
               <label class="emby-checkbox-label">
                 <input id="AllowCpuEncodeFallback" name="AllowCpuEncodeFallback" type="checkbox" is="emby-checkbox" />
