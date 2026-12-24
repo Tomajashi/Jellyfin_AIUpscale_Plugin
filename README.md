@@ -1,0 +1,1 @@
+# Jellyfin_AIUpscale_Plugin
