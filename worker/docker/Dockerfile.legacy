@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1
+# Legacy NVIDIA GPU worker image: Pascal (Tesla P4/P40/P100, GTX 10xx) and Volta (Tesla V100)
+# Uses Python 3.11 + CUDA 12.6 + TensorRT 8.6.1 (last TRT release supporting Pascal SM 6.0/6.1)
+FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    AIUPSCALE_HOST=0.0.0.0 \
+    AIUPSCALE_PORT=7865 \
+    AIUPSCALE_RUNTIME_TIER=legacy \
+    AIUPSCALE_DATA_DIR=/data \
+    AIUPSCALE_CACHE_DIR=/cache
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        software-properties-common \
+        ca-certificates \
+        curl \
+        ffmpeg \
+        libgl1 \
+        libglib2.0-0 \
+    && add-apt-repository -y ppa:deadsnakes/ppa \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        python3.11 \
+        python3.11-venv \
+        python3.11-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3.11 -m venv /opt/venv
+
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /app
+COPY requirements/legacy.txt /app/requirements/legacy.txt
+RUN pip install --upgrade pip setuptools wheel \
+    && pip install -r /app/requirements/legacy.txt
+
+COPY pyproject.toml README.md /app/
+COPY aiupscale_worker /app/aiupscale_worker
+RUN pip install --no-deps .
+
+RUN mkdir -p /data /cache
+
+EXPOSE 7865
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${AIUPSCALE_PORT}/health" || exit 1
+
+ENTRYPOINT ["aiupscale-worker"]
+CMD ["serve"]

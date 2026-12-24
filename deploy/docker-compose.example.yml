@@ -1,0 +1,66 @@
+# Example Docker Compose stack pairing Jellyfin 10.11 with the NVIDIA GPU aiupscale-worker.
+# The Jellyfin plugin communicates with the worker container over HTTP/WebSocket on port 7865
+# (configurable between 1000 and 7999 via AIUPSCALE_PORT).
+#
+# GPU Tier Selection:
+#   - Turing (T4 / RTX 20) and newer (SM >= 7.5): Dockerfile.modern / image tag :latest
+#   - Pascal (Tesla P4/P40/P100, GTX 10xx) & Volta (V100): Dockerfile.legacy / image tag :legacy
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:10.11
+    container_name: jellyfin
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    volumes:
+      - jellyfin_config:/config
+      - jellyfin_cache:/cache
+      # Mount your media libraries at the SAME container paths in both jellyfin and aiupscale-worker
+      # so file paths reported by Jellyfin resolve identically inside the worker container.
+      - ./media:/media
+      - aiupscale_cache:/aiupscale-cache
+    networks:
+      - jellyfin_net
+
+  aiupscale-worker:
+    build:
+      context: ../worker
+      # Switch to docker/Dockerfile.legacy for Pascal / Volta GPUs (Tesla P4/P40/P100/V100, GTX 10xx)
+      dockerfile: docker/Dockerfile.modern
+    container_name: aiupscale-worker
+    restart: unless-stopped
+    environment:
+      - AIUPSCALE_PORT=7865
+      - AIUPSCALE_API_KEY=change-me-to-a-long-random-secret
+      - AIUPSCALE_DATA_DIR=/data
+      - AIUPSCALE_CACHE_DIR=/aiupscale-cache
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+    ports:
+      # Optional: expose to LAN if Jellyfin runs on another host (keep within 1000-7999)
+      - "7865:7865"
+    volumes:
+      # Same media mount path as Jellyfin (read-write needed when OutputMode is AlongsideAsVersion)
+      - ./media:/media
+      - aiupscale_data:/data
+      - aiupscale_cache:/aiupscale-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, video, compute, utility]
+    networks:
+      - jellyfin_net
+
+volumes:
+  jellyfin_config:
+  jellyfin_cache:
+  aiupscale_data:
+  aiupscale_cache:
+
+networks:
+  jellyfin_net:
+    driver: bridge

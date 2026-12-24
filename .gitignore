@@ -1,0 +1,47 @@
+# .NET / C#
+bin/
+obj/
+*.user
+*.suo
+*.vsidx
+.vs/
+TestResults/
+*.nupkg
+*.snupkg
+artifacts/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# AI models, engines, and runtime caches
+*.pth
+*.safetensors
+*.onnx
+*.engine
+*.trt
+*.plan
+cache/
+data/engines/
+data/models/
+
+# OS & IDEs
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+.env
