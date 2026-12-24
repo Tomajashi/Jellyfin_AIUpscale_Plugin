@@ -266,6 +266,19 @@ public class RealtimeSessionTests
         Assert.Null(mgr.GetActiveSessionForItem(itemId, userId));
     }
 
+    [Theory]
+    [InlineData("ass", "ass")]
+    [InlineData("ssa", "ass")]
+    [InlineData("subrip", "vtt")]
+    [InlineData("srt", "vtt")]
+    [InlineData("webvtt", "vtt")]
+    [InlineData("pgssub", null)]
+    [InlineData("dvdsub", null)]
+    public void ResolveSubtitleDeliveryFormat_DistinguishesTextAndBitmapSubtitles(string codec, string? expected)
+    {
+        Assert.Equal(expected, RealtimeSessionManager.ResolveSubtitleDeliveryFormat(codec));
+    }
+
     [Fact]
     public void BuildSyntheticMediaSource_ExposesHlsVersionWithExternalSubtitles()
     {

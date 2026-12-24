@@ -349,6 +349,12 @@ public sealed class WorkerStartSessionRequest
     [JsonPropertyName("audio_policy")]
     public string AudioPolicy { get; set; } = "copy";
 
+    [JsonPropertyName("audio_stream_index")]
+    public int? AudioStreamIndex { get; set; }
+
+    [JsonPropertyName("burn_subtitle_index")]
+    public int? BurnSubtitleIndex { get; set; }
+
     [JsonPropertyName("gpu_index")]
     public int GpuIndex { get; set; }
 

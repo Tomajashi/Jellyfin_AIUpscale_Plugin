@@ -12,6 +12,7 @@ using Jellyfin.Plugin.AIUpscale.Worker;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Session;
@@ -39,6 +40,7 @@ public class AIUpscaleController : ControllerBase
     private readonly MediaScanner _mediaScanner;
     private readonly ILibraryManager _libraryManager;
     private readonly ISessionManager _jellyfinSessions;
+    private readonly ISubtitleEncoder _subtitleEncoder;
     private readonly IServerApplicationHost _appHost;
     private readonly ILogger<AIUpscaleController> _logger;
 
@@ -54,6 +56,7 @@ public class AIUpscaleController : ControllerBase
         MediaScanner mediaScanner,
         ILibraryManager libraryManager,
         ISessionManager jellyfinSessions,
+        ISubtitleEncoder subtitleEncoder,
         IServerApplicationHost appHost,
         ILogger<AIUpscaleController> logger)
     {
@@ -65,6 +68,7 @@ public class AIUpscaleController : ControllerBase
         _mediaScanner = mediaScanner;
         _libraryManager = libraryManager;
         _jellyfinSessions = jellyfinSessions;
+        _subtitleEncoder = subtitleEncoder;
         _appHost = appHost;
         _logger = logger;
     }
@@ -800,6 +804,32 @@ public class AIUpscaleController : ControllerBase
             .StopSessionsForItemAsync(itemId, userId, cancellationToken)
             .ConfigureAwait(false);
 
+        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId);
+        int? activeAudioIndex = session?.PlayState?.AudioStreamIndex;
+        int? activeSubIndex = session?.PlayState?.SubtitleStreamIndex;
+
+        IReadOnlyList<MediaStream> itemStreams = item.GetMediaStreams();
+        int? audioOrdinal = ResolveEmbeddedStreamOrdinal(itemStreams, MediaStreamType.Audio, activeAudioIndex);
+        int? burnSubOrdinal = null;
+        int? burnedSubStreamIndex = null;
+
+        if (activeSubIndex.HasValue)
+        {
+            MediaStream? selectedSub = itemStreams.FirstOrDefault(s =>
+                s.Type == MediaStreamType.Subtitle && s.Index == activeSubIndex.Value);
+            if (selectedSub is not null &&
+                !selectedSub.IsExternal &&
+                !selectedSub.IsTextSubtitleStream &&
+                RealtimeSessionManager.ResolveSubtitleDeliveryFormat(selectedSub.Codec) is null)
+            {
+                burnSubOrdinal = ResolveEmbeddedStreamOrdinal(itemStreams, MediaStreamType.Subtitle, activeSubIndex);
+                if (burnSubOrdinal.HasValue)
+                {
+                    burnedSubStreamIndex = activeSubIndex.Value;
+                }
+            }
+        }
+
         RealtimeSessionRecord rtRecord;
         try
         {
@@ -817,7 +847,12 @@ public class AIUpscaleController : ControllerBase
                     TargetHeight = request.TargetHeight,
                     ModelId = request.ModelId,
                     Codec = request.Codec,
-                    Precision = request.Precision
+                    Precision = request.Precision,
+                    MediaSourceId = realMediaSourceId ?? item.Id.ToString("N"),
+                    AudioStreamOrdinal = audioOrdinal,
+                    SubtitleStreamIndex = activeSubIndex,
+                    BurnSubtitleOrdinal = burnSubOrdinal,
+                    BurnedSubtitleStreamIndex = burnedSubStreamIndex
                 },
                 cancellationToken).ConfigureAwait(false);
         }
@@ -832,7 +867,6 @@ public class AIUpscaleController : ControllerBase
 
         rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
 
-        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId);
         bool switchedViaSession = false;
 
         if (session is not null)
@@ -998,6 +1032,91 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
+    /// Serves time-shifted text/ASS/WebVTT subtitles aligned to the real-time AI upscale HLS session's
+    /// <see cref="RealtimeSessionRecord.StartSeconds"/> so subtitles stay visible and perfectly in sync
+    /// on both Jellyfin Web (JASSUB / HTML5 track) and Jellyfin Media Player (mpv / libass).
+    /// </summary>
+    [HttpGet("Stream/{sessionId}/Subtitles/{streamIndex:int}.{format}")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GetRealtimeSubtitles(
+        [FromRoute] string sessionId,
+        [FromRoute] int streamIndex,
+        [FromRoute] string format,
+        [FromQuery] string? st = null,
+        CancellationToken cancellationToken = default)
+    {
+        bool authorized = (User.Identity?.IsAuthenticated == true)
+            || _sessionManager.ValidateStreamToken(sessionId, st);
+        if (!authorized)
+        {
+            return Unauthorized();
+        }
+
+        RealtimeSessionRecord? record = _sessionManager.GetSession(sessionId);
+        if (record is null)
+        {
+            return NotFound();
+        }
+
+        BaseItem? item = _libraryManager.GetItemById(record.ItemId);
+        if (item is null)
+        {
+            return NotFound();
+        }
+
+        string normalizedFormat = format.Trim().ToLowerInvariant() switch
+        {
+            "ass" or "ssa" => "ass",
+            "vtt" or "webvtt" => "vtt",
+            "srt" or "subrip" => "srt",
+            _ => string.Empty
+        };
+
+        if (string.IsNullOrEmpty(normalizedFormat))
+        {
+            return BadRequest(new { error = $"Unsupported subtitle format '{format}'." });
+        }
+
+        string contentType = normalizedFormat switch
+        {
+            "ass" => "text/x-ssa; charset=utf-8",
+            "srt" => "application/x-subrip; charset=utf-8",
+            _ => "text/vtt; charset=utf-8"
+        };
+
+        string mediaSourceId = string.IsNullOrWhiteSpace(record.MediaSourceId)
+            ? item.Id.ToString("N")
+            : record.MediaSourceId;
+        long startTimeTicks = (long)Math.Round(Math.Max(0.0, record.StartSeconds) * TimeSpan.TicksPerSecond);
+
+        try
+        {
+            Stream subtitleStream = await _subtitleEncoder.GetSubtitles(
+                item,
+                mediaSourceId,
+                streamIndex,
+                normalizedFormat,
+                startTimeTicks,
+                endTimeTicks: 0,
+                preserveOriginalTimestamps: false,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            Response.Headers.CacheControl = "no-store";
+            return File(subtitleStream, contentType);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to extract {Format} subtitles (stream {Index}) for AI session {SessionId}.",
+                normalizedFormat,
+                streamIndex,
+                sessionId);
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
     /// Serves embedded Web UI scripts and stylesheets (<c>aiupscale.js</c>, <c>aiupscale.css</c>)
     /// injected via File Transformation or the JavaScript Injector plugin.
     /// </summary>
@@ -1083,6 +1202,35 @@ public class AIUpscaleController : ControllerBase
             Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
             BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
         };
+    }
+
+    private static int? ResolveEmbeddedStreamOrdinal(
+        IReadOnlyList<MediaStream> streams,
+        MediaStreamType streamType,
+        int? jellyfinStreamIndex)
+    {
+        if (!jellyfinStreamIndex.HasValue)
+        {
+            return null;
+        }
+
+        int ordinal = 0;
+        foreach (MediaStream s in streams)
+        {
+            if (s.Type != streamType || s.IsExternal)
+            {
+                continue;
+            }
+
+            if (s.Index == jellyfinStreamIndex.Value)
+            {
+                return ordinal;
+            }
+
+            ordinal++;
+        }
+
+        return null;
     }
 
     private SessionInfo? FindCallerPlaybackSession(Guid userId, string? deviceId)

@@ -141,17 +141,66 @@ public sealed class WebClientInjectionMiddleware
             ms["RequiresClosing"] = false;
             ms["IsInfiniteStream"] = false;
 
+            if (session.SubtitleStreamIndex.HasValue)
+            {
+                ms["DefaultSubtitleStreamIndex"] = session.SubtitleStreamIndex.Value;
+            }
+
             if (ms["MediaStreams"] is JsonArray streams)
             {
+                bool updatedVideo = false;
+                string tokenQuery = string.IsNullOrEmpty(session.StreamToken)
+                    ? string.Empty
+                    : $"?st={Uri.EscapeDataString(session.StreamToken)}";
+
                 foreach (JsonNode? stNode in streams)
                 {
-                    if (stNode is JsonObject stream &&
-                        string.Equals(stream["Type"]?.GetValue<string>(), "Video", StringComparison.OrdinalIgnoreCase))
+                    if (stNode is not JsonObject stream)
+                    {
+                        continue;
+                    }
+
+                    string? streamType = stream["Type"]?.GetValue<string>();
+                    if (!updatedVideo && string.Equals(streamType, "Video", StringComparison.OrdinalIgnoreCase))
                     {
                         stream["Width"] = session.OutputWidth;
                         stream["Height"] = session.OutputHeight;
                         stream["Codec"] = videoCodec;
-                        break;
+                        updatedVideo = true;
+                        continue;
+                    }
+
+                    if (!string.Equals(streamType, "Subtitle", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    int? subIdx = stream["Index"]?.GetValue<int>();
+                    if (!subIdx.HasValue)
+                    {
+                        continue;
+                    }
+
+                    if (session.BurnedSubtitleStreamIndex == subIdx.Value)
+                    {
+                        stream["DeliveryMethod"] = "Encode";
+                        stream["IsExternal"] = false;
+                        stream["DeliveryUrl"] = null;
+                        continue;
+                    }
+
+                    string? subCodec = stream["Codec"]?.GetValue<string>();
+                    bool isTextStream = stream["IsTextSubtitleStream"]?.GetValue<bool>() ?? false;
+                    string? deliveryExt = RealtimeSessionManager.ResolveSubtitleDeliveryFormat(subCodec)
+                        ?? (isTextStream ? "vtt" : null);
+
+                    if (deliveryExt is not null)
+                    {
+                        stream["DeliveryMethod"] = "External";
+                        stream["IsExternal"] = true;
+                        stream["IsExternalUrl"] = false;
+                        stream["SupportsExternalStream"] = true;
+                        stream["DeliveryUrl"] = $"/AIUpscale/Stream/{session.SessionId}/Subtitles/{subIdx.Value}.{deliveryExt}{tokenQuery}";
                     }
                 }
             }

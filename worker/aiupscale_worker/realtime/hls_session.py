@@ -40,6 +40,8 @@ class RealtimeSessionRequest(BaseModel):
     cq: int = Field(default=22, ge=10, le=40)
     preset: str = "p2"
     audio_policy: str = "copy"  # copy | aac
+    audio_stream_index: int | None = Field(default=None, ge=0)
+    burn_subtitle_index: int | None = Field(default=None, ge=0)
     segment_seconds: float = Field(default=2.0, ge=1.0, le=10.0)
     lookahead_segments: int = Field(default=2, ge=1, le=5)
     gpu_index: int = 0
@@ -80,6 +82,8 @@ def build_hls_encoder_command(
     preset: str,
     audio_policy: str,
     source_audio_codecs: list[str],
+    audio_stream_index: int | None = None,
+    burn_subtitle_index: int | None = None,
     segment_seconds: float,
     gpu: GpuCapabilities | None,
     allow_cpu_fallback: bool,
@@ -111,14 +115,32 @@ def build_hls_encoder_command(
     ]
 
     has_audio = len(source_audio_codecs) > 0
-    if has_audio:
+    burn_subs = burn_subtitle_index is not None and burn_subtitle_index >= 0
+    if has_audio or burn_subs:
         if start_seconds > 0:
             cmd.extend(["-ss", f"{start_seconds:.6f}"])
         cmd.extend(["-i", source_path])
 
-    cmd.extend(["-map", "0:v:0"])
+    if burn_subs:
+        # Overlay bitmap subtitles (PGS / DVD VobSub) scaled onto the already-upscaled video.
+        filter_expr = (
+            f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=lanczos[sub];"
+            "[0:v:0][sub]overlay=shortest=1:eof_action=pass[vout]"
+        )
+        cmd.extend(["-filter_complex", filter_expr, "-map", "[vout]"])
+    else:
+        cmd.extend(["-map", "0:v:0"])
+
     if has_audio:
-        cmd.extend(["-map", "1:a:0?"])
+        audio_idx = (
+            audio_stream_index
+            if (
+                audio_stream_index is not None
+                and 0 <= audio_stream_index < len(source_audio_codecs)
+            )
+            else 0
+        )
+        cmd.extend(["-map", f"1:a:{audio_idx}?"])
 
     cmd.extend(["-c:v", resolved_codec, "-pix_fmt", "yuv420p"])
     if is_nvenc:
@@ -136,8 +158,8 @@ def build_hls_encoder_command(
     cmd.extend(["-force_key_frames", f"expr:gte(t,n_forced*{segment_seconds:.3f})"])
 
     if has_audio:
-        first_audio = source_audio_codecs[0].lower()
-        if audio_policy == "copy" and first_audio in ("aac", "mp3"):
+        selected_audio = source_audio_codecs[audio_idx].lower()
+        if audio_policy == "copy" and selected_audio in ("aac", "mp3"):
             cmd.extend(["-c:a", "copy"])
         else:
             cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
@@ -347,6 +369,8 @@ class HlsSession:
             preset=self._request.preset,
             audio_policy=self._request.audio_policy,
             source_audio_codecs=self._meta.audio_codecs,
+            audio_stream_index=self._request.audio_stream_index,
+            burn_subtitle_index=self._request.burn_subtitle_index,
             segment_seconds=self._request.segment_seconds,
             gpu=self._gpu,
             allow_cpu_fallback=self._request.allow_cpu_fallback,
