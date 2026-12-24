@@ -292,3 +292,24 @@ public sealed class WorkerJobListResponse
     [JsonPropertyName("jobs")]
     public List<WorkerJobManifest> Jobs { get; set; } = [];
 }
+
+public sealed class WorkerVisualClassificationResult
+{
+    [JsonPropertyName("classification")]
+    public string Classification { get; set; } = "uncertain";
+
+    [JsonPropertyName("animation_probability")]
+    public double AnimationProbability { get; set; }
+
+    [JsonPropertyName("frames_sampled")]
+    public int FramesSampled { get; set; }
+
+    [JsonPropertyName("flat_region_ratio")]
+    public double FlatRegionRatio { get; set; }
+
+    [JsonPropertyName("palette_concentration")]
+    public double PaletteConcentration { get; set; }
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = string.Empty;
+}

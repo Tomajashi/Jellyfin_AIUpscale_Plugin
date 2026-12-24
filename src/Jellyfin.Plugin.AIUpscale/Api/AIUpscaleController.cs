@@ -1,11 +1,13 @@
 using System.Net.Mime;
 using System.Security.Claims;
 using Jellyfin.Plugin.AIUpscale.Configuration;
+using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
 using Jellyfin.Plugin.AIUpscale.Worker;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -24,6 +26,8 @@ public class AIUpscaleController : ControllerBase
 {
     private readonly IWorkerClient _worker;
     private readonly JobManager _jobManager;
+    private readonly ContentClassifier _classifier;
+    private readonly ModelRecommender _recommender;
     private readonly ILibraryManager _libraryManager;
     private readonly ILogger<AIUpscaleController> _logger;
 
@@ -33,11 +37,15 @@ public class AIUpscaleController : ControllerBase
     public AIUpscaleController(
         IWorkerClient worker,
         JobManager jobManager,
+        ContentClassifier classifier,
+        ModelRecommender recommender,
         ILibraryManager libraryManager,
         ILogger<AIUpscaleController> logger)
     {
         _worker = worker;
         _jobManager = jobManager;
+        _classifier = classifier;
+        _recommender = recommender;
         _libraryManager = libraryManager;
         _logger = logger;
     }
@@ -246,6 +254,17 @@ public class AIUpscaleController : ControllerBase
             return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
         }
 
+        if (string.IsNullOrWhiteSpace(request.ModelId) ||
+            string.Equals(request.ModelId, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            ModelRecommendationResult rec = await RecommendForItemAsync(
+                item,
+                UpscaleMode.PreUpscale,
+                allowVisualCheck: true,
+                cancellationToken).ConfigureAwait(false);
+            request.ModelId = rec.RecommendedModelId;
+        }
+
         UpscaleJob job = _jobManager.EnqueueJob(item.Id, item.Name ?? item.Id.ToString("N"), item.Path, userId, request);
 
         try
@@ -336,6 +355,106 @@ public class AIUpscaleController : ControllerBase
 
         bool found = await _jobManager.CancelJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
         return found ? Ok(new { jobId, cancelled = true, deleteCache }) : NotFound();
+    }
+
+    /// <summary>
+    /// Analyzes item metadata (plus optional worker visual check for uncertain items)
+    /// and recommends the best upscaling model for either pre-upscaling or real-time playback.
+    /// </summary>
+    [HttpGet("Recommend/{itemId:guid}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<ModelRecommendationResult>> RecommendModel(
+        [FromRoute] Guid itemId,
+        [FromQuery] string mode = "preupscale",
+        [FromQuery] bool allowVisualCheck = true,
+        CancellationToken cancellationToken = default)
+    {
+        BaseItem? item = _libraryManager.GetItemById(itemId);
+        if (item is null)
+        {
+            return NotFound(new { error = $"Library item {itemId} not found." });
+        }
+
+        UpscaleMode parsedMode = string.Equals(mode, "realtime", StringComparison.OrdinalIgnoreCase)
+            ? UpscaleMode.Realtime
+            : UpscaleMode.PreUpscale;
+
+        ModelRecommendationResult result = await RecommendForItemAsync(
+            item,
+            parsedMode,
+            allowVisualCheck,
+            cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    private async Task<ModelRecommendationResult> RecommendForItemAsync(
+        BaseItem item,
+        UpscaleMode mode,
+        bool allowVisualCheck,
+        CancellationToken cancellationToken)
+    {
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        ContentMetadataSnapshot snapshot = ContentMetadataSnapshot.FromBaseItem(item);
+        ContentClassificationResult classification = _classifier.Classify(snapshot);
+
+        if (classification.ContentClass == ContentClass.Uncertain &&
+            allowVisualCheck &&
+            !string.IsNullOrWhiteSpace(item.Path))
+        {
+            try
+            {
+                WorkerVisualClassificationResult visual = await _worker
+                    .ClassifyVisualAsync(item.Path, numSamples: 8, cancellationToken)
+                    .ConfigureAwait(false);
+                classification.UsedVisualCheck = true;
+                classification.VisualAnimationProbability = visual.AnimationProbability;
+                classification.Reasons.Add(visual.Reason);
+
+                if (string.Equals(visual.Classification, "animation", StringComparison.OrdinalIgnoreCase))
+                {
+                    classification.ContentClass = ContentClass.Animation;
+                }
+                else if (string.Equals(visual.Classification, "live_action", StringComparison.OrdinalIgnoreCase))
+                {
+                    classification.ContentClass = ContentClass.LiveAction;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Visual classification fallback skipped for item {ItemId}.", item.Id);
+            }
+        }
+
+        SourceVideoMetrics sourceMetrics = ExtractSourceMetrics(item);
+
+        List<WorkerModelStatus> models = [];
+        List<WorkerBenchmarkResult> benchmarks = [];
+        try
+        {
+            models = await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false);
+            benchmarks = await _worker.GetBenchmarksAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Worker unavailable while fetching models/benchmarks for recommendation.");
+        }
+
+        return _recommender.Recommend(classification, sourceMetrics, mode, models, benchmarks, config);
+    }
+
+    private static SourceVideoMetrics ExtractSourceMetrics(BaseItem item)
+    {
+        MediaStream? videoStream = item.GetMediaStreams()
+            .FirstOrDefault(s => s.Type == MediaStreamType.Video);
+        return new SourceVideoMetrics
+        {
+            Width = videoStream?.Width ?? item.Width,
+            Height = videoStream?.Height ?? item.Height,
+            Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
+            BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
+        };
     }
 
     private (Guid UserId, bool IsAdmin) GetCallerIdentity()

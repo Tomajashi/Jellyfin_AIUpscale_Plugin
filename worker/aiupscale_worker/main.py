@@ -26,6 +26,10 @@ from aiupscale_worker.backends.tensorrt_backend import (
 from aiupscale_worker.batch.job_runner import BatchJobManager, EventBus
 from aiupscale_worker.batch.manifest import JobManifest, JobSettings
 from aiupscale_worker.config import WorkerSettings, get_settings
+from aiupscale_worker.detection.visual_classifier import (
+    VisualClassificationResult,
+    classify_video_visually,
+)
 from aiupscale_worker.gpu.benchmark import (
     BenchmarkResult,
     BenchmarkStore,
@@ -59,6 +63,11 @@ class CreateJobRequest(BaseModel):
     output_path: str
     settings: JobSettings = Field(default_factory=JobSettings)
     auto_start: bool = True
+
+
+class VisualClassifyRequest(BaseModel):
+    video_path: str
+    num_samples: int = Field(default=8, ge=1, le=16)
 
 
 def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
@@ -362,6 +371,22 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         finally:
             with contextlib.suppress(Exception):
                 event_bus.unsubscribe(q)
+
+    @app.post("/classify/visual", dependencies=[Depends(verify_api_key)])
+    def classify_visual(req: VisualClassifyRequest) -> VisualClassificationResult:
+        try:
+            return classify_video_visually(
+                req.video_path,
+                num_samples=req.num_samples,
+                ffmpeg_path=resolved.ffmpeg_path,
+                ffprobe_path=resolved.ffprobe_path,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"Visual classification failed: {exc}"
+            ) from exc
 
     return app
 
