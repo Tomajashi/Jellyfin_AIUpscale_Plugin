@@ -1,0 +1,293 @@
+"""Regression tests for TensorRT / CUDA memory safety, dynamic shapes, and scale detection."""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from aiupscale_worker.backends.base import TileConfig
+from aiupscale_worker.backends.tensorrt_backend import (
+    TensorRTBackend,
+    effective_tile_config_for_profile,
+    pad_frame_for_profile,
+    trt_dtype_to_torch,
+)
+from aiupscale_worker.gpu.capabilities import GpuCapabilities
+from aiupscale_worker.models.engine_cache import DynamicShapeProfile, EngineCache
+from aiupscale_worker.models.registry import ModelRegistry
+
+
+def test_pad_frame_for_profile_handles_small_edge_tiles() -> None:
+    tile = np.full((40, 50, 3), 128, dtype=np.uint8)
+    padded, orig_h, orig_w = pad_frame_for_profile(tile, min_height=64, min_width=64)
+
+    assert (orig_h, orig_w) == (40, 50)
+    assert padded.shape == (64, 64, 3)
+    assert np.all(padded == 128)
+
+
+def test_effective_tile_config_enforces_profile_max_bounds() -> None:
+    # Oversized 4K frame on a 1080p TRT profile must auto-enable tiling within 1080p max bounds
+    cfg = effective_tile_config_for_profile(
+        TileConfig(tile_size=0, overlap=16),
+        2160,
+        3840,
+        max_height=1080,
+        max_width=1920,
+    )
+    assert cfg.tile_size > 0
+    assert cfg.tile_size + 2 * cfg.overlap <= 1080
+
+    # User tile_size larger than profile max must be clamped safely
+    clamped = effective_tile_config_for_profile(
+        TileConfig(tile_size=1200, overlap=32),
+        1080,
+        1920,
+        max_height=1080,
+        max_width=1920,
+    )
+    assert clamped.tile_size + 2 * clamped.overlap <= 1080
+
+
+def test_realesr_animevideo_v3_has_true_4x_scale_and_v2_profile(tmp_path: Path) -> None:
+    registry = ModelRegistry(tmp_path)
+    spec = registry.get_spec("2x_realesr_animevideo_v3")
+    assert spec is not None
+    assert spec.scale == 4
+
+    profile = DynamicShapeProfile()
+    assert profile.min_height == 64
+    assert profile.min_width == 64
+
+
+def test_trt_dtype_to_torch_mapping() -> None:
+    fake_torch = types.SimpleNamespace(
+        float32="f32",
+        float16="f16",
+        bfloat16="bf16",
+        int32="i32",
+        int64="i64",
+        uint8="u8",
+    )
+    assert trt_dtype_to_torch("DataType.FLOAT", fake_torch) == "f32"
+    assert trt_dtype_to_torch("DataType.HALF", fake_torch) == "f16"
+    assert trt_dtype_to_torch("DataType.BF16", fake_torch) == "bf16"
+
+
+def test_tensorrt_10_backend_queries_actual_scale_uses_nonzero_stream_and_pads_small_tile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate TRT 10.x with a 4x engine passed scale=2 to verify zero buffer overrun."""
+    recorded: dict[str, Any] = {
+        "set_device_calls": [],
+        "executed_streams": [],
+        "input_shapes": [],
+        "allocated_output_shapes": [],
+    }
+
+    class FakeTensor:
+        def __init__(self, arr: np.ndarray, dtype: str = "float32") -> None:
+            self._arr = np.ascontiguousarray(arr)
+            self.dtype = dtype
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        def permute(self, *dims: int) -> FakeTensor:
+            return FakeTensor(np.transpose(self._arr, dims), self.dtype)
+
+        def unsqueeze(self, axis: int) -> FakeTensor:
+            return FakeTensor(np.expand_dims(self._arr, axis=axis), self.dtype)
+
+        def squeeze(self, axis: int) -> FakeTensor:
+            return FakeTensor(np.squeeze(self._arr, axis=axis), self.dtype)
+
+        def contiguous(self) -> FakeTensor:
+            return FakeTensor(np.ascontiguousarray(self._arr), self.dtype)
+
+        def to(self, device: Any = None, dtype: Any = None) -> FakeTensor:
+            dt = dtype or self.dtype
+            np_dt = np.uint8 if dt == "uint8" else np.float32
+            return FakeTensor(self._arr.astype(np_dt), dt)
+
+        def div_(self, val: float) -> FakeTensor:
+            self._arr = self._arr / val
+            return self
+
+        def clamp_(self, lo: float, hi: float) -> FakeTensor:
+            self._arr = np.clip(self._arr, lo, hi)
+            return self
+
+        def mul_(self, val: float) -> FakeTensor:
+            self._arr = self._arr * val
+            return self
+
+        def round_(self) -> FakeTensor:
+            self._arr = np.round(self._arr)
+            return self
+
+        def cpu(self) -> FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+        def data_ptr(self) -> int:
+            return id(self._arr)
+
+    class FakeStream:
+        cuda_stream = 0xDEADBEEF
+
+        def __init__(self, device: Any = None) -> None:
+            self.synced = 0
+
+        def synchronize(self) -> None:
+            self.synced += 1
+
+    class FakeStreamCtx:
+        def __init__(self, stream: FakeStream) -> None:
+            self._stream = stream
+
+        def __enter__(self) -> FakeStream:
+            return self._stream
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.float16 = "float16"  # type: ignore[attr-defined]
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.int32 = "int32"  # type: ignore[attr-defined]
+    fake_torch.int64 = "int64"  # type: ignore[attr-defined]
+    fake_torch.uint8 = "uint8"  # type: ignore[attr-defined]
+    fake_torch.device = lambda s: s  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: FakeTensor(arr)  # type: ignore[attr-defined]
+
+    def fake_empty(
+        shape: tuple[int, ...], device: Any = None, dtype: Any = "float32"
+    ) -> FakeTensor:
+        recorded["allocated_output_shapes"].append(shape)
+        return FakeTensor(np.full(shape, 0.5, dtype=np.float32), dtype)
+
+    fake_torch.empty = fake_empty  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        set_device=lambda idx: recorded["set_device_calls"].append(idx),
+        Stream=FakeStream,
+        stream=lambda s: FakeStreamCtx(s),
+        synchronize=lambda _idx=0: None,
+        empty_cache=lambda: None,
+    )
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self._in_shape: tuple[int, ...] = (1, 3, 720, 1280)
+            self._addresses: dict[str, int] = {}
+
+        def set_input_shape(self, name: str, shape: tuple[int, ...]) -> bool:
+            _, _, h, w = shape
+            if h < 64 or w < 64 or h > 1080 or w > 1920:
+                return False
+            self._in_shape = shape
+            recorded["input_shapes"].append(shape)
+            return True
+
+        def get_tensor_shape(self, name: str) -> tuple[int, ...]:
+            b, c, h, w = self._in_shape
+            return (b, c, h * 4, w * 4)  # Actual 4x engine!
+
+        def set_tensor_address(self, name: str, ptr: int) -> bool:
+            self._addresses[name] = ptr
+            return True
+
+        def execute_async_v3(self, stream_ptr: int) -> bool:
+            assert stream_ptr != 0, "execute_async_v3 must not receive legacy null stream 0"
+            recorded["executed_streams"].append(stream_ptr)
+            return True
+
+    class FakeEngine:
+        num_io_tensors = 2
+
+        def get_tensor_name(self, idx: int) -> str:
+            return "input" if idx == 0 else "output"
+
+        def get_tensor_mode(self, name: str) -> str:
+            return "INPUT" if name == "input" else "OUTPUT"
+
+        def get_tensor_dtype(self, name: str) -> str:
+            return "DataType.FLOAT"
+
+        def get_tensor_profile_shape(self, name: str, prof: int) -> tuple[tuple[int, ...], ...]:
+            return ((1, 3, 64, 64), (1, 3, 720, 1280), (1, 3, 1080, 1920))
+
+        def create_execution_context(self) -> FakeContext:
+            return FakeContext()
+
+    fake_trt = types.ModuleType("tensorrt")
+    fake_trt.__version__ = "10.16.1.11"  # type: ignore[attr-defined]
+    fake_trt.Logger = types.SimpleNamespace(WARNING=1)  # type: ignore[attr-defined]
+    fake_trt.Logger = type("Logger", (), {"WARNING": 1, "__init__": lambda self, lvl: None})  # type: ignore[attr-defined]
+    fake_trt.TensorIOMode = types.SimpleNamespace(INPUT="INPUT", OUTPUT="OUTPUT")  # type: ignore[attr-defined]
+    fake_trt.Runtime = type(  # type: ignore[attr-defined]
+        "Runtime",
+        (),
+        {
+            "__init__": lambda self, logger: None,
+            "deserialize_cuda_engine": lambda self, data: FakeEngine(),
+        },
+    )
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    weight = tmp_path / "realesr-animevideov3.pth"
+    weight.write_bytes(b"fake-weights")
+    cache = EngineCache(tmp_path / "data")
+    gpu = GpuCapabilities(
+        index=0,
+        name="NVIDIA GeForce RTX 4070",
+        uuid="GPU-TEST",
+        compute_major=8,
+        compute_minor=9,
+        architecture="ada",
+        required_runtime_tier="modern",
+        tier_compatible=True,
+        total_vram_mb=12288,
+        free_vram_mb=10000,
+        recommended_precision="fp16",
+        supports_fp16_fast=True,
+        supports_bf16=True,
+        supports_hevc_bframes=True,
+    )
+
+    backend = TensorRTBackend(
+        engine_cache=cache,
+        model_id="2x_realesr_animevideo_v3",
+        gpu=gpu,
+        precision="fp16",
+    )
+    engine_file = tmp_path / "cached.engine"
+    engine_file.write_bytes(b"fake-engine")
+    monkeypatch.setattr(backend, "ensure_engine", lambda _p, _s: engine_file)
+
+    # Pass wrong scale=2; backend must auto-detect 4x from TensorRT engine output shape!
+    backend.load_model(weight, scale=2)
+    assert backend.scale == 4
+
+    # Small 40x50 frame below profile min 64x64 must be padded to 64x64 and cropped back to 160x200!
+    small_frame = np.zeros((40, 50, 3), dtype=np.uint8)
+    out = backend.upscale_frame(small_frame)
+    assert out.shape == (160, 200, 3)
+    assert recorded["input_shapes"][-1] == (1, 3, 64, 64)
+    assert recorded["allocated_output_shapes"][-1] == (1, 3, 256, 256)
+    assert recorded["executed_streams"] == [0xDEADBEEF]
+    assert len(recorded["set_device_calls"]) >= 2
+
+    backend.unload()

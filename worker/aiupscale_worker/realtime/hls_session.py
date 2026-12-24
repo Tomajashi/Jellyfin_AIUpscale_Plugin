@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 from pydantic import BaseModel, Field
 
-from aiupscale_worker.backends.base import UpscaleBackend
+from aiupscale_worker.backends.base import UpscaleBackend, choose_tile_size
 from aiupscale_worker.backends.tensorrt_backend import create_backend
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.models.engine_cache import EngineCache
@@ -246,6 +246,16 @@ class HlsSession:
             raise RuntimeError(f"Model '{spec.id}' is not installed.")
 
         if self._backend is None:
+            tile_cfg = (
+                choose_tile_size(
+                    self._gpu.free_vram_mb,
+                    self._meta.height,
+                    self._meta.width,
+                    spec.scale,
+                )
+                if self._gpu is not None
+                else None
+            )
             self._backend = create_backend(
                 model_id=spec.id,
                 model_path=self._registry.get_model_path(spec.id),
@@ -255,6 +265,7 @@ class HlsSession:
                 precision=self._request.precision,
                 gpu=self._gpu,
                 engine_cache=self._engine_cache,
+                tile_config=tile_cfg,
             )
             self._backend_name = self._backend.name
             self._precision = self._backend.precision
@@ -426,7 +437,7 @@ class HlsSession:
                     self._state = "completed"
         except BaseException as exc:
             if not stop_flag.is_set():
-                logger.warning("HLS session %s failed: %s", self.session_id, exc)
+                logger.exception("HLS session %s failed: %s", self.session_id, exc)
                 with self._lock:
                     self._state = "failed"
                     self._error = str(exc)

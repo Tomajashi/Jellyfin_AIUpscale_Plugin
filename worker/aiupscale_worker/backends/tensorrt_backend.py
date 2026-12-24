@@ -1,13 +1,15 @@
 """TensorRT inference backend supporting both TRT 10.x (modern) and TRT 8.6 (legacy Pascal/Volta).
 
 Pipeline: Spandrel PyTorch model -> ONNX (opset 17, dynamic H/W) -> cached TensorRT engine.
-Uses PyTorch CUDA tensors for zero-copy device pointers and CUDA streams (no pycuda needed).
+Uses PyTorch CUDA tensors on a dedicated non-default CUDA stream (no pycuda needed).
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +52,91 @@ def parse_trt_major_version(version: str) -> int:
     return int(digits) if digits else 0
 
 
+def pad_frame_for_profile(
+    frame_rgb: np.ndarray,
+    *,
+    min_height: int,
+    min_width: int,
+    max_height: int = 0,
+    max_width: int = 0,
+    align_multiple: int = 1,
+) -> tuple[np.ndarray, int, int]:
+    """Pad an HxWx3 frame using edge replication so its dimensions satisfy TRT profile minimums."""
+    orig_h, orig_w = frame_rgb.shape[:2]
+    target_h = max(orig_h, min_height)
+    target_w = max(orig_w, min_width)
+
+    if align_multiple > 1:
+        if target_h % align_multiple != 0:
+            target_h = ((target_h + align_multiple - 1) // align_multiple) * align_multiple
+        if target_w % align_multiple != 0:
+            target_w = ((target_w + align_multiple - 1) // align_multiple) * align_multiple
+
+    if max_height > 0:
+        target_h = min(target_h, max_height)
+    if max_width > 0:
+        target_w = min(target_w, max_width)
+
+    pad_h = max(0, target_h - orig_h)
+    pad_w = max(0, target_w - orig_w)
+    if pad_h == 0 and pad_w == 0:
+        return frame_rgb, orig_h, orig_w
+
+    padded = np.pad(frame_rgb, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+    return np.ascontiguousarray(padded), orig_h, orig_w
+
+
+def effective_tile_config_for_profile(
+    tile_config: TileConfig,
+    in_height: int,
+    in_width: int,
+    *,
+    max_height: int,
+    max_width: int,
+) -> TileConfig:
+    """Ensure tiling stays strictly within TensorRT's max optimization profile bounds."""
+    limit = min(max_height, max_width)
+    if limit <= 0:
+        return tile_config
+
+    overlap = max(0, tile_config.overlap)
+    safe_max_tile = max(64, limit - (2 * overlap))
+
+    if tile_config.tile_size > 0:
+        clamped = min(tile_config.tile_size, safe_max_tile)
+        return TileConfig(tile_size=clamped, overlap=min(overlap, clamped // 4))
+
+    if in_height > max_height or in_width > max_width:
+        auto_overlap = 16
+        auto_tile = max(64, min(512, limit - (2 * auto_overlap)))
+        return TileConfig(tile_size=auto_tile, overlap=min(auto_overlap, auto_tile // 4))
+
+    return tile_config
+
+
+def trt_dtype_to_torch(trt_dtype: Any, torch_mod: Any) -> Any:
+    """Map a TensorRT DataType enum to the corresponding PyTorch dtype."""
+    name = str(trt_dtype).upper()
+    if "HALF" in name or "FLOAT16" in name:
+        return torch_mod.float16
+    if "BF16" in name or "BFLOAT16" in name:
+        return torch_mod.bfloat16
+    if "INT32" in name:
+        return torch_mod.int32
+    if "INT64" in name:
+        return torch_mod.int64
+    if "UINT8" in name:
+        return torch_mod.uint8
+    return torch_mod.float32
+
+
 def export_spandrel_to_onnx(
     model_path: Path,
     onnx_path: Path,
     *,
     opset: int = ONNX_OPSET_VERSION,
-    sample_height: int = 64,
-    sample_width: int = 64,
+    sample_height: int = 128,
+    sample_width: int = 128,
 ) -> int:
     """Export a Spandrel-compatible .pth/.safetensors super-resolution model to ONNX."""
     import spandrel  # type: ignore[import-untyped]
@@ -71,22 +151,29 @@ def export_spandrel_to_onnx(
     dummy = torch.randn(1, 3, sample_height, sample_width, device=device, dtype=torch.float32)
 
     onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    export_kwargs: dict[str, Any] = {
+        "export_params": True,
+        "opset_version": opset,
+        "do_constant_folding": True,
+        "input_names": ["input"],
+        "output_names": ["output"],
+        "dynamic_axes": {
+            "input": {0: "batch", 2: "height", 3: "width"},
+            "output": {0: "batch", 2: "out_height", 3: "out_width"},
+        },
+    }
+    # PyTorch 2.6+ defaults to dynamo=True which can ignore dynamic_axes; force TorchScript export.
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
     with torch.inference_mode():
-        torch.onnx.export(
-            model,
-            (dummy,),
-            str(onnx_path),
-            export_params=True,
-            opset_version=opset,
-            do_constant_folding=True,
-            input_names=["input"],
-            output_names=["output"],
-            dynamic_axes={
-                "input": {0: "batch", 2: "height", 3: "width"},
-                "output": {0: "batch", 2: "out_height", 3: "out_width"},
-            },
-        )
-    return int(getattr(descriptor, "scale", 2) or 2)
+        out_sample = model(dummy)
+        torch.onnx.export(model, (dummy,), str(onnx_path), **export_kwargs)
+    if torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+
+    inferred_scale = int(out_sample.shape[2] // sample_height) if out_sample.ndim == 4 else 0
+    return inferred_scale or int(getattr(descriptor, "scale", 2) or 2)
 
 
 DEFAULT_SHAPE_PROFILE = DynamicShapeProfile()
@@ -164,9 +251,17 @@ class TensorRTBackend(UpscaleBackend):
         self._runtime: Any = None
         self._engine: Any = None
         self._context: Any = None
+        self._stream: Any = None
         self._trt_major = 0
         self._input_name = "input"
         self._output_name = "output"
+        self._input_dtype: Any = None
+        self._output_dtype: Any = None
+        self._profile_min_h = profile.min_height
+        self._profile_min_w = profile.min_width
+        self._profile_max_h = profile.max_height
+        self._profile_max_w = profile.max_width
+        self._infer_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -237,6 +332,11 @@ class TensorRTBackend(UpscaleBackend):
         if self._engine is None:
             raise RuntimeError(f"Failed to deserialize TensorRT engine: {engine_path}")
         self._context = self._engine.create_execution_context()
+        if self._context is None:
+            raise RuntimeError(f"Failed to create TensorRT execution context: {engine_path}")
+
+        device = torch.device(f"cuda:{self._gpu.index}")
+        self._stream = torch.cuda.Stream(device=device)
 
         if self._trt_major >= 10:
             for i in range(self._engine.num_io_tensors):
@@ -246,6 +346,30 @@ class TensorRTBackend(UpscaleBackend):
                     self._input_name = tname
                 else:
                     self._output_name = tname
+            self._input_dtype = trt_dtype_to_torch(
+                self._engine.get_tensor_dtype(self._input_name), torch
+            )
+            self._output_dtype = trt_dtype_to_torch(
+                self._engine.get_tensor_dtype(self._output_name), torch
+            )
+            min_s, opt_s, max_s = self._engine.get_tensor_profile_shape(self._input_name, 0)
+            self._profile_min_h, self._profile_min_w = int(min_s[2]), int(min_s[3])
+            self._profile_max_h, self._profile_max_w = int(max_s[2]), int(max_s[3])
+
+            if self._context.set_input_shape(self._input_name, tuple(int(d) for d in opt_s)):
+                out_s = tuple(int(d) for d in self._context.get_tensor_shape(self._output_name))
+                if len(out_s) == 4 and out_s[2] > 0 and opt_s[2] > 0:
+                    detected = out_s[2] // int(opt_s[2])
+                    if detected > 0 and detected != self._scale:
+                        logger.warning(
+                            "TensorRT engine for %s outputs %dx scale "
+                            "(catalog listed %dx); using %dx.",
+                            self._model_id,
+                            detected,
+                            self._scale,
+                            detected,
+                        )
+                        self._scale = detected
         else:
             for i in range(self._engine.num_bindings):
                 bname = self._engine.get_binding_name(i)
@@ -253,76 +377,193 @@ class TensorRTBackend(UpscaleBackend):
                     self._input_name = bname
                 else:
                     self._output_name = bname
+            in_idx = self._engine.get_binding_index(self._input_name)
+            out_idx = self._engine.get_binding_index(self._output_name)
+            self._input_dtype = trt_dtype_to_torch(self._engine.get_binding_dtype(in_idx), torch)
+            self._output_dtype = trt_dtype_to_torch(self._engine.get_binding_dtype(out_idx), torch)
+            min_s, opt_s, max_s = self._engine.get_profile_shape(0, in_idx)
+            self._profile_min_h, self._profile_min_w = int(min_s[2]), int(min_s[3])
+            self._profile_max_h, self._profile_max_w = int(max_s[2]), int(max_s[3])
+
+            if self._context.set_binding_shape(in_idx, tuple(int(d) for d in opt_s)):
+                out_s = tuple(int(d) for d in self._context.get_binding_shape(out_idx))
+                if len(out_s) == 4 and out_s[2] > 0 and opt_s[2] > 0:
+                    detected = out_s[2] // int(opt_s[2])
+                    if detected > 0 and detected != self._scale:
+                        logger.warning(
+                            "TensorRT 8.6 engine for %s outputs %dx scale "
+                            "(catalog listed %dx); using %dx.",
+                            self._model_id,
+                            detected,
+                            self._scale,
+                            detected,
+                        )
+                        self._scale = detected
+
+        logger.info(
+            "Loaded TensorRT %d engine for %s (scale=%dx, profile=%dx%d..%dx%d, in=%s, out=%s)",
+            self._trt_major,
+            self._model_id,
+            self._scale,
+            self._profile_min_w,
+            self._profile_min_h,
+            self._profile_max_w,
+            self._profile_max_h,
+            self._input_dtype,
+            self._output_dtype,
+        )
 
     def _infer_single_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
-        if self._context is None or self._engine is None:
-            raise RuntimeError("TensorRTBackend.load_model must be called before inference.")
+        with self._infer_lock:
+            if self._context is None or self._engine is None:
+                raise RuntimeError("TensorRTBackend.load_model must be called before inference.")
 
-        device = torch.device(f"cuda:{self._gpu.index}")
-        in_h, in_w = frame_rgb.shape[:2]
-        out_h, out_w = in_h * self._scale, in_w * self._scale
+            torch.cuda.set_device(self._gpu.index)
+            device = torch.device(f"cuda:{self._gpu.index}")
+            if self._stream is None:
+                self._stream = torch.cuda.Stream(device=device)
 
-        host_tensor = (
-            torch.from_numpy(np.ascontiguousarray(frame_rgb))
-            .permute(2, 0, 1)
-            .unsqueeze(0)
-            .pin_memory()
-        )
-        input_tensor = (
-            host_tensor.to(device=device, dtype=torch.float32, non_blocking=True)
-            .div_(255.0)
-            .contiguous()
-        )
-        output_tensor = torch.empty(
-            (1, 3, out_h, out_w),
-            device=device,
-            dtype=torch.float32,
-        )
-        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+            padded_rgb, orig_h, orig_w = pad_frame_for_profile(
+                frame_rgb,
+                min_height=self._profile_min_h,
+                min_width=self._profile_min_w,
+                max_height=self._profile_max_h,
+                max_width=self._profile_max_w,
+            )
+            in_h, in_w = padded_rgb.shape[:2]
+            if in_h > self._profile_max_h or in_w > self._profile_max_w:
+                raise RuntimeError(
+                    f"Input tile {in_w}x{in_h} exceeds TensorRT engine profile max "
+                    f"{self._profile_max_w}x{self._profile_max_h}."
+                )
 
-        if self._trt_major >= 10:
-            self._context.set_input_shape(self._input_name, tuple(input_tensor.shape))
-            self._context.set_tensor_address(self._input_name, int(input_tensor.data_ptr()))
-            self._context.set_tensor_address(self._output_name, int(output_tensor.data_ptr()))
-            if not self._context.execute_async_v3(stream_ptr):
-                raise RuntimeError("TensorRT 10.x execute_async_v3 failed.")
-        else:
-            in_idx = self._engine.get_binding_index(self._input_name)
-            out_idx = self._engine.get_binding_index(self._output_name)
-            self._context.set_binding_shape(in_idx, tuple(input_tensor.shape))
-            bindings = [0] * self._engine.num_bindings
-            bindings[in_idx] = int(input_tensor.data_ptr())
-            bindings[out_idx] = int(output_tensor.data_ptr())
-            if not self._context.execute_async_v2(bindings=bindings, stream_handle=stream_ptr):
-                raise RuntimeError("TensorRT 8.6 execute_async_v2 failed.")
+            in_dtype = self._input_dtype or torch.float32
+            out_dtype = self._output_dtype or torch.float32
+            stream_ptr = int(self._stream.cuda_stream)
 
-        torch.cuda.current_stream(device).synchronize()
-        out_np = (
-            output_tensor.squeeze(0)
-            .clamp_(0.0, 1.0)
-            .mul_(255.0)
-            .round_()
-            .to(dtype=torch.uint8)
-            .permute(1, 2, 0)
-            .cpu()
-            .numpy()
-        )
-        return np.ascontiguousarray(out_np)
+            with torch.cuda.stream(self._stream):
+                host_tensor = (
+                    torch.from_numpy(np.ascontiguousarray(padded_rgb))
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .contiguous()
+                )
+                input_tensor = (
+                    host_tensor.to(device=device, dtype=in_dtype)
+                    .div_(255.0)
+                    .contiguous()
+                )
+                in_shape = tuple(int(d) for d in input_tensor.shape)
+
+                if self._trt_major >= 10:
+                    if not self._context.set_input_shape(self._input_name, in_shape):
+                        raise RuntimeError(
+                            f"TensorRT set_input_shape failed for {self._input_name}={in_shape} "
+                            f"(profile {self._profile_min_h}x{self._profile_min_w}.."
+                            f"{self._profile_max_h}x{self._profile_max_w})."
+                        )
+                    raw_out_shape = self._context.get_tensor_shape(self._output_name)
+                    out_shape = tuple(int(d) for d in raw_out_shape)
+                    if len(out_shape) != 4 or any(d <= 0 for d in out_shape):
+                        raise RuntimeError(
+                            f"Invalid TensorRT output shape {out_shape} for input {in_shape}."
+                        )
+                    output_tensor = torch.empty(out_shape, device=device, dtype=out_dtype)
+                    self._context.set_tensor_address(
+                        self._input_name, int(input_tensor.data_ptr())
+                    )
+                    self._context.set_tensor_address(
+                        self._output_name, int(output_tensor.data_ptr())
+                    )
+                    if not self._context.execute_async_v3(stream_ptr):
+                        raise RuntimeError(
+                            f"TensorRT 10.x execute_async_v3 failed for input {in_shape}."
+                        )
+                else:
+                    in_idx = self._engine.get_binding_index(self._input_name)
+                    out_idx = self._engine.get_binding_index(self._output_name)
+                    if not self._context.set_binding_shape(in_idx, in_shape):
+                        raise RuntimeError(
+                            f"TensorRT 8.6 set_binding_shape failed for {in_shape}."
+                        )
+                    out_shape = tuple(int(d) for d in self._context.get_binding_shape(out_idx))
+                    if len(out_shape) != 4 or any(d <= 0 for d in out_shape):
+                        raise RuntimeError(
+                            f"Invalid TensorRT 8.6 output shape {out_shape} for input {in_shape}."
+                        )
+                    output_tensor = torch.empty(out_shape, device=device, dtype=out_dtype)
+                    bindings = [0] * self._engine.num_bindings
+                    bindings[in_idx] = int(input_tensor.data_ptr())
+                    bindings[out_idx] = int(output_tensor.data_ptr())
+                    if not self._context.execute_async_v2(
+                        bindings=bindings, stream_handle=stream_ptr
+                    ):
+                        raise RuntimeError(
+                            f"TensorRT 8.6 execute_async_v2 failed for input {in_shape}."
+                        )
+
+                actual_scale = max(1, out_shape[2] // in_h)
+                if actual_scale != self._scale:
+                    self._scale = actual_scale
+
+                out_u8 = (
+                    output_tensor.squeeze(0)
+                    .to(dtype=torch.float32)
+                    .clamp_(0.0, 1.0)
+                    .mul_(255.0)
+                    .round_()
+                    .to(dtype=torch.uint8)
+                    .permute(1, 2, 0)
+                    .contiguous()
+                )
+                self._stream.synchronize()
+                out_np = out_u8.cpu().numpy()
+
+            crop_h = orig_h * self._scale
+            crop_w = orig_w * self._scale
+            return np.ascontiguousarray(out_np[:crop_h, :crop_w])
 
     def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
+        in_h, in_w = frame_rgb.shape[:2]
+        tile_cfg = effective_tile_config_for_profile(
+            self._tile_config,
+            in_h,
+            in_w,
+            max_height=self._profile_max_h,
+            max_width=self._profile_max_w,
+        )
         return run_tiled_inference(
             frame_rgb,
             self._infer_single_frame,
             self._scale,
-            self._tile_config,
+            tile_cfg,
         )
 
     def unload(self) -> None:
-        self._context = None
-        self._engine = None
-        self._runtime = None
+        with self._infer_lock:
+            try:
+                import torch  # type: ignore[import-untyped]
+
+                if self._stream is not None:
+                    self._stream.synchronize()
+                if torch.cuda.is_available():
+                    torch.cuda.set_device(self._gpu.index)
+                    torch.cuda.synchronize(self._gpu.index)
+            except Exception:
+                pass
+            self._context = None
+            self._engine = None
+            self._runtime = None
+            self._stream = None
+            try:
+                import torch  # type: ignore[import-untyped]
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def create_backend(

@@ -314,7 +314,7 @@ public sealed class WorkerClient : IWorkerClient
             HttpMethod.Post,
             "sessions",
             request,
-            timeout: TimeSpan.FromSeconds(45),
+            timeout: TimeSpan.FromSeconds(120),
             cancellationToken: cancellationToken);
 
     /// <inheritdoc />
