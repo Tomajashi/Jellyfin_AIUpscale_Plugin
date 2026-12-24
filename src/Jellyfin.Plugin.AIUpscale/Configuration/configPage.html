@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AI Upscale</title>
+</head>
+<body>
+  <div id="AIUpscaleConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-controller="__plugin/AIUpscaleConfigPageJs">
+    <div data-role="content">
+      <div class="content-primary">
+        <form id="AIUpscaleConfigForm">
+          <div class="sectionTitleContainer flex align-items-center">
+            <h2 class="sectionTitle">AI Upscale Settings</h2>
+          </div>
+
+          <div class="verticalSection">
+            <h3 class="sectionTitle">Docker Worker Connection</h3>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="WorkerUrl">Worker URL</label>
+              <input id="WorkerUrl" name="WorkerUrl" type="text" is="emby-input" placeholder="http://aiupscale-worker:7865" />
+              <div class="fieldDescription">URL of the Dockerized aiupscale-worker container (default port 7865).</div>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="WorkerApiKey">Worker API Key</label>
+              <input id="WorkerApiKey" name="WorkerApiKey" type="password" is="emby-input" />
+              <div class="fieldDescription">Must match AIUPSCALE_API_KEY configured on the worker container.</div>
+            </div>
+            <div class="fieldDescription" id="WorkerStatusBanner">Worker status: not checked yet.</div>
+            <button id="TestWorkerBtn" is="emby-button" type="button" class="raised button-submit">
+              <span>Test Worker Connection</span>
+            </button>
+          </div>
+
+          <div class="verticalSection">
+            <h3 class="sectionTitle">Real-Time &amp; Pre-Upscale Defaults</h3>
+            <div class="checkboxContainer checkboxContainer-withDescription">
+              <label class="emby-checkbox-label">
+                <input id="RealtimeEnabled" name="RealtimeEnabled" type="checkbox" is="emby-checkbox" />
+                <span>Enable real-time upscaling</span>
+              </label>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="DefaultTargetHeight">Default Target Height (px)</label>
+              <input id="DefaultTargetHeight" name="DefaultTargetHeight" type="number" is="emby-input" min="480" max="4320" />
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="NamingTemplate">Output Naming Template</label>
+              <input id="NamingTemplate" name="NamingTemplate" type="text" is="emby-input" />
+              <div class="fieldDescription">Example: {name} - AI {height}p</div>
+            </div>
+          </div>
+
+          <div>
+            <button is="emby-button" type="submit" class="raised button-submit block">
+              <span>Save</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

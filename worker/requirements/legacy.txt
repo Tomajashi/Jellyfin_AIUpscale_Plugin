@@ -1,0 +1,20 @@
+# Legacy runtime tier: Pascal (SM 6.0/6.1 - Tesla P4/P40/P100, GTX 10xx) and Volta (SM 7.0 - Tesla V100)
+# Requires Python 3.10 or 3.11 (TensorRT 8.6.1 has no cp312 wheels) and CUDA 12.6+ driver branch
+--extra-index-url https://download.pytorch.org/whl/cu126
+--extra-index-url https://pypi.nvidia.com
+
+torch==2.6.0
+torchvision==0.21.0
+tensorrt==8.6.1.post1
+spandrel>=0.4.1,<0.5.0
+onnx>=1.16.0,<1.18.0
+nvidia-ml-py>=12.560.0
+opencv-python-headless>=4.10.0
+pillow>=10.4.0
+safetensors>=0.4.5
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+httpx>=0.27.0
+numpy>=1.26.0,<2.0.0

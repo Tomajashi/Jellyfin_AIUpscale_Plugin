@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- Git repositories with extensions.objectformat=sha256 are not yet supported by Microsoft.Build.Tasks.Git -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+  </PropertyGroup>
+</Project>

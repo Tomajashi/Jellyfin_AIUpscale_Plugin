@@ -1,0 +1,40 @@
+name: Plugin CI (.NET 9)
+
+on:
+  push:
+    branches: [main, "milestone/**"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Jellyfin.Plugin.AIUpscale.sln"
+      - "Directory.Build.props"
+      - "build.yaml"
+      - ".github/workflows/plugin.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Jellyfin.Plugin.AIUpscale.sln"
+      - "Directory.Build.props"
+      - "build.yaml"
+      - ".github/workflows/plugin.yml"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore dependencies
+        run: dotnet restore Jellyfin.Plugin.AIUpscale.sln
+
+      - name: Build (Release)
+        run: dotnet build Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-restore
+
+      - name: Run unit tests
+        run: dotnet test Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-build --verbosity normal

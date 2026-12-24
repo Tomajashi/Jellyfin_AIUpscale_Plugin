@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Modern NVIDIA GPU worker image: Turing (T4 / RTX 20) and newer (SM >= 7.5), TensorRT 10.x
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    AIUPSCALE_HOST=0.0.0.0 \
+    AIUPSCALE_PORT=7865 \
+    AIUPSCALE_RUNTIME_TIER=modern \
+    AIUPSCALE_DATA_DIR=/data \
+    AIUPSCALE_CACHE_DIR=/cache
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.12 \
+        python3.12-venv \
+        python3-pip \
+        ffmpeg \
+        curl \
+        ca-certificates \
+        libgl1 \
+        libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3.12 -m venv /opt/venv
+
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /app
+COPY requirements/modern.txt /app/requirements/modern.txt
+RUN pip install --upgrade pip setuptools wheel \
+    && pip install -r /app/requirements/modern.txt
+
+COPY pyproject.toml README.md /app/
+COPY aiupscale_worker /app/aiupscale_worker
+RUN pip install --no-deps .
+
+RUN mkdir -p /data /cache
+
+EXPOSE 7865
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${AIUPSCALE_PORT}/health" || exit 1
+
+ENTRYPOINT ["aiupscale-worker"]
+CMD ["serve"]

@@ -1,0 +1,134 @@
+using MediaBrowser.Model.Plugins;
+
+namespace Jellyfin.Plugin.AIUpscale.Configuration;
+
+/// <summary>
+/// Persistent configuration for the Jellyfin AI Upscale plugin.
+/// </summary>
+public class PluginConfiguration : BasePluginConfiguration
+{
+    /// <summary>
+    /// Default port used by the Dockerized aiupscale-worker service (within 1000-7999).
+    /// </summary>
+    public const int DefaultWorkerPort = 7865;
+
+    /// <summary>
+    /// Gets or sets the base URL of the Dockerized aiupscale-worker service.
+    /// </summary>
+    public string WorkerUrl { get; set; } = $"http://aiupscale-worker:{DefaultWorkerPort}";
+
+    /// <summary>
+    /// Gets or sets the shared API key used to authenticate plugin requests to the worker.
+    /// </summary>
+    public string WorkerApiKey { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the HTTP request timeout in seconds for control calls to the worker.
+    /// </summary>
+    public int WorkerTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether real-time upscaling is enabled.
+    /// </summary>
+    public bool RealtimeEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent real-time upscaling sessions.
+    /// </summary>
+    public int MaxRealtimeSessions { get; set; } = 1;
+
+    /// <summary>
+    /// Gets or sets the preferred video encoder for real-time HLS streams.
+    /// </summary>
+    public string RealtimeCodec { get; set; } = "h264_nvenc";
+
+    /// <summary>
+    /// Gets or sets the default target vertical resolution (in pixels) for pre-upscaling jobs.
+    /// </summary>
+    public int DefaultTargetHeight { get; set; } = 1080;
+
+    /// <summary>
+    /// Gets or sets the default video encoder for pre-upscaling jobs.
+    /// </summary>
+    public string DefaultCodec { get; set; } = "hevc_nvenc";
+
+    /// <summary>
+    /// Gets or sets the default constant quality (CQ) level for NVENC encoding.
+    /// </summary>
+    public int DefaultCq { get; set; } = 20;
+
+    /// <summary>
+    /// Gets or sets the preferred model ID for animation content, or "auto" for automatic recommendation.
+    /// </summary>
+    public string AnimationModelId { get; set; } = "auto";
+
+    /// <summary>
+    /// Gets or sets the preferred model ID for live-action content, or "auto" for automatic recommendation.
+    /// </summary>
+    public string LiveActionModelId { get; set; } = "auto";
+
+    /// <summary>
+    /// Gets or sets where pre-upscaled files are stored.
+    /// </summary>
+    public OutputMode OutputMode { get; set; } = OutputMode.AlongsideAsVersion;
+
+    /// <summary>
+    /// Gets or sets the target output folder when <see cref="OutputMode"/> is <see cref="OutputMode.SeparateFolder"/>.
+    /// </summary>
+    public string OutputFolder { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets the filename template for pre-upscaled outputs.
+    /// </summary>
+    public string NamingTemplate { get; set; } = "{name} - AI {height}p";
+
+    /// <summary>
+    /// Gets or sets the shared chunk cache folder path accessible to the worker container.
+    /// </summary>
+    public string CacheFolder { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets how many days completed/abandoned chunk caches are retained before cleanup.
+    /// </summary>
+    public int CacheRetentionDays { get; set; } = 7;
+
+    /// <summary>
+    /// Gets or sets the target chunk duration in seconds for crash-safe resumable pre-upscaling.
+    /// </summary>
+    public int ChunkSeconds { get; set; } = 45;
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent pre-upscaling jobs.
+    /// </summary>
+    public int MaxConcurrentJobs { get; set; } = 1;
+
+    /// <summary>
+    /// Gets or sets the inference precision mode ("auto", "fp16", or "fp32").
+    /// </summary>
+    public string Precision { get; set; } = "auto";
+
+    /// <summary>
+    /// Gets or sets the CUDA GPU indices enabled for upscaling (empty means all detected GPUs).
+    /// </summary>
+    public int[] GpuIndices { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the dedicated GPU index for real-time playback (-1 means automatic selection).
+    /// </summary>
+    public int RealtimeGpuIndex { get; set; } = -1;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether CPU encoding fallback is allowed on GPUs without NVENC (e.g., H100).
+    /// </summary>
+    public bool AllowCpuEncodeFallback { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether only administrators (and allowed users) may enqueue pre-upscale jobs.
+    /// </summary>
+    public bool PreUpscaleAdminsOnly { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets user IDs explicitly permitted to start pre-upscale jobs when <see cref="PreUpscaleAdminsOnly"/> is true.
+    /// </summary>
+    public Guid[] AllowedUserIds { get; set; } = [];
+}

@@ -1,0 +1,21 @@
+# Modern runtime tier: Turing (SM 7.5), Ampere, Ada, Hopper, Blackwell
+# Requires Python 3.12 and NVIDIA CUDA 12.8+ driver branch
+--extra-index-url https://download.pytorch.org/whl/cu128
+--extra-index-url https://pypi.nvidia.com
+
+torch>=2.7.0,<2.9.0
+torchvision>=0.22.0,<0.24.0
+tensorrt>=10.7.0,<11.0.0
+spandrel>=0.4.1,<0.5.0
+onnx>=1.17.0,<2.0.0
+onnxscript>=0.2.0,<1.0.0
+nvidia-ml-py>=12.560.0
+opencv-python-headless>=4.10.0
+pillow>=10.4.0
+safetensors>=0.4.5
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+httpx>=0.27.0
+numpy>=1.26.0,<3.0.0

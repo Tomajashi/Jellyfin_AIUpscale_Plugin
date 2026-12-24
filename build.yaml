@@ -1,0 +1,18 @@
+name: "AI Upscale"
+guid: "e9d4f2a8-6b3c-4f91-9e5a-2c8d1f7b4a03"
+version: "0.1.0.0"
+targetAbi: "10.11.0.0"
+framework: "net9.0"
+overview: "Server-side NVIDIA GPU AI video upscaling (real-time and resumable pre-upscaling) for Jellyfin."
+description: >
+  Upscales low-resolution video on the server using NVIDIA GPUs with TensorRT and PyTorch.
+  Supports real-time playback upscaling matched to client resolution, crash-safe chunked
+  pre-upscaling saved as separate selectable versions, and metadata-based animation vs.
+  live-action model recommendation. Communicates with the Dockerized aiupscale-worker
+  service over HTTP/WebSocket (default port 7865).
+owner: "Tomajashi"
+category: "General"
+artifacts:
+  - "Jellyfin.Plugin.AIUpscale.dll"
+changelog: |-
+  - M0: Initial plugin and Docker worker scaffolding, CI workflows, and architecture spikes.
