@@ -126,12 +126,71 @@
     return m ? m[1] : null;
   }
 
-  function getLivePositionTicks(serverTicks) {
-    const videoEl = document.querySelector('video');
-    if (videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0 && !state.fallbackSession) {
-      return Math.floor(videoEl.currentTime * 10000000);
+  function parseClockToSeconds(text) {
+    if (!text) return null;
+    const firstPart = String(text).split('/')[0].trim();
+    const match = firstPart.match(/^(\d+):(\d{2})(?::(\d{2}))?$/);
+    if (!match) return null;
+    if (match[3] !== undefined) {
+      return parseInt(match[1], 10) * 3600 + parseInt(match[2], 10) * 60 + parseInt(match[3], 10);
     }
-    return serverTicks || 0;
+    return parseInt(match[1], 10) * 60 + parseInt(match[2], 10);
+  }
+
+  function formatTicksClock(ticks) {
+    if (!Number.isFinite(ticks) || ticks <= 0) return '0:00';
+    const totalSec = Math.floor(ticks / 10000000);
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
+  }
+
+  function getOsdPositionTicks() {
+    const selectors = [
+      '.videoOsdBottom .osdPositionText',
+      '.osdPositionText',
+      '.videoOsdBottom .osdTimeText',
+      '.osdTimeText',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (!el || !el.textContent) continue;
+      const sec = parseClockToSeconds(el.textContent);
+      if (sec !== null && sec >= 0) {
+        return sec * 10000000;
+      }
+    }
+    return null;
+  }
+
+  function getLivePositionTicks(serverTicks, isAlreadyAiActive) {
+    const videoEl = document.querySelector('video');
+    const videoSec = videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0
+      ? videoEl.currentTime
+      : null;
+    const videoTicks = videoSec !== null ? Math.floor(videoSec * 10000000) : 0;
+    const osdTicks = getOsdPositionTicks();
+    const srvTicks = Number.isFinite(serverTicks) && serverTicks > 0 ? serverTicks : 0;
+
+    // When already inside an AI HLS stream, video.currentTime / OSD reflects elapsed offset
+    // since the AI session's StartSeconds, which the server adds back to StartSeconds.
+    if (isAlreadyAiActive) {
+      if (videoTicks > 0) return videoTicks;
+      if (osdTicks !== null && osdTicks > 0) return osdTicks;
+      return srvTicks;
+    }
+
+    // When switching from Original -> AI Upscale, NEVER let a post-seek transcoded
+    // video.currentTime (which resets to ~0s on HLS transcodes) clobber the true movie position.
+    if (osdTicks !== null && osdTicks > 0) {
+      return osdTicks;
+    }
+    if (srvTicks > 0) {
+      return srvTicks;
+    }
+    return videoTicks;
   }
 
   async function fetchCurrentPlaybackState() {
@@ -244,8 +303,12 @@
 
     state.lastOptions = { res: resChoice, modelId, codec, precision };
     const bounds = resolveTargetBounds(resChoice);
-    const serverTicks = state.playbackState ? state.playbackState.PositionTicks : 0;
-    const positionTicks = getLivePositionTicks(serverTicks);
+    const freshPlayback = await fetchCurrentPlaybackState();
+    const activeNow = isRealtimeActiveNow();
+    const serverTicks = freshPlayback
+      ? freshPlayback.PositionTicks
+      : (state.playbackState ? state.playbackState.PositionTicks : 0);
+    const positionTicks = getLivePositionTicks(serverTicks, activeNow);
     const deviceId = getDeviceId();
 
     showToast(`Starting GPU AI Upscale stream (${bounds.height}p)…`, 6000);
@@ -271,8 +334,9 @@
 
       if (res && res.SwitchedViaSession) {
         closeRealtimePopover();
+        const atSuffix = res.PositionTicks > 0 ? ` (from ${formatTicksClock(res.PositionTicks)})` : '';
         showToast(
-          `AI Upscale active on ${res.Client || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'player')}: ${res.ModelId || 'auto'} → ${outLabel}`,
+          `AI Upscale active on ${res.Client || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'player')}: ${res.ModelId || 'auto'} → ${outLabel}${atSuffix}`,
           5000
         );
         setTimeout(() => fetchCurrentPlaybackState(), 1500);
@@ -332,7 +396,7 @@
         await stopFallbackHtml5Session(true);
       } else {
         const serverTicks = state.playbackState ? state.playbackState.PositionTicks : 0;
-        const positionTicks = getLivePositionTicks(serverTicks);
+        const positionTicks = getLivePositionTicks(serverTicks, true);
         await apiJson('AIUpscale/Playback/Restore', {
           method: 'POST',
           body: JSON.stringify({

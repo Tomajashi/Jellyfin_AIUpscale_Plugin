@@ -39,7 +39,7 @@ Many media libraries contain older 480p DVDs, 720p broadcasts, or classic anime 
 | **How it works** | Upscales live over HLS fMP4 on the fly as you watch | Upscales in the background into a permanent MKV file |
 | **How users activate it** | One-click **AI Upscale** button in Web/JMP player OSD, or native **Version** picker (`AI Upscale (Real-time)`) on every client (TV, Android, iOS, Web) | Click **AI Upscale…** on any movie/episode page (or Dashboard queue); once done, choose **Original** or **AI 1080p / AI 2160p** in Jellyfin's Version selector |
 | **Target resolution** | Automatically matched to the client's fullscreen resolution & DPR (never downscales) | Follows user-selected resolution (`1080p`, `1440p`, `2160p`), model, codec, and CQ |
-| **Best models** | Fast TensorRT 2× SPAN / Compact models benchmarked at `≥ 1.15×` source FPS | Heavy quality 4× models (e.g., `4x Nomos8k SPAN`, `4x AnimeSharp`, `Real-ESRGAN x4plus`) or fast 2× models |
+| **Best models** | Fast TensorRT 2× SPAN / Compact models benchmarked at `≥ 1.15×` source FPS | Heavy quality 4× models (e.g., `4x NomosUni SPAN`, `4x AnimeSharp`, `Real-ESRGAN x4plus`) or fast 2× models |
 | **Crash / restart safety** | Idle reaper + instant seek restart | Keyframe-aligned chunk cache with `fsync` manifests — survives server/container restarts without losing progress |
 | **GPU priority** | **Highest priority** — active batch jobs pause cleanly at the next chunk boundary until playback ends | Runs whenever GPU capacity is free (or on dedicated non-realtime GPUs in multi-GPU setups) |
 
@@ -192,12 +192,13 @@ Models are **never bundled** in the plugin or Docker images. Admins download mod
 
 | Model ID | Name | Architecture | Scale | Content | Tier | License | Upstream Source |
 |---|---|---|---:|---|---|---|---|
-| `2x_animejanai_v2_span` | 2x AnimeJaNai V2 (SPAN) | SPAN | 2× | Animation | Real-time | CC-BY-NC-4.0 *(NC)* | [the-database/mpv-upscale-2x_animejanai](https://github.com/the-database/mpv-upscale-2x_animejanai) |
-| `2x_realesr_animevideo_v3` | RealESR-AnimeVideo v3 | SRVGGNetCompact | 2× | Animation | Real-time | BSD-3-Clause | [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) |
-| `4x_animesharp` | 4x AnimeSharp | ESRGAN (RRDBNet) | 4× | Animation | Quality | CC-BY-4.0 | [Kim2091/AnimeSharp](https://huggingface.co/Kim2091/AnimeSharp) |
-| `2x_liveaction_span` | 2x LiveAction SPAN *(OpenProteus)* | SPAN | 2× | Live action | Real-time | CC0-1.0 | [Phhofm/models](https://github.com/Phhofm/models) |
-| `4x_realesr_general_v3` | RealESR-General v3 | SRVGGNetCompact | 4× | Live action | Real-time | BSD-3-Clause | [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) |
-| `4x_nomos8k_span` | 4x Nomos8k SPAN | SPAN | 4× | Live action | Quality | CC-BY-4.0 | [Phhofm/models](https://github.com/Phhofm/models) |
+| `2x_animejanai_v2_span` | 2x ModernSpanimation V1 (SPAN) | SPAN | 2× | Animation | Real-time | MIT | [TNTwise/Models](https://github.com/TNTwise/Models) |
+| `2x_hfa2k_span` | 2x HFA2k SPAN (Anime) | SPAN | 2× | Animation | Real-time | CC-BY-4.0 | [Phhofm/models](https://github.com/Phhofm/models) |
+| `2x_realesr_animevideo_v3` | RealESR-AnimeVideo v3 (4x Compact) | SRVGGNetCompact | 4× | Animation | Real-time | BSD-3-Clause | [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) |
+| `4x_animesharp` | 4x AnimeSharp (ESRGAN) | ESRGAN (RRDBNet) | 4× | Animation | Quality | CC-BY-4.0 | [Kim2091/AnimeSharp](https://huggingface.co/Kim2091/AnimeSharp) |
+| `2x_liveaction_span` | 2x NomosUni SPAN (Live Action) | SPAN | 2× | Live action | Real-time | CC-BY-4.0 | [Phhofm/models](https://github.com/Phhofm/models) |
+| `4x_realesr_general_v3` | RealESR-General v3 (4x Compact) | SRVGGNetCompact | 4× | Live action | Real-time | BSD-3-Clause | [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) |
+| `4x_nomos8k_span` | 4x NomosUni SPAN (Live Action) | SPAN | 4× | Live action | Quality | CC-BY-4.0 | [Phhofm/models](https://github.com/Phhofm/models) |
 | `4x_realesrgan_x4plus` | Real-ESRGAN x4plus | ESRGAN (RRDBNet) | 4× | Live action | Quality | BSD-3-Clause | [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) |
 | `lanczos_2x` | Lanczos 2x (Built-in Fallback) | Lanczos | 2× | General | Real-time | GPL-3.0 | Built-in |
 
@@ -556,7 +557,7 @@ For full diagnostic steps, see the **[Troubleshooting Guide](docs/troubleshootin
 - **[Jellyfin](https://github.com/jellyfin/jellyfin)** — Free Software Media System (`12.4+` / `.NET 10` plugin ecosystem).
 - **[Jellyfin File Transformation Plugin](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation)** & **[Jellyfin JavaScript Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector)** — Non-destructive Web UI injection hooks.
 - **[NVIDIA TensorRT](https://developer.nvidia.com/tensorrt)** & **[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)** — GPU inference acceleration and Docker passthrough.
-- **Model Creators:** [Real-ESRGAN (xinntao)](https://github.com/xinntao/Real-ESRGAN), [AnimeJaNai (the-database)](https://github.com/the-database/mpv-upscale-2x_animejanai), [OpenProteus & Nomos8k (Phhofm)](https://github.com/Phhofm/models), and [AnimeSharp (Kim2091)](https://huggingface.co/Kim2091/AnimeSharp).
+- **Model Creators:** [Real-ESRGAN (xinntao)](https://github.com/xinntao/Real-ESRGAN), [ModernSpanimation (TNTwise)](https://github.com/TNTwise/Models), [HFA2k & NomosUni SPAN (Phhofm)](https://github.com/Phhofm/models), and [AnimeSharp (Kim2091)](https://huggingface.co/Kim2091/AnimeSharp).
 
 ### Visual Assets Attribution
 All custom graphics, illustrations, diagrams, and demo animations in this repository were generated by AI and are labeled accordingly:

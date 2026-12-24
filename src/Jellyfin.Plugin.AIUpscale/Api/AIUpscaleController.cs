@@ -790,14 +790,40 @@ public class AIUpscaleController : ControllerBase
             _sessionManager.RememberOriginalMediaSource(userId, itemId, currentMediaSourceId);
         }
 
-        // Preserve real source timestamp even when changing options mid-stream on an active AI session.
+        // Preserve real source timestamp even when changing options mid-stream on an active AI session,
+        // and guard against transcoded HTML5 video.currentTime resetting near 0s on mid-video switches.
         RealtimeSessionRecord? priorSession = _sessionManager.GetActiveSessionForItem(itemId, userId);
-        long reportedTicks = request.PositionTicks is > 0
-            ? request.PositionTicks.Value
-            : (session?.PlayState?.PositionTicks ?? 0);
-        long absoluteSourceTicks = priorSession is not null
-            ? (long)(priorSession.StartSeconds * TimeSpan.TicksPerSecond) + reportedTicks
-            : reportedTicks;
+        long clientTicks = request.PositionTicks is > 0 ? request.PositionTicks.Value : 0;
+        long sessionTicks = session?.PlayState?.PositionTicks ?? 0;
+
+        long absoluteSourceTicks;
+        if (priorSession is not null)
+        {
+            long elapsedTicks = clientTicks > 0 ? clientTicks : sessionTicks;
+            absoluteSourceTicks = (long)(priorSession.StartSeconds * TimeSpan.TicksPerSecond) + elapsedTicks;
+        }
+        else if (clientTicks <= 0)
+        {
+            absoluteSourceTicks = sessionTicks;
+        }
+        else if (clientTicks <= TimeSpan.FromSeconds(10).Ticks &&
+                 sessionTicks > clientTicks + TimeSpan.FromSeconds(15).Ticks)
+        {
+            // Protect against transcoded HTML5 <video>.currentTime resetting near 0s mid-video.
+            absoluteSourceTicks = sessionTicks;
+        }
+        else
+        {
+            absoluteSourceTicks = clientTicks;
+        }
+
+        _logger.LogInformation(
+            "Switching item {ItemId} to real-time AI upscale at {StartSeconds:0.1f}s (clientTicks={ClientTicks}, sessionTicks={SessionTicks}, priorSession={HasPrior}).",
+            itemId,
+            absoluteSourceTicks / (double)TimeSpan.TicksPerSecond,
+            clientTicks,
+            sessionTicks,
+            priorSession is not null);
 
         // Release any previous AI session for this item before starting the new resolution/model on the GPU.
         await _sessionManager

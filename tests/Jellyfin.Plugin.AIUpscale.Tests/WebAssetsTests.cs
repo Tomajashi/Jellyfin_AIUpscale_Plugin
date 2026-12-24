@@ -24,6 +24,8 @@ public class WebAssetsTests
         Assert.Contains("aiupscale-osd-toggle", jsText);
         Assert.Contains("aiupscale-rt-popover", jsText);
         Assert.Contains("btnVideoOsdSettings", jsText);
+        Assert.Contains("parseClockToSeconds", jsText);
+        Assert.Contains("osdPositionText", jsText);
 
         (byte[] Content, string ContentType)? css = WebAssetProvider.ReadEmbeddedAsset("aiupscale.css");
         Assert.NotNull(css);
