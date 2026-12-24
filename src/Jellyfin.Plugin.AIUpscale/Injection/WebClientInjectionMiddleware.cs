@@ -1,4 +1,8 @@
+using System.Security.Claims;
 using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Jellyfin.Plugin.AIUpscale.Sessions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -9,7 +13,8 @@ namespace Jellyfin.Plugin.AIUpscale.Injection;
 /// <summary>
 /// Registers <see cref="WebClientInjectionMiddleware"/> into Jellyfin's ASP.NET Core HTTP pipeline
 /// so <c>aiupscale.js</c> and <c>aiupscale.css</c> load automatically in Jellyfin Web and
-/// Jellyfin Media Player without requiring external File Transformation or JavaScript Injector plugins.
+/// Jellyfin Media Player, and active real-time AI upscale streams are seamlessly routed through
+/// Jellyfin's standard <c>/Items/{itemId}/PlaybackInfo</c> response.
 /// </summary>
 public sealed class WebClientInjectionStartupFilter : IStartupFilter
 {
@@ -31,21 +36,34 @@ public sealed class WebClientInjectionStartupFilter : IStartupFilter
 }
 
 /// <summary>
-/// Non-destructive in-memory HTML middleware that idempotently injects the AI Upscale client
-/// stylesheet and script into Jellyfin's <c>index.html</c> responses.
+/// Non-destructive in-memory HTTP middleware that:
+/// 1) Idempotently injects the AI Upscale client stylesheet and script into Jellyfin's <c>index.html</c>.
+/// 2) When a user has activated real-time AI upscaling for a video item, rewrites
+///    <c>POST /Items/{itemId}/PlaybackInfo</c> responses so both Jellyfin Web (<c>hls.js</c>) and
+///    Jellyfin Media Player (<c>mpv</c>) stream directly from the authenticated AI upscale HLS proxy
+///    using the item's real GUID (avoiding synthetic MediaSourceId validation errors).
 /// </summary>
 public sealed class WebClientInjectionMiddleware
 {
+    private static readonly Regex PlaybackInfoPathRegex = new(
+        @"/Items/([0-9a-fA-F-]{32,36})/PlaybackInfo/?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     private readonly RequestDelegate _next;
     private readonly ILogger<WebClientInjectionMiddleware> _logger;
+    private readonly RealtimeSessionManager? _realtimeSessions;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WebClientInjectionMiddleware"/> class.
     /// </summary>
-    public WebClientInjectionMiddleware(RequestDelegate next, ILogger<WebClientInjectionMiddleware> logger)
+    public WebClientInjectionMiddleware(
+        RequestDelegate next,
+        ILogger<WebClientInjectionMiddleware> logger,
+        RealtimeSessionManager? realtimeSessions = null)
     {
         _next = next;
         _logger = logger;
+        _realtimeSessions = realtimeSessions;
     }
 
     /// <summary>
@@ -66,15 +84,109 @@ public sealed class WebClientInjectionMiddleware
             || value.EndsWith("/web/", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Extracts the item GUID when the request targets <c>/Items/{itemId}/PlaybackInfo</c>.
+    /// </summary>
+    public static bool TryExtractPlaybackInfoItemId(PathString path, out Guid itemId)
+    {
+        itemId = Guid.Empty;
+        string value = path.Value ?? string.Empty;
+        if (string.IsNullOrEmpty(value))
+        {
+            return false;
+        }
+
+        Match match = PlaybackInfoPathRegex.Match(value);
+        return match.Success && Guid.TryParse(match.Groups[1].Value, out itemId);
+    }
+
+    /// <summary>
+    /// Rewrites a Jellyfin <c>PlaybackInfoResponse</c> JSON payload so every MediaSource routes
+    /// through the active real-time AI upscale HLS proxy (<see cref="RealtimeSessionRecord.PlaylistUrl"/>)
+    /// while preserving the real item/source GUIDs, audio tracks, and external subtitles.
+    /// </summary>
+    public static string RewritePlaybackInfoJson(string json, RealtimeSessionRecord session)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return json;
+        }
+
+        JsonNode? rootNode = JsonNode.Parse(json);
+        if (rootNode is not JsonObject root || root["MediaSources"] is not JsonArray sources || sources.Count == 0)
+        {
+            return json;
+        }
+
+        string videoCodec = session.Codec.Contains("av1", StringComparison.OrdinalIgnoreCase)
+            ? "av1"
+            : (session.Codec.Contains("hevc", StringComparison.OrdinalIgnoreCase) ? "hevc" : "h264");
+
+        foreach (JsonNode? srcNode in sources)
+        {
+            if (srcNode is not JsonObject ms)
+            {
+                continue;
+            }
+
+            ms["SupportsDirectPlay"] = false;
+            ms["SupportsDirectStream"] = false;
+            ms["SupportsTranscoding"] = true;
+            ms["TranscodingUrl"] = session.PlaylistUrl;
+            ms["TranscodingSubProtocol"] = "hls";
+            ms["TranscodingContainer"] = "mp4";
+            ms["DirectStreamUrl"] = null;
+            ms["Container"] = "hls";
+            ms["RequiresOpening"] = false;
+            ms["RequiresClosing"] = false;
+            ms["IsInfiniteStream"] = false;
+
+            if (ms["MediaStreams"] is JsonArray streams)
+            {
+                foreach (JsonNode? stNode in streams)
+                {
+                    if (stNode is JsonObject stream &&
+                        string.Equals(stream["Type"]?.GetValue<string>(), "Video", StringComparison.OrdinalIgnoreCase))
+                    {
+                        stream["Width"] = session.OutputWidth;
+                        stream["Height"] = session.OutputHeight;
+                        stream["Codec"] = videoCodec;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return root.ToJsonString();
+    }
+
     /// <inheritdoc />
     public async Task InvokeAsync(HttpContext context)
     {
-        if (!HttpMethods.IsGet(context.Request.Method) || !IsIndexHtmlPath(context.Request.Path))
+        if (HttpMethods.IsGet(context.Request.Method) && IsIndexHtmlPath(context.Request.Path))
         {
-            await _next(context).ConfigureAwait(false);
+            await HandleIndexHtmlAsync(context).ConfigureAwait(false);
             return;
         }
 
+        if (_realtimeSessions is not null &&
+            (HttpMethods.IsPost(context.Request.Method) || HttpMethods.IsGet(context.Request.Method)) &&
+            TryExtractPlaybackInfoItemId(context.Request.Path, out Guid itemId))
+        {
+            Guid? callerUserId = ResolveUserId(context);
+            RealtimeSessionRecord? activeSession = _realtimeSessions.GetActiveSessionForItem(itemId, callerUserId);
+            if (activeSession is not null)
+            {
+                await HandlePlaybackInfoOverrideAsync(context, activeSession).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await _next(context).ConfigureAwait(false);
+    }
+
+    private async Task HandleIndexHtmlAsync(HttpContext context)
+    {
         // Request uncompressed fresh HTML for this tiny (~2 KB) entry document so injection is reliable.
         context.Request.Headers.Remove("Accept-Encoding");
         context.Request.Headers.Remove("If-None-Match");
@@ -129,5 +241,89 @@ public sealed class WebClientInjectionMiddleware
         {
             context.Response.Body = originalBody;
         }
+    }
+
+    private async Task HandlePlaybackInfoOverrideAsync(HttpContext context, RealtimeSessionRecord activeSession)
+    {
+        context.Request.Headers.Remove("Accept-Encoding");
+
+        Stream originalBody = context.Response.Body;
+        using var buffer = new MemoryStream();
+        context.Response.Body = buffer;
+
+        try
+        {
+            await _next(context).ConfigureAwait(false);
+
+            buffer.Position = 0;
+            bool isJson = context.Response.StatusCode == StatusCodes.Status200OK
+                && (context.Response.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true);
+
+            if (!isJson)
+            {
+                await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+
+            string rawJson = await new StreamReader(buffer, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true)
+                .ReadToEndAsync(context.RequestAborted)
+                .ConfigureAwait(false);
+
+            string rewritten = RewritePlaybackInfoJson(rawJson, activeSession);
+            byte[] outBytes = Encoding.UTF8.GetBytes(rewritten);
+
+            activeSession.LastAccessUtc = DateTime.UtcNow;
+
+            context.Response.Headers.Remove("Content-Encoding");
+            context.Response.Headers.Remove("ETag");
+            context.Response.Headers.CacheControl = "no-store";
+            context.Response.ContentLength = outBytes.Length;
+
+            _logger.LogInformation(
+                "Routed PlaybackInfo for item {ItemId} to active real-time AI upscale session {SessionId} ({W}x{H}, model={Model}).",
+                activeSession.ItemId,
+                activeSession.SessionId,
+                activeSession.OutputWidth,
+                activeSession.OutputHeight,
+                activeSession.ModelId);
+
+            await originalBody.WriteAsync(outBytes, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to rewrite PlaybackInfo response for active AI session {SessionId}; returning original response.", activeSession.SessionId);
+            if (!context.Response.HasStarted && buffer.Length > 0)
+            {
+                buffer.Position = 0;
+                await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
+            }
+            else
+            {
+                throw;
+            }
+        }
+        finally
+        {
+            context.Response.Body = originalBody;
+        }
+    }
+
+    private static Guid? ResolveUserId(HttpContext context)
+    {
+        string? claimId = context.User?.FindFirstValue("Jellyfin-UserId")
+            ?? context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (Guid.TryParse(claimId, out Guid parsedClaim) && parsedClaim != Guid.Empty)
+        {
+            return parsedClaim;
+        }
+
+        string? queryUserId = context.Request.Query["userId"].FirstOrDefault()
+            ?? context.Request.Query["UserId"].FirstOrDefault();
+        if (Guid.TryParse(queryUserId, out Guid parsedQuery) && parsedQuery != Guid.Empty)
+        {
+            return parsedQuery;
+        }
+
+        return null;
     }
 }

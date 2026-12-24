@@ -748,13 +748,16 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Stages user-chosen real-time upscaling options and seamlessly switches the active player
-    /// (Jellyfin Media Player / mpv or Jellyfin Web) to the real-time AI upscale stream at the current timestamp.
+    /// Starts the real-time AI upscaling HLS session on the GPU worker with user-chosen options,
+    /// activates the PlaybackInfo stream router for this item, and switches the active player
+    /// (Jellyfin Media Player / mpv or Jellyfin Web) using the item's real GUID.
     /// </summary>
     [HttpPost("Playback/Switch")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    [ProducesResponseType(StatusCodes.Status502BadGateway)]
     public async Task<ActionResult<SwitchPlaybackResultDto>> SwitchRealtimePlayback(
         [FromBody] SwitchRealtimePlaybackRequest request,
         CancellationToken cancellationToken)
@@ -783,32 +786,63 @@ public class AIUpscaleController : ControllerBase
             _sessionManager.RememberOriginalMediaSource(userId, itemId, currentMediaSourceId);
         }
 
-        long positionTicks = request.PositionTicks is > 0
+        // Preserve real source timestamp even when changing options mid-stream on an active AI session.
+        RealtimeSessionRecord? priorSession = _sessionManager.GetActiveSessionForItem(itemId, userId);
+        long reportedTicks = request.PositionTicks is > 0
             ? request.PositionTicks.Value
             : (session?.PlayState?.PositionTicks ?? 0);
+        long absoluteSourceTicks = priorSession is not null
+            ? (long)(priorSession.StartSeconds * TimeSpan.TicksPerSecond) + reportedTicks
+            : reportedTicks;
 
-        string publicBaseUrl = ResolvePublicBaseUrl();
+        // Release any previous AI session for this item before starting the new resolution/model on the GPU.
+        await _sessionManager
+            .StopSessionsForItemAsync(itemId, userId, cancellationToken)
+            .ConfigureAwait(false);
 
-        _sessionManager.SetPendingPlaybackOptions(new PendingRealtimePlaybackOptions
+        RealtimeSessionRecord rtRecord;
+        try
         {
-            UserId = userId,
-            ItemId = itemId,
-            PositionTicks = positionTicks,
-            TargetWidth = request.TargetWidth,
-            TargetHeight = request.TargetHeight,
-            ModelId = request.ModelId,
-            Codec = request.Codec,
-            Precision = request.Precision,
-            PublicBaseUrl = publicBaseUrl
-        });
+            rtRecord = await _sessionManager.StartSessionAsync(
+                item.Id,
+                item.Path,
+                userId,
+                ContentMetadataSnapshot.FromBaseItem(item),
+                ExtractSourceMetrics(item),
+                new StartRealtimeUpscaleRequest
+                {
+                    ItemId = item.Id,
+                    PositionTicks = absoluteSourceTicks,
+                    TargetWidth = request.TargetWidth,
+                    TargetHeight = request.TargetHeight,
+                    ModelId = request.ModelId,
+                    Codec = request.Codec,
+                    Precision = request.Precision
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { error = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
 
-        string aiMediaSourceId = $"{UpscaleMediaSourceProvider.MediaSourceIdPrefix}{itemId:N}";
+        rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
+
+        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId);
         bool switchedViaSession = false;
 
         if (session is not null)
         {
             try
             {
+                // Send the REAL item GUID (never a synthetic non-GUID MediaSourceId!) with StartPositionTicks = 0
+                // because the worker already seeked to absoluteSourceTicks and emits seg_00000.m4s starting there.
+                // WebClientInjectionMiddleware intercepts the resulting POST /Items/{itemId}/PlaybackInfo call
+                // and points TranscodingUrl to rtRecord.PlaylistUrl for both Jellyfin Web and JMP (mpv).
                 await _jellyfinSessions.SendPlayCommand(
                     session.Id,
                     session.Id,
@@ -816,8 +850,8 @@ public class AIUpscaleController : ControllerBase
                     {
                         PlayCommand = PlayCommand.PlayNow,
                         ItemIds = [itemId],
-                        MediaSourceId = aiMediaSourceId,
-                        StartPositionTicks = positionTicks,
+                        MediaSourceId = realMediaSourceId,
+                        StartPositionTicks = 0,
                         AudioStreamIndex = session.PlayState?.AudioStreamIndex,
                         SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
                         ControllingUserId = userId
@@ -827,7 +861,7 @@ public class AIUpscaleController : ControllerBase
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "SendPlayCommand failed for session {SessionId}; returning media source info for client fallback.", session.Id);
+                _logger.LogWarning(ex, "SendPlayCommand failed for session {SessionId}; returning direct playlist info for client fallback.", session.Id);
             }
         }
 
@@ -837,19 +871,22 @@ public class AIUpscaleController : ControllerBase
             JellyfinSessionId = session?.Id,
             Client = session?.Client,
             ItemId = itemId,
-            MediaSourceId = aiMediaSourceId,
-            PositionTicks = positionTicks,
-            TargetWidth = request.TargetWidth,
-            TargetHeight = request.TargetHeight,
-            ModelId = string.IsNullOrWhiteSpace(request.ModelId) ? "auto" : request.ModelId,
-            Codec = request.Codec,
-            Precision = request.Precision
+            SessionId = rtRecord.SessionId,
+            PlaylistUrl = rtRecord.PlaylistUrl,
+            MediaSourceId = realMediaSourceId ?? itemId.ToString("N"),
+            PositionTicks = absoluteSourceTicks,
+            TargetWidth = rtRecord.OutputWidth,
+            TargetHeight = rtRecord.OutputHeight,
+            ModelId = rtRecord.ModelId,
+            ModelExplanation = rtRecord.ModelExplanation,
+            Codec = rtRecord.Codec,
+            Precision = rtRecord.Precision
         });
     }
 
     /// <summary>
     /// Stops active real-time AI upscaling for the playing item and restores the original media stream
-    /// at the current timestamp on both Jellyfin Media Player (mpv) and Jellyfin Web.
+    /// at the exact real movie timestamp on both Jellyfin Media Player (mpv) and Jellyfin Web.
     /// </summary>
     [HttpPost("Playback/Restore")]
     [Authorize]
@@ -865,9 +902,16 @@ public class AIUpscaleController : ControllerBase
             ? request.ItemId
             : (session?.NowPlayingItem?.Id ?? Guid.Empty);
 
-        long positionTicks = request.PositionTicks is > 0
+        RealtimeSessionRecord? activeRt = itemId != Guid.Empty
+            ? _sessionManager.GetActiveSessionForItem(itemId, userId)
+            : null;
+
+        long reportedTicks = request.PositionTicks is > 0
             ? request.PositionTicks.Value
             : (session?.PlayState?.PositionTicks ?? 0);
+        long restoredTicks = activeRt is not null
+            ? (long)(activeRt.StartSeconds * TimeSpan.TicksPerSecond) + reportedTicks
+            : reportedTicks;
 
         if (itemId != Guid.Empty)
         {
@@ -893,7 +937,7 @@ public class AIUpscaleController : ControllerBase
                         PlayCommand = PlayCommand.PlayNow,
                         ItemIds = [itemId],
                         MediaSourceId = originalMediaSourceId,
-                        StartPositionTicks = positionTicks,
+                        StartPositionTicks = restoredTicks,
                         AudioStreamIndex = session.PlayState?.AudioStreamIndex,
                         SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
                         ControllingUserId = userId
@@ -913,7 +957,7 @@ public class AIUpscaleController : ControllerBase
             restoredViaSession,
             itemId,
             mediaSourceId = originalMediaSourceId,
-            positionTicks
+            positionTicks = restoredTicks
         });
     }
 
@@ -1211,6 +1255,10 @@ public sealed class SwitchPlaybackResultDto
 
     public Guid ItemId { get; set; }
 
+    public string SessionId { get; set; } = string.Empty;
+
+    public string PlaylistUrl { get; set; } = string.Empty;
+
     public string MediaSourceId { get; set; } = string.Empty;
 
     public long PositionTicks { get; set; }
@@ -1220,6 +1268,8 @@ public sealed class SwitchPlaybackResultDto
     public int? TargetHeight { get; set; }
 
     public string ModelId { get; set; } = "auto";
+
+    public string? ModelExplanation { get; set; }
 
     public string? Codec { get; set; }
 

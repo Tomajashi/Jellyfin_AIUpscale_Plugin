@@ -45,5 +45,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IMediaSourceProvider, UpscaleMediaSourceProvider>();
         serviceCollection.AddTransient<IStartupFilter, WebClientInjectionStartupFilter>();
         serviceCollection.AddHostedService<FileTransformationRegistration>();
+        serviceCollection.AddHostedService<PlaybackLifecycleListener>();
     }
 }

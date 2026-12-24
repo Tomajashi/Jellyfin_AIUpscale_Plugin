@@ -91,6 +91,12 @@ public sealed class RealtimeSessionRecord
     public DateTime StartedAtUtc { get; init; } = DateTime.UtcNow;
 
     public DateTime LastAccessUtc { get; set; } = DateTime.UtcNow;
+
+    /// <summary>
+    /// Transitional grace window during which a PlaybackStopped event from the old stream
+    /// (triggered by SendPlayCommand switching into this AI stream) must not terminate this session.
+    /// </summary>
+    public DateTime SwitchGraceUntilUtc { get; set; } = DateTime.UtcNow.AddSeconds(15);
 }
 
 /// <summary>
@@ -454,6 +460,36 @@ public sealed class RealtimeSessionManager
 
         int stopped = 0;
         foreach (string sid in matchingIds)
+        {
+            if (await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false))
+            {
+                stopped++;
+            }
+        }
+
+        return stopped;
+    }
+
+    /// <summary>
+    /// Stops active real-time sessions for an item when playback stops naturally,
+    /// ignoring transitional stop events fired while switching streams during the grace window.
+    /// </summary>
+    public async Task<int> HandlePlaybackStoppedAsync(
+        Guid itemId,
+        Guid? userId = null,
+        CancellationToken cancellationToken = default)
+    {
+        DateTime now = DateTime.UtcNow;
+        List<string> expiredIds = _sessions.Values
+            .Where(s =>
+                s.ItemId == itemId &&
+                now > s.SwitchGraceUntilUtc &&
+                (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value || s.UserId == Guid.Empty))
+            .Select(s => s.SessionId)
+            .ToList();
+
+        int stopped = 0;
+        foreach (string sid in expiredIds)
         {
             if (await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false))
             {

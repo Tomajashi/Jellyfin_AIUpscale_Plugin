@@ -254,6 +254,16 @@ public class RealtimeSessionTests
         Assert.Single(worker.Started);
         Assert.Equal("hevc_nvenc", worker.Started[0].Codec);
         Assert.Equal("fp16", worker.Started[0].Precision);
+
+        // Transitional PlaybackStopped during SwitchGraceUntilUtc must NOT kill the new session
+        rec.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
+        Assert.Equal(0, await mgr.HandlePlaybackStoppedAsync(itemId, userId));
+        Assert.NotNull(mgr.GetActiveSessionForItem(itemId, userId));
+
+        // Natural PlaybackStopped after grace window releases the GPU session cleanly
+        rec.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(-1);
+        Assert.Equal(1, await mgr.HandlePlaybackStoppedAsync(itemId, userId));
+        Assert.Null(mgr.GetActiveSessionForItem(itemId, userId));
     }
 
     [Fact]
