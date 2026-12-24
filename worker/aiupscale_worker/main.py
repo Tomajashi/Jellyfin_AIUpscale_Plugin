@@ -3,16 +3,58 @@
 from __future__ import annotations
 
 import argparse
+import json
 import platform
 import shutil
+from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
+from pydantic import BaseModel, Field
 
 from aiupscale_worker import __version__
 from aiupscale_worker.auth import verify_api_key
+from aiupscale_worker.backends.tensorrt_backend import (
+    TensorRTBackend,
+    create_backend,
+    get_tensorrt_version,
+)
 from aiupscale_worker.config import WorkerSettings, get_settings
+from aiupscale_worker.gpu.benchmark import (
+    BenchmarkResult,
+    BenchmarkStore,
+    benchmark_backend,
+)
+from aiupscale_worker.gpu.capabilities import GpuCapabilities
+from aiupscale_worker.gpu.nvml_monitor import detect_gpus
+from aiupscale_worker.models.downloader import ChecksumMismatchError, download_model
+from aiupscale_worker.models.engine_cache import EngineCache
+from aiupscale_worker.models.registry import ModelRegistry
+from aiupscale_worker.pipeline.frame_pipeline import run_video_pipeline
+
+
+class BuildEngineRequest(BaseModel):
+    gpu_index: int = 0
+    precision: str = "auto"
+
+
+class BenchmarkRequest(BaseModel):
+    input_profile: str = Field(default="720p", description="Profile (480p/720p/1080p) or WxH")
+    backend: str = Field(default="auto", description="auto | tensorrt | pytorch | lanczos")
+    precision: str = Field(default="auto", description="auto | fp16 | fp32 | bf16")
+    gpu_index: int = 0
+    warmup_frames: int = Field(default=3, ge=1, le=20)
+    timed_frames: int = Field(default=10, ge=2, le=120)
+
+
+def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
+    if not gpus:
+        return None
+    for gpu in gpus:
+        if gpu.index == gpu_index:
+            return gpu
+    return gpus[0]
 
 
 def create_app(settings: WorkerSettings | None = None) -> FastAPI:
@@ -25,6 +67,12 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         description="Dockerized NVIDIA GPU TensorRT/PyTorch upscaling worker.",
     )
     app.state.settings = resolved
+    registry = ModelRegistry(resolved.data_dir)
+    engine_cache = EngineCache(resolved.data_dir)
+    benchmark_store = BenchmarkStore(resolved.data_dir / "benchmarks.json")
+    app.state.registry = registry
+    app.state.engine_cache = engine_cache
+    app.state.benchmark_store = benchmark_store
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: settings
@@ -37,18 +85,177 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             "runtime_tier": resolved.runtime_tier,
             "port": resolved.port,
             "python": platform.python_version(),
+            "tensorrt_version": get_tensorrt_version(),
             "ffmpeg_available": shutil.which(resolved.ffmpeg_path) is not None,
             "ffprobe_available": shutil.which(resolved.ffprobe_path) is not None,
         }
 
     @app.get("/gpu", dependencies=[Depends(verify_api_key)])
-    def gpu_status() -> dict[str, Any]:
-        # Full NVML + FFmpeg NVENC/NVDEC capability detection is implemented in Milestone 1.
+    def gpu_status(probe_encoders: bool = False) -> dict[str, Any]:
+        gpus = detect_gpus(
+            runtime_tier=resolved.runtime_tier,
+            ffmpeg_path=resolved.ffmpeg_path,
+            probe_encoders=probe_encoders,
+        )
+        warnings = [g.tier_warning for g in gpus if g.tier_warning]
         return {
             "runtime_tier": resolved.runtime_tier,
-            "gpus": [],
-            "detection_implemented": False,
+            "tensorrt_version": get_tensorrt_version(),
+            "gpus": [g.model_dump() for g in gpus],
+            "warnings": warnings,
         }
+
+    @app.get("/models", dependencies=[Depends(verify_api_key)])
+    def list_models() -> dict[str, Any]:
+        gpus = detect_gpus(
+            runtime_tier=resolved.runtime_tier,
+            ffmpeg_path=resolved.ffmpeg_path,
+            probe_encoders=False,
+        )
+        trt_ver = get_tensorrt_version()
+        engine_lookup: dict[str, Path] = {}
+        if gpus and trt_ver:
+            engine_lookup = engine_cache.list_ready_by_model(
+                gpus[0].compute_capability, trt_ver
+            )
+        statuses = registry.list_statuses(engine_lookup=engine_lookup)
+        return {"models": [s.model_dump() for s in statuses]}
+
+    @app.post("/models/{model_id}/install", dependencies=[Depends(verify_api_key)])
+    def install_model(model_id: str) -> dict[str, Any]:
+        spec = registry.get_spec(model_id)
+        if spec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Model '{model_id}' not found in catalog.",
+            )
+        if spec.builtin:
+            return {"model_id": model_id, "installed": True, "builtin": True}
+        try:
+            path, sha256 = download_model(spec, registry.models_dir)
+        except ChecksumMismatchError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Model download failed: {exc}",
+            ) from exc
+        return {
+            "model_id": model_id,
+            "installed": True,
+            "path": str(path),
+            "sha256": sha256,
+        }
+
+    @app.delete("/models/{model_id}", dependencies=[Depends(verify_api_key)])
+    def remove_model(model_id: str) -> dict[str, Any]:
+        spec = registry.get_spec(model_id)
+        if spec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Model '{model_id}' not found.",
+            )
+        if spec.builtin:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Built-in fallback models cannot be deleted.",
+            )
+        deleted_weight = registry.delete_model(model_id)
+        removed_engines = engine_cache.invalidate_model(model_id)
+        return {
+            "model_id": model_id,
+            "deleted": deleted_weight,
+            "engines_removed": removed_engines,
+        }
+
+    @app.post("/models/{model_id}/engine", dependencies=[Depends(verify_api_key)])
+    def build_model_engine(model_id: str, body: BuildEngineRequest | None = None) -> dict[str, Any]:
+        req = body or BuildEngineRequest()
+        spec = registry.get_spec(model_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+        if spec.builtin:
+            raise HTTPException(status_code=400, detail="Built-in models do not use TensorRT.")
+        model_path = registry.get_model_path(model_id)
+        if model_path is None or not model_path.is_file():
+            raise HTTPException(status_code=409, detail=f"Model '{model_id}' is not installed yet.")
+
+        gpus = detect_gpus(
+            runtime_tier=resolved.runtime_tier,
+            ffmpeg_path=resolved.ffmpeg_path,
+            probe_encoders=False,
+        )
+        gpu = _select_gpu(gpus, req.gpu_index)
+        if gpu is None:
+            raise HTTPException(status_code=503, detail="No compatible NVIDIA GPU detected.")
+        if get_tensorrt_version() is None:
+            raise HTTPException(status_code=503, detail="TensorRT is not installed in this image.")
+
+        backend = TensorRTBackend(
+            engine_cache=engine_cache,
+            model_id=model_id,
+            gpu=gpu,
+            precision=req.precision,
+        )
+        engine_path = backend.ensure_engine(model_path, spec.scale)
+        return {
+            "model_id": model_id,
+            "engine_path": str(engine_path),
+            "precision": backend.precision,
+            "gpu_uuid": gpu.uuid,
+            "compute_capability": gpu.compute_capability,
+        }
+
+    @app.get("/benchmarks", dependencies=[Depends(verify_api_key)])
+    def list_benchmarks() -> dict[str, Any]:
+        return {"benchmarks": [b.model_dump() for b in benchmark_store.load_all()]}
+
+    @app.post("/benchmark/{model_id}", dependencies=[Depends(verify_api_key)])
+    def run_benchmark(
+        model_id: str,
+        body: BenchmarkRequest | None = None,
+    ) -> BenchmarkResult:
+        req = body or BenchmarkRequest()
+        spec = registry.get_spec(model_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+        model_path = registry.get_model_path(model_id)
+        if not spec.builtin and (model_path is None or not model_path.is_file()):
+            raise HTTPException(status_code=409, detail=f"Model '{model_id}' is not installed.")
+
+        gpus = detect_gpus(
+            runtime_tier=resolved.runtime_tier,
+            ffmpeg_path=resolved.ffmpeg_path,
+            probe_encoders=False,
+        )
+        gpu = _select_gpu(gpus, req.gpu_index)
+        backend = create_backend(
+            model_id=spec.id,
+            model_path=model_path,
+            scale=spec.scale,
+            builtin=spec.builtin,
+            preferred=req.backend,
+            precision=req.precision,
+            gpu=gpu,
+            engine_cache=engine_cache,
+        )
+        try:
+            result = benchmark_backend(
+                backend,
+                model_id=spec.id,
+                gpu_uuid=gpu.uuid if gpu is not None else "cpu",
+                gpu_name=gpu.name if gpu is not None else "CPU",
+                input_profile=req.input_profile,
+                warmup_frames=req.warmup_frames,
+                timed_frames=req.timed_frames,
+            )
+            benchmark_store.save(result)
+            return result
+        finally:
+            backend.unload()
 
     return app
 
@@ -57,7 +264,7 @@ app = create_app()
 
 
 def cli(argv: list[str] | None = None) -> None:
-    """Command-line entrypoint for serving or invoking worker commands."""
+    """Command-line entrypoint for serving, running single upscales, or benchmarking."""
     parser = argparse.ArgumentParser(prog="aiupscale-worker")
     subparsers = parser.add_subparsers(dest="command")
 
@@ -65,18 +272,100 @@ def cli(argv: list[str] | None = None) -> None:
     serve_parser.add_argument("--host", default=None)
     serve_parser.add_argument("--port", type=int, default=None)
 
+    run_parser = subparsers.add_parser("run", help="Upscale a single video file directly.")
+    run_parser.add_argument("-i", "--input", required=True, help="Input video file path.")
+    run_parser.add_argument("-o", "--output", required=True, help="Output video file path.")
+    run_parser.add_argument("--model", default="lanczos_2x", help="Model ID from catalog.")
+    run_parser.add_argument(
+        "--backend", default="auto", choices=["auto", "tensorrt", "pytorch", "lanczos"]
+    )
+    run_parser.add_argument("--precision", default="auto", choices=["auto", "fp16", "fp32", "bf16"])
+    run_parser.add_argument("--target-height", type=int, default=1080)
+    run_parser.add_argument("--codec", default="hevc_nvenc")
+    run_parser.add_argument("--cq", type=int, default=20)
+    run_parser.add_argument("--gpu", type=int, default=0)
+
+    bench_parser = subparsers.add_parser("benchmark", help="Benchmark a model on this host.")
+    bench_parser.add_argument("--model", default="lanczos_2x")
+    bench_parser.add_argument("--input", dest="input_profile", default="720p")
+    bench_parser.add_argument("--backend", default="auto")
+    bench_parser.add_argument("--precision", default="auto")
+    bench_parser.add_argument("--gpu", type=int, default=0)
+
+    subparsers.add_parser("gpu", help="Print detected GPU capabilities and runtime tier check.")
+
     args = parser.parse_args(argv)
     settings = get_settings()
 
     if args.command in (None, "serve"):
-        host = args.host or settings.host
-        port = args.port if args.port is not None else settings.port
+        host = getattr(args, "host", None) or settings.host
+        port = getattr(args, "port", None)
+        resolved_port = port if port is not None else settings.port
         uvicorn.run(
             "aiupscale_worker.main:app",
             host=host,
-            port=port,
+            port=resolved_port,
             log_level=settings.log_level.lower(),
         )
+        return
+
+    if args.command == "gpu":
+        gpus = detect_gpus(
+            runtime_tier=settings.runtime_tier,
+            ffmpeg_path=settings.ffmpeg_path,
+            probe_encoders=True,
+        )
+        print(json.dumps([g.model_dump() for g in gpus], indent=2))
+        return
+
+    registry = ModelRegistry(settings.data_dir)
+    engine_cache = EngineCache(settings.data_dir)
+    gpus = detect_gpus(
+        runtime_tier=settings.runtime_tier,
+        ffmpeg_path=settings.ffmpeg_path,
+        probe_encoders=True,
+    )
+    gpu = _select_gpu(gpus, args.gpu)
+    spec = registry.get_spec(args.model)
+    if spec is None:
+        raise SystemExit(f"Unknown model ID: {args.model}")
+
+    backend = create_backend(
+        model_id=spec.id,
+        model_path=registry.get_model_path(spec.id),
+        scale=spec.scale,
+        builtin=spec.builtin,
+        preferred=args.backend,
+        precision=args.precision,
+        gpu=gpu,
+        engine_cache=engine_cache,
+    )
+    try:
+        if args.command == "run":
+            result = run_video_pipeline(
+                args.input,
+                args.output,
+                backend,
+                target_height=args.target_height,
+                codec=args.codec,
+                cq=args.cq,
+                gpu=gpu,
+                ffmpeg_path=settings.ffmpeg_path,
+                ffprobe_path=settings.ffprobe_path,
+            )
+            print(json.dumps(result.__dict__, indent=2))
+        elif args.command == "benchmark":
+            res = benchmark_backend(
+                backend,
+                model_id=spec.id,
+                gpu_uuid=gpu.uuid if gpu is not None else "cpu",
+                gpu_name=gpu.name if gpu is not None else "CPU",
+                input_profile=args.input_profile,
+            )
+            BenchmarkStore(settings.data_dir / "benchmarks.json").save(res)
+            print(res.model_dump_json(indent=2))
+    finally:
+        backend.unload()
 
 
 if __name__ == "__main__":

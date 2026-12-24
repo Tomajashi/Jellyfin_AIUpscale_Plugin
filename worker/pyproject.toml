@@ -32,6 +32,9 @@ aiupscale-worker = "aiupscale_worker.main:cli"
 where = ["."]
 include = ["aiupscale_worker*"]
 
+[tool.setuptools.package-data]
+"aiupscale_worker.models" = ["*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

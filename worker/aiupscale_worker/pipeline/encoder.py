@@ -1,0 +1,165 @@
+"""FFmpeg video encoder supporting NVENC (Pascal..Blackwell) and automatic CPU fallback."""
+
+from __future__ import annotations
+
+import contextlib
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from aiupscale_worker.gpu.capabilities import GpuCapabilities
+
+NVENC_TO_CPU_FALLBACK: dict[str, str] = {
+    "h264_nvenc": "libx264",
+    "hevc_nvenc": "libx265",
+    "av1_nvenc": "libsvtav1",
+}
+
+
+def resolve_encoder_codec(
+    requested_codec: str,
+    gpu: GpuCapabilities | None,
+    *,
+    allow_cpu_fallback: bool = True,
+) -> tuple[str, bool]:
+    """Resolve requested codec against GPU NVENC support, returning (codec, is_nvenc)."""
+    normalized = requested_codec.strip().lower()
+    if normalized not in NVENC_TO_CPU_FALLBACK:
+        return normalized, normalized.endswith("_nvenc")
+
+    if gpu is not None and normalized in gpu.nvenc_codecs:
+        return normalized, True
+
+    if not allow_cpu_fallback:
+        gpu_desc = gpu.name if gpu is not None else "no GPU"
+        raise RuntimeError(
+            f"Requested encoder '{normalized}' is not supported on {gpu_desc} "
+            "and CPU encoding fallback is disabled."
+        )
+
+    return NVENC_TO_CPU_FALLBACK[normalized], False
+
+
+def build_encoder_command(
+    output_path: Path | str,
+    *,
+    width: int,
+    height: int,
+    fps_rational: str,
+    codec: str,
+    cq: int = 20,
+    preset: str = "p4",
+    gpu: GpuCapabilities | None = None,
+    allow_cpu_fallback: bool = True,
+    ffmpeg_path: str = "ffmpeg",
+    extra_output_args: list[str] | None = None,
+) -> list[str]:
+    """Build FFmpeg command accepting raw RGB24 frames on stdin and writing video."""
+    resolved_codec, is_nvenc = resolve_encoder_codec(
+        codec,
+        gpu,
+        allow_cpu_fallback=allow_cpu_fallback,
+    )
+
+    cmd = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        fps_rational,
+        "-i",
+        "pipe:0",
+        "-c:v",
+        resolved_codec,
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+    if is_nvenc:
+        if gpu is not None:
+            cmd.extend(["-gpu", str(gpu.index)])
+        cmd.extend(["-preset", preset, "-rc", "vbr", "-cq", str(cq), "-b:v", "0"])
+        # Pascal SM 6.x NVENC rejects HEVC B-frames; disable B-frames explicitly.
+        if (
+            resolved_codec == "hevc_nvenc"
+            and gpu is not None
+            and not gpu.supports_hevc_bframes
+        ):
+            cmd.extend(["-bf", "0"])
+    elif resolved_codec in ("libx264", "libx265"):
+        cpu_preset = preset if preset in (
+            "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"
+        ) else "medium"
+        cmd.extend(["-preset", cpu_preset, "-crf", str(cq)])
+    elif resolved_codec == "libsvtav1":
+        cmd.extend(["-crf", str(cq), "-preset", "6"])
+
+    if extra_output_args:
+        cmd.extend(extra_output_args)
+
+    cmd.append(str(output_path))
+    return cmd
+
+
+class FrameEncoder:
+    """Context-managed FFmpeg subprocess consuming RGB24 frames via stdin."""
+
+    def __init__(self, command: list[str]) -> None:
+        self._cmd = command
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._frames_written = 0
+
+    @property
+    def command(self) -> list[str]:
+        return list(self._cmd)
+
+    @property
+    def frames_written(self) -> int:
+        return self._frames_written
+
+    def __enter__(self) -> FrameEncoder:
+        self._proc = subprocess.Popen(
+            self._cmd,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return self
+
+    def write_frame(self, frame_rgb: np.ndarray) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("FrameEncoder must be opened via context manager.")
+        self._proc.stdin.write(np.ascontiguousarray(frame_rgb).tobytes())
+        self._frames_written += 1
+
+    def terminate(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._proc is None:
+            return
+        if self._proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                self._proc.stdin.close()
+        if exc_type is not None:
+            self.terminate()
+            return
+        stderr_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
+        rc = self._proc.wait()
+        if rc != 0:
+            msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg encoder exited with code {rc}: {msg}")
