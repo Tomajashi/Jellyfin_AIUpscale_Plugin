@@ -1,0 +1,15 @@
+[Unit]
+Description=Jellyfin AI Upscale NVIDIA GPU Worker (Docker)
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/jellyfin-aiupscale
+ExecStart=/usr/bin/docker compose -f deploy/docker-compose.example.yml --env-file .env up -d aiupscale-worker
+ExecStop=/usr/bin/docker compose -f deploy/docker-compose.example.yml --env-file .env stop aiupscale-worker
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

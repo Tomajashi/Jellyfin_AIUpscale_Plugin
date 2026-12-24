@@ -3,6 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <title>AI Upscale</title>
+  <style>
+    .aiu-card { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 1em; margin-bottom: 1.25em; }
+    .aiu-warn { background: rgba(245,158,11,0.15); border-left: 4px solid #f59e0b; padding: 0.75em 1em; margin: 0.75em 0; }
+    .aiu-table { width: 100%; border-collapse: collapse; margin-top: 0.5em; font-size: 0.92em; }
+    .aiu-table th, .aiu-table td { text-align: left; padding: 0.5em 0.6em; border-bottom: 1px solid rgba(255,255,255,0.1); }
+    .aiu-badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 0.8em; background: rgba(59,130,246,0.25); }
+    .aiu-badge-nc { background: rgba(245,158,11,0.28); }
+    .aiu-actions { display: flex; gap: 0.4em; flex-wrap: wrap; }
+  </style>
 </head>
 <body>
   <div id="AIUpscaleConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-controller="__plugin/AIUpscaleConfigPageJs">
@@ -13,25 +22,77 @@
             <h2 class="sectionTitle">AI Upscale Settings</h2>
           </div>
 
-          <div class="verticalSection">
+          <div class="aiu-card">
             <h3 class="sectionTitle">Docker Worker Connection</h3>
             <div class="inputContainer">
               <label class="inputLabel inputLabelUnfocused" for="WorkerUrl">Worker URL</label>
               <input id="WorkerUrl" name="WorkerUrl" type="text" is="emby-input" placeholder="http://aiupscale-worker:7865" />
-              <div class="fieldDescription">URL of the Dockerized aiupscale-worker container (default port 7865).</div>
+              <div class="fieldDescription">HTTP URL of the Dockerized aiupscale-worker container (default port 7865, range 1000-7999).</div>
             </div>
             <div class="inputContainer">
               <label class="inputLabel inputLabelUnfocused" for="WorkerApiKey">Worker API Key</label>
               <input id="WorkerApiKey" name="WorkerApiKey" type="password" is="emby-input" />
               <div class="fieldDescription">Must match AIUPSCALE_API_KEY configured on the worker container.</div>
             </div>
-            <div class="fieldDescription" id="WorkerStatusBanner">Worker status: not checked yet.</div>
-            <button id="TestWorkerBtn" is="emby-button" type="button" class="raised button-submit">
-              <span>Test Worker Connection</span>
-            </button>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="WorkerTimeoutSeconds">Worker Timeout (seconds)</label>
+              <input id="WorkerTimeoutSeconds" name="WorkerTimeoutSeconds" type="number" is="emby-input" min="3" max="600" />
+            </div>
+            <div class="fieldDescription" id="WorkerStatusBanner">Worker status: checking...</div>
+            <div class="fieldDescription" id="InjectionStatusBanner"></div>
+            <div id="ManualSnippetContainer" style="display:none; margin-top:0.6em;">
+              <div class="fieldDescription">If you prefer the <strong>JavaScript Injector</strong> plugin instead of File Transformation, paste this snippet:</div>
+              <pre style="background:rgba(0,0,0,0.35);padding:0.65em;border-radius:4px;overflow-x:auto;font-size:0.85em;">&lt;link rel="stylesheet" href="/AIUpscale/Web/aiupscale.css" /&gt;
+&lt;script defer src="/AIUpscale/Web/aiupscale.js"&gt;&lt;/script&gt;</pre>
+            </div>
+            <div style="margin-top:0.75em;" class="aiu-actions">
+              <button id="TestWorkerBtn" is="emby-button" type="button" class="raised button-submit">
+                <span>Test Connection &amp; Refresh Hardware</span>
+              </button>
+            </div>
           </div>
 
-          <div class="verticalSection">
+          <div class="aiu-card">
+            <h3 class="sectionTitle">Detected NVIDIA GPUs</h3>
+            <div id="GpuWarningsContainer"></div>
+            <table class="aiu-table" id="GpuTable">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>GPU</th>
+                  <th>SM / Arch</th>
+                  <th>VRAM</th>
+                  <th>Precision</th>
+                  <th>NVENC</th>
+                  <th>Tier Status</th>
+                </tr>
+              </thead>
+              <tbody id="GpuTableBody">
+                <tr><td colspan="7">Click "Test Connection &amp; Refresh Hardware" to query worker GPUs.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="aiu-card">
+            <h3 class="sectionTitle">Model Catalog &amp; TensorRT Engines</h3>
+            <div class="fieldDescription">Models are downloaded on demand with SHA256 verification. Review each model's license before installing.</div>
+            <table class="aiu-table">
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Type / Scale</th>
+                  <th>License</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="ModelsTableBody">
+                <tr><td colspan="5">Loading model catalog...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="aiu-card">
             <h3 class="sectionTitle">Real-Time &amp; Pre-Upscale Defaults</h3>
             <div class="checkboxContainer checkboxContainer-withDescription">
               <label class="emby-checkbox-label">
@@ -40,14 +101,109 @@
               </label>
             </div>
             <div class="inputContainer">
-              <label class="inputLabel inputLabelUnfocused" for="DefaultTargetHeight">Default Target Height (px)</label>
+              <label class="inputLabel inputLabelUnfocused" for="MaxRealtimeSessions">Max Concurrent Real-Time Sessions</label>
+              <input id="MaxRealtimeSessions" name="MaxRealtimeSessions" type="number" is="emby-input" min="1" max="16" />
+            </div>
+            <div class="selectContainer">
+              <label class="selectLabel" for="RealtimeCodec">Real-Time Encoder</label>
+              <select id="RealtimeCodec" name="RealtimeCodec" is="emby-select">
+                <option value="h264_nvenc">H.264 NVENC (broadest client support)</option>
+                <option value="hevc_nvenc">HEVC NVENC</option>
+                <option value="av1_nvenc">AV1 NVENC (Ada / RTX 40+)</option>
+              </select>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="DefaultTargetHeight">Default Pre-Upscale Target Height (px)</label>
               <input id="DefaultTargetHeight" name="DefaultTargetHeight" type="number" is="emby-input" min="480" max="4320" />
+            </div>
+            <div class="selectContainer">
+              <label class="selectLabel" for="DefaultCodec">Default Pre-Upscale Codec</label>
+              <select id="DefaultCodec" name="DefaultCodec" is="emby-select">
+                <option value="hevc_nvenc">HEVC NVENC</option>
+                <option value="av1_nvenc">AV1 NVENC (Ada / RTX 40+)</option>
+                <option value="h264_nvenc">H.264 NVENC</option>
+              </select>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="DefaultCq">Default Quality (CQ / CRF)</label>
+              <input id="DefaultCq" name="DefaultCq" type="number" is="emby-input" min="10" max="38" />
+            </div>
+            <div class="selectContainer">
+              <label class="selectLabel" for="Precision">TensorRT / PyTorch Precision</label>
+              <select id="Precision" name="Precision" is="emby-select">
+                <option value="auto">Auto (FP16 on Turing+/Volta/P100; FP32 on Pascal P4/P40/GTX 10)</option>
+                <option value="fp16">FP16</option>
+                <option value="fp32">FP32</option>
+              </select>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="RealtimeGpuIndex">Dedicated Real-Time GPU Index (-1 = auto)</label>
+              <input id="RealtimeGpuIndex" name="RealtimeGpuIndex" type="number" is="emby-input" min="-1" max="15" />
+              <div class="fieldDescription">On multi-GPU servers (e.g. multi-Tesla hosts), reserve one GPU for real-time playback while batch jobs run on other GPUs.</div>
+            </div>
+            <div class="checkboxContainer checkboxContainer-withDescription">
+              <label class="emby-checkbox-label">
+                <input id="AllowCpuEncodeFallback" name="AllowCpuEncodeFallback" type="checkbox" is="emby-checkbox" />
+                <span>Allow CPU encoding fallback on GPUs without NVENC (e.g. Hopper H100)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="aiu-card">
+            <h3 class="sectionTitle">Output Storage, Crash-Safe Cache &amp; Permissions</h3>
+            <div class="selectContainer">
+              <label class="selectLabel" for="OutputMode">Pre-Upscale Output Location</label>
+              <select id="OutputMode" name="OutputMode" is="emby-select">
+                <option value="AlongsideAsVersion">Next to original as selectable Jellyfin version (Recommended)</option>
+                <option value="SeparateFolder">Separate output folder / library</option>
+              </select>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="OutputFolder">Separate Output Folder (when SeparateFolder is selected)</label>
+              <input id="OutputFolder" name="OutputFolder" type="text" is="emby-input" placeholder="/media/upscaled" />
             </div>
             <div class="inputContainer">
               <label class="inputLabel inputLabelUnfocused" for="NamingTemplate">Output Naming Template</label>
               <input id="NamingTemplate" name="NamingTemplate" type="text" is="emby-input" />
-              <div class="fieldDescription">Example: {name} - AI {height}p</div>
+              <div class="fieldDescription">Placeholders: {name}, {height}, {width}, {model}, {codec}. Example: {name} - AI {height}p</div>
             </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="ChunkSeconds">Chunk Duration (seconds)</label>
+              <input id="ChunkSeconds" name="ChunkSeconds" type="number" is="emby-input" min="10" max="300" />
+              <div class="fieldDescription">Keyframe-aligned chunk interval for crash-safe resumption.</div>
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="CacheRetentionDays">Chunk Cache Retention (days)</label>
+              <input id="CacheRetentionDays" name="CacheRetentionDays" type="number" is="emby-input" min="0" max="90" />
+            </div>
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="MaxConcurrentJobs">Max Concurrent Batch Jobs</label>
+              <input id="MaxConcurrentJobs" name="MaxConcurrentJobs" type="number" is="emby-input" min="1" max="8" />
+            </div>
+            <div class="checkboxContainer checkboxContainer-withDescription">
+              <label class="emby-checkbox-label">
+                <input id="PreUpscaleAdminsOnly" name="PreUpscaleAdminsOnly" type="checkbox" is="emby-checkbox" />
+                <span>Restrict pre-upscaling jobs to administrators (and allow-listed users)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="aiu-card">
+            <h3 class="sectionTitle">Active &amp; Recent Pre-Upscale Jobs</h3>
+            <table class="aiu-table">
+              <thead>
+                <tr>
+                  <th>Item</th>
+                  <th>Model / Target</th>
+                  <th>State</th>
+                  <th>Progress</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="JobsTableBody">
+                <tr><td colspan="5">No pre-upscale jobs queued yet.</td></tr>
+              </tbody>
+            </table>
           </div>
 
           <div>

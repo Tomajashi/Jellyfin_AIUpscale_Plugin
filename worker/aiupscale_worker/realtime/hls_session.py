@@ -1,0 +1,454 @@
+"""Single real-time HLS fMP4 AI upscaling session (NVDEC -> inference -> NVENC HLS)."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import queue
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+from pydantic import BaseModel, Field
+
+from aiupscale_worker.backends.base import UpscaleBackend
+from aiupscale_worker.backends.tensorrt_backend import create_backend
+from aiupscale_worker.gpu.capabilities import GpuCapabilities
+from aiupscale_worker.models.engine_cache import EngineCache
+from aiupscale_worker.models.registry import ModelRegistry
+from aiupscale_worker.pipeline.decoder import FrameDecoder, VideoMetadata, probe_video
+from aiupscale_worker.pipeline.encoder import resolve_encoder_codec
+from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
+
+logger = logging.getLogger(__name__)
+
+
+class RealtimeSessionRequest(BaseModel):
+    """Parameters sent by the Jellyfin plugin to start a real-time upscaling stream."""
+
+    source_path: str
+    model_id: str = "lanczos_2x"
+    backend: str = "auto"
+    precision: str = "auto"
+    target_height: int = Field(default=1080, ge=240, le=4320)
+    target_width: int | None = Field(default=None, ge=320, le=7680)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    codec: str = "h264_nvenc"
+    cq: int = Field(default=22, ge=10, le=40)
+    preset: str = "p2"
+    audio_policy: str = "copy"  # copy | aac
+    segment_seconds: float = Field(default=2.0, ge=1.0, le=10.0)
+    lookahead_segments: int = Field(default=2, ge=1, le=5)
+    gpu_index: int = 0
+    allow_cpu_fallback: bool = True
+
+
+class RealtimeSessionInfo(BaseModel):
+    """Public status snapshot of an active real-time HLS session."""
+
+    session_id: str
+    source_path: str
+    model_id: str
+    backend: str
+    precision: str
+    state: str
+    start_seconds: float
+    source_width: int
+    source_height: int
+    output_width: int
+    output_height: int
+    fps: float
+    frames_processed: int
+    avg_fps: float
+    playlist_file: str = "index.m3u8"
+    error: str | None = None
+
+
+def build_hls_encoder_command(
+    session_dir: Path,
+    *,
+    source_path: str,
+    start_seconds: float,
+    width: int,
+    height: int,
+    fps_rational: str,
+    codec: str,
+    cq: int,
+    preset: str,
+    audio_policy: str,
+    source_audio_codecs: list[str],
+    segment_seconds: float,
+    gpu: GpuCapabilities | None,
+    allow_cpu_fallback: bool,
+    ffmpeg_path: str,
+) -> list[str]:
+    """Build FFmpeg command ingesting raw RGB24 video on stdin + source audio into HLS fMP4."""
+    resolved_codec, is_nvenc = resolve_encoder_codec(
+        codec,
+        gpu,
+        allow_cpu_fallback=allow_cpu_fallback,
+    )
+
+    cmd = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        fps_rational,
+        "-i",
+        "pipe:0",
+    ]
+
+    has_audio = len(source_audio_codecs) > 0
+    if has_audio:
+        if start_seconds > 0:
+            cmd.extend(["-ss", f"{start_seconds:.6f}"])
+        cmd.extend(["-i", source_path])
+
+    cmd.extend(["-map", "0:v:0"])
+    if has_audio:
+        cmd.extend(["-map", "1:a:0?"])
+
+    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", "yuv420p"])
+    if is_nvenc:
+        if gpu is not None:
+            cmd.extend(["-gpu", str(gpu.index)])
+        cmd.extend(["-preset", preset, "-rc", "vbr", "-cq", str(cq), "-b:v", "0"])
+        if resolved_codec == "hevc_nvenc" and gpu is not None and not gpu.supports_hevc_bframes:
+            cmd.extend(["-bf", "0"])
+    elif resolved_codec in ("libx264", "libx265"):
+        cmd.extend(["-preset", "veryfast", "-crf", str(cq)])
+    elif resolved_codec == "libsvtav1":
+        cmd.extend(["-crf", str(cq), "-preset", "8"])
+
+    # Force keyframes at exact segment boundaries for smooth fMP4 HLS playback
+    cmd.extend(["-force_key_frames", f"expr:gte(t,n_forced*{segment_seconds:.3f})"])
+
+    if has_audio:
+        first_audio = source_audio_codecs[0].lower()
+        if audio_policy == "copy" and first_audio in ("aac", "mp3"):
+            cmd.extend(["-c:a", "copy"])
+        else:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+
+    cmd.extend(
+        [
+            "-f",
+            "hls",
+            "-hls_time",
+            f"{segment_seconds:.3f}",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+            "-hls_flags",
+            "independent_segments+append_list",
+            "-hls_segment_filename",
+            "seg_%05d.m4s",
+            "index.m3u8",
+        ]
+    )
+    return cmd
+
+
+class HlsSession:
+    """Live transcoding & AI upscaling pipeline emitting HLS fMP4 segments."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        session_dir: Path,
+        request: RealtimeSessionRequest,
+        registry: ModelRegistry,
+        engine_cache: EngineCache,
+        gpu: GpuCapabilities | None,
+        ffmpeg_path: str = "ffmpeg",
+        ffprobe_path: str = "ffprobe",
+    ) -> None:
+        self.session_id = session_id
+        self.session_dir = session_dir
+        self._request = request
+        self._registry = registry
+        self._engine_cache = engine_cache
+        self._gpu = gpu
+        self._ffmpeg_path = ffmpeg_path
+        self._ffprobe_path = ffprobe_path
+
+        self._meta: VideoMetadata = probe_video(request.source_path, ffprobe_path=ffprobe_path)
+        self._out_w, self._out_h = compute_target_dimensions(
+            self._meta.width,
+            self._meta.height,
+            target_height=request.target_height,
+            target_width=request.target_width,
+        )
+
+        self._lock = threading.RLock()
+        self._state = "starting"
+        self._error: str | None = None
+        self._start_seconds = request.start_seconds
+        self._frames_processed = 0
+        self._avg_fps = 0.0
+        self._last_access = time.monotonic()
+
+        self._stop_event = threading.Event()
+        self._pipeline_thread: threading.Thread | None = None
+        self._backend: UpscaleBackend | None = None
+        self._backend_name = request.backend
+        self._precision = request.precision
+
+    @property
+    def last_access_monotonic(self) -> float:
+        return self._last_access
+
+    def touch(self) -> None:
+        self._last_access = time.monotonic()
+
+    def info(self) -> RealtimeSessionInfo:
+        with self._lock:
+            return RealtimeSessionInfo(
+                session_id=self.session_id,
+                source_path=self._request.source_path,
+                model_id=self._request.model_id,
+                backend=self._backend_name,
+                precision=self._precision,
+                state=self._state,
+                start_seconds=self._start_seconds,
+                source_width=self._meta.width,
+                source_height=self._meta.height,
+                output_width=self._out_w,
+                output_height=self._out_h,
+                fps=self._meta.fps,
+                frames_processed=self._frames_processed,
+                avg_fps=self._avg_fps,
+                error=self._error,
+            )
+
+    def start(self, ready_timeout: float = 20.0) -> RealtimeSessionInfo:
+        """Load the AI backend, launch the streaming pipeline, and wait for lookahead readiness."""
+        spec = self._registry.get_spec(self._request.model_id)
+        if spec is None:
+            raise ValueError(f"Unknown model ID: {self._request.model_id}")
+        if not self._registry.is_installed(spec.id):
+            raise RuntimeError(f"Model '{spec.id}' is not installed.")
+
+        if self._backend is None:
+            self._backend = create_backend(
+                model_id=spec.id,
+                model_path=self._registry.get_model_path(spec.id),
+                scale=spec.scale,
+                builtin=spec.builtin,
+                preferred=self._request.backend,
+                precision=self._request.precision,
+                gpu=self._gpu,
+                engine_cache=self._engine_cache,
+            )
+            self._backend_name = self._backend.name
+            self._precision = self._backend.precision
+
+        self._launch_pipeline(self._start_seconds)
+        self.wait_until_ready(timeout=ready_timeout)
+        return self.info()
+
+    def seek(self, position_seconds: float, ready_timeout: float = 20.0) -> RealtimeSessionInfo:
+        """Restart the HLS stream at a new playback offset, clearing old segments."""
+        self.touch()
+        self._stop_pipeline_only()
+        self._start_seconds = max(0.0, position_seconds)
+        self._launch_pipeline(self._start_seconds)
+        self.wait_until_ready(timeout=ready_timeout)
+        return self.info()
+
+    def wait_until_ready(self, timeout: float = 20.0) -> None:
+        """Wait until index.m3u8 has buffered lookahead segments or finished (for short clips)."""
+        playlist = self.session_dir / "index.m3u8"
+        init_seg = self.session_dir / "init.mp4"
+        deadline = time.monotonic() + max(1.0, timeout)
+
+        while time.monotonic() < deadline:
+            if self._state == "failed":
+                raise RuntimeError(self._error or "Real-time HLS pipeline failed.")
+
+            if playlist.is_file() and init_seg.is_file():
+                try:
+                    content = playlist.read_text(encoding="utf-8")
+                    seg_count = content.count(".m4s")
+                    ended = "#EXT-X-ENDLIST" in content
+                    if seg_count >= self._request.lookahead_segments or (ended and seg_count >= 1):
+                        with self._lock:
+                            if self._state == "starting":
+                                self._state = "streaming"
+                        return
+                except OSError:
+                    pass
+            time.sleep(0.1)
+
+        if not playlist.is_file():
+            raise TimeoutError(
+                f"Timed out waiting for HLS playlist readiness for session {self.session_id}."
+            )
+
+    def _launch_pipeline(self, start_seconds: float) -> None:
+        if self.session_dir.exists():
+            shutil.rmtree(self.session_dir, ignore_errors=True)
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+
+        with self._lock:
+            self._stop_event = threading.Event()
+            self._state = "starting"
+            self._error = None
+            self._frames_processed = 0
+            self._avg_fps = 0.0
+
+        thread = threading.Thread(
+            target=self._stream_loop,
+            args=(start_seconds, self._stop_event),
+            name=f"aiupscale-rt-{self.session_id[:8]}",
+            daemon=True,
+        )
+        self._pipeline_thread = thread
+        thread.start()
+
+    def _stream_loop(self, start_seconds: float, stop_flag: threading.Event) -> None:
+        assert self._backend is not None
+        enc_cmd = build_hls_encoder_command(
+            self.session_dir,
+            source_path=self._request.source_path,
+            start_seconds=start_seconds,
+            width=self._out_w,
+            height=self._out_h,
+            fps_rational=self._meta.fps_rational,
+            codec=self._request.codec,
+            cq=self._request.cq,
+            preset=self._request.preset,
+            audio_policy=self._request.audio_policy,
+            source_audio_codecs=self._meta.audio_codecs,
+            segment_seconds=self._request.segment_seconds,
+            gpu=self._gpu,
+            allow_cpu_fallback=self._request.allow_cpu_fallback,
+            ffmpeg_path=self._ffmpeg_path,
+        )
+
+        decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=8)
+        errors: list[BaseException] = []
+
+        def decode_worker() -> None:
+            try:
+                with FrameDecoder(
+                    self._request.source_path,
+                    self._meta.width,
+                    self._meta.height,
+                    ffmpeg_path=self._ffmpeg_path,
+                    use_hwaccel_cuda=False,
+                    start_seconds=start_seconds if start_seconds > 0 else None,
+                ) as dec:
+                    for frame in dec.frames():
+                        if stop_flag.is_set():
+                            dec.terminate()
+                            break
+                        while not stop_flag.is_set():
+                            try:
+                                decode_q.put(frame, timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+            except BaseException as exc:
+                if not stop_flag.is_set():
+                    errors.append(exc)
+                    stop_flag.set()
+            finally:
+                with contextlib.suppress(queue.Full):
+                    decode_q.put(None, timeout=0.5)
+
+        dec_thread = threading.Thread(target=decode_worker, daemon=True)
+        dec_thread.start()
+
+        enc_proc: subprocess.Popen[bytes] | None = None
+        started = time.perf_counter()
+        try:
+            enc_proc = subprocess.Popen(
+                enc_cmd,
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(self.session_dir),
+            )
+            assert enc_proc.stdin is not None
+            while not stop_flag.is_set():
+                try:
+                    frame = decode_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if frame is None:
+                    break
+                upscaled = self._backend.upscale_frame(frame)
+                resized = resize_frame(upscaled, self._out_w, self._out_h)
+                enc_proc.stdin.write(np.ascontiguousarray(resized).tobytes())
+                with self._lock:
+                    self._frames_processed += 1
+                    elapsed = max(time.perf_counter() - started, 1e-6)
+                    self._avg_fps = round(self._frames_processed / elapsed, 2)
+                    if self._state == "starting":
+                        self._state = "streaming"
+
+            with contextlib.suppress(OSError):
+                enc_proc.stdin.close()
+
+            if stop_flag.is_set():
+                enc_proc.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    enc_proc.wait(timeout=5)
+            else:
+                stderr = enc_proc.stderr.read() if enc_proc.stderr else b""
+                rc = enc_proc.wait()
+                if rc != 0:
+                    raise RuntimeError(
+                        f"HLS FFmpeg encoder exited {rc}: {stderr.decode('utf-8', 'replace')}"
+                    )
+
+            if errors:
+                raise errors[0]
+
+            with self._lock:
+                if not stop_flag.is_set():
+                    self._state = "completed"
+        except BaseException as exc:
+            if not stop_flag.is_set():
+                logger.warning("HLS session %s failed: %s", self.session_id, exc)
+                with self._lock:
+                    self._state = "failed"
+                    self._error = str(exc)
+        finally:
+            stop_flag.set()
+            if enc_proc is not None and enc_proc.poll() is None:
+                enc_proc.kill()
+                with contextlib.suppress(Exception):
+                    enc_proc.wait(timeout=3)
+            dec_thread.join(timeout=5.0)
+
+    def _stop_pipeline_only(self) -> None:
+        self._stop_event.set()
+        if self._pipeline_thread is not None and self._pipeline_thread.is_alive():
+            self._pipeline_thread.join(timeout=10.0)
+
+    def stop(self) -> None:
+        """Terminate streaming pipeline, unload GPU backend, and remove temporary HLS segments."""
+        self._stop_pipeline_only()
+        if self._backend is not None:
+            self._backend.unload()
+            self._backend = None
+        with self._lock:
+            self._state = "stopped"
+        shutil.rmtree(self.session_dir, ignore_errors=True)

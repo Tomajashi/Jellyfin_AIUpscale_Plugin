@@ -46,6 +46,12 @@ class WorkerSettings(BaseSettings):
     ffmpeg_path: str = Field(default="ffmpeg", description="Path to ffmpeg binary.")
     ffprobe_path: str = Field(default="ffprobe", description="Path to ffprobe binary.")
     log_level: str = Field(default="INFO", description="Logging verbosity.")
+    log_format: Literal["json", "text"] = Field(
+        default="json", description="Structured JSON or plain-text logging."
+    )
+    realtime_gpu_index: int | None = Field(
+        default=None, description="Optional dedicated GPU index reserved for real-time sessions."
+    )
 
     @field_validator("port")
     @classmethod

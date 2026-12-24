@@ -1,0 +1,25 @@
+# Model Catalog & Licensing
+
+Models are **not bundled** in the plugin or Docker images. They are downloaded on demand with SHA256 verification into `<AIUPSCALE_DATA_DIR>/models/`, and compiled TensorRT engines are cached per `(model hash, GPU compute capability, TensorRT version, precision, shape profile)` under `<AIUPSCALE_DATA_DIR>/engines/`.
+
+## Curated Catalog (`worker/aiupscale_worker/models/models.json`)
+
+| Model ID | Name | Architecture | Scale | Content | Tier | License | Non-Commercial? |
+|---|---|---|---:|---|---|---|:-:|
+| `2x_animejanai_v2_span` | 2x AnimeJaNai V2 (SPAN) | SPAN | 2× | Animation | Real-time | CC-BY-NC-4.0 | Yes |
+| `2x_realesr_animevideo_v3` | RealESR-AnimeVideo v3 | SRVGGNetCompact | 2× | Animation | Real-time | BSD-3-Clause | No |
+| `4x_animesharp` | 4x AnimeSharp | ESRGAN (RRDBNet) | 4× | Animation | Quality (pre-upscale) | CC-BY-4.0 | No |
+| `2x_liveaction_span` | 2x LiveAction SPAN | SPAN | 2× | Live action | Real-time | CC0-1.0 | No |
+| `4x_realesr_general_v3` | RealESR-General v3 | SRVGGNetCompact | 4× | Live action | Real-time | BSD-3-Clause | No |
+| `4x_nomos8k_span` | 4x Nomos8k SPAN | SPAN | 4× | Live action | Quality (pre-upscale) | CC-BY-4.0 | No |
+| `4x_realesrgan_x4plus` | Real-ESRGAN x4plus | ESRGAN (RRDBNet) | 4× | Live action | Quality (pre-upscale) | BSD-3-Clause | No |
+| `lanczos_2x` | Lanczos 2x (Built-in) | Lanczos | 2× | General | Real-time | GPL-3.0 | No |
+
+> Always review model license terms before installing, particularly models marked **Non-Commercial** (`CC-BY-NC-4.0`).
+
+## Adding Custom Spandrel Models
+
+Any `.pth`, `.pt`, or `.safetensors` image super-resolution architecture supported by [Spandrel](https://github.com/chaiNNer-org/spandrel) can be added in two ways:
+
+1. **Drop-in file:** Place the weight file in `<AIUPSCALE_DATA_DIR>/models/`. It is automatically discovered as `custom_<filename>` and can be compiled to TensorRT from the Dashboard.
+2. **Custom catalog entries:** Add entries to `<AIUPSCALE_DATA_DIR>/custom_models.json` following the same schema as `models.json` to specify exact scale, content type (`animation` / `live_action`), speed tier, and license metadata.

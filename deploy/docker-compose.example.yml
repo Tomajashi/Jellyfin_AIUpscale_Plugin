@@ -1,14 +1,18 @@
-# Example Docker Compose stack pairing Jellyfin 10.11 with the NVIDIA GPU aiupscale-worker.
+# Docker Compose stack pairing Jellyfin 12.4 with the NVIDIA GPU aiupscale-worker.
 # The Jellyfin plugin communicates with the worker container over HTTP/WebSocket on port 7865
 # (configurable between 1000 and 7999 via AIUPSCALE_PORT).
 #
-# GPU Tier Selection:
-#   - Turing (T4 / RTX 20) and newer (SM >= 7.5): Dockerfile.modern / image tag :latest
-#   - Pascal (Tesla P4/P40/P100, GTX 10xx) & Volta (V100): Dockerfile.legacy / image tag :legacy
+# Quick setup:
+#   Linux:   ./deploy/detect-gpu-tier.sh
+#   Windows: .\deploy\windows\setup-docker-worker.ps1
+#
+# GPU Tier Selection (AIUPSCALE_IMAGE_TAG):
+#   - latest (modern): Turing (T4/RTX 20), Ampere (A10/RTX 30), Ada (L4/RTX 40), Hopper, Blackwell (SM >= 7.5)
+#   - legacy:          Pascal (Tesla P4/P40/P100, GTX 10xx) & Volta (Tesla V100) (SM 6.0 / 6.1 / 7.0)
 
 services:
   jellyfin:
-    image: jellyfin/jellyfin:10.11
+    image: jellyfin/jellyfin:12.4
     container_name: jellyfin
     restart: unless-stopped
     ports:
@@ -18,31 +22,31 @@ services:
       - jellyfin_cache:/cache
       # Mount your media libraries at the SAME container paths in both jellyfin and aiupscale-worker
       # so file paths reported by Jellyfin resolve identically inside the worker container.
-      - ./media:/media
+      - ${MEDIA_DIR:-./media}:/media
       - aiupscale_cache:/aiupscale-cache
     networks:
       - jellyfin_net
 
   aiupscale-worker:
+    image: ghcr.io/tomajashi/aiupscale-worker:${AIUPSCALE_IMAGE_TAG:-latest}
     build:
       context: ../worker
-      # Switch to docker/Dockerfile.legacy for Pascal / Volta GPUs (Tesla P4/P40/P100/V100, GTX 10xx)
-      dockerfile: docker/Dockerfile.modern
+      dockerfile: docker/Dockerfile.${AIUPSCALE_DOCKERFILE_TIER:-modern}
     container_name: aiupscale-worker
     restart: unless-stopped
     environment:
-      - AIUPSCALE_PORT=7865
-      - AIUPSCALE_API_KEY=change-me-to-a-long-random-secret
+      - AIUPSCALE_PORT=${AIUPSCALE_PORT:-7865}
+      - AIUPSCALE_API_KEY=${AIUPSCALE_API_KEY:-change-me-to-a-long-random-secret}
       - AIUPSCALE_DATA_DIR=/data
       - AIUPSCALE_CACHE_DIR=/aiupscale-cache
-      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     ports:
-      # Optional: expose to LAN if Jellyfin runs on another host (keep within 1000-7999)
-      - "7865:7865"
+      # Exposes worker port (must stay within 1000-7999) for Jellyfin on external hosts
+      - "${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}"
     volumes:
-      # Same media mount path as Jellyfin (read-write needed when OutputMode is AlongsideAsVersion)
-      - ./media:/media
+      # Same media mount path as Jellyfin (read-write required when OutputMode is AlongsideAsVersion)
+      - ${MEDIA_DIR:-./media}:/media
       - aiupscale_data:/data
       - aiupscale_cache:/aiupscale-cache
     deploy:
@@ -52,6 +56,12 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu, video, compute, utility]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${AIUPSCALE_PORT:-7865}/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     networks:
       - jellyfin_net
 

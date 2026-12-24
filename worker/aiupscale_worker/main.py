@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import json
 import platform
+import secrets
 import shutil
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from aiupscale_worker import __version__
@@ -20,7 +25,13 @@ from aiupscale_worker.backends.tensorrt_backend import (
     create_backend,
     get_tensorrt_version,
 )
+from aiupscale_worker.batch.job_runner import BatchJobManager, EventBus
+from aiupscale_worker.batch.manifest import JobManifest, JobSettings
 from aiupscale_worker.config import WorkerSettings, get_settings
+from aiupscale_worker.detection.visual_classifier import (
+    VisualClassificationResult,
+    classify_video_visually,
+)
 from aiupscale_worker.gpu.benchmark import (
     BenchmarkResult,
     BenchmarkStore,
@@ -28,10 +39,17 @@ from aiupscale_worker.gpu.benchmark import (
 )
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.gpu.nvml_monitor import detect_gpus
+from aiupscale_worker.gpu.scheduler import MultiGpuScheduler
+from aiupscale_worker.logging_config import configure_logging
 from aiupscale_worker.models.downloader import ChecksumMismatchError, download_model
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.frame_pipeline import run_video_pipeline
+from aiupscale_worker.realtime.hls_session import RealtimeSessionInfo, RealtimeSessionRequest
+from aiupscale_worker.realtime.session_manager import (
+    RealtimeSessionManager,
+    SessionCapacityError,
+)
 
 
 class BuildEngineRequest(BaseModel):
@@ -48,6 +66,23 @@ class BenchmarkRequest(BaseModel):
     timed_frames: int = Field(default=10, ge=2, le=120)
 
 
+class CreateJobRequest(BaseModel):
+    job_id: str | None = None
+    source_path: str
+    output_path: str
+    settings: JobSettings = Field(default_factory=JobSettings)
+    auto_start: bool = True
+
+
+class VisualClassifyRequest(BaseModel):
+    video_path: str
+    num_samples: int = Field(default=8, ge=1, le=16)
+
+
+class SeekSessionRequest(BaseModel):
+    position_seconds: float = Field(ge=0.0)
+
+
 def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
     if not gpus:
         return None
@@ -61,18 +96,51 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     """Build and configure the FastAPI worker application."""
     resolved = settings or get_settings()
 
+    registry = ModelRegistry(resolved.data_dir)
+    engine_cache = EngineCache(resolved.data_dir)
+    benchmark_store = BenchmarkStore(resolved.data_dir / "benchmarks.json")
+    event_bus = EventBus()
+    gpu_scheduler = MultiGpuScheduler(realtime_gpu_index=resolved.realtime_gpu_index)
+    batch_manager = BatchJobManager(
+        cache_dir=resolved.cache_dir,
+        registry=registry,
+        engine_cache=engine_cache,
+        runtime_tier=resolved.runtime_tier,
+        ffmpeg_path=resolved.ffmpeg_path,
+        ffprobe_path=resolved.ffprobe_path,
+        event_bus=event_bus,
+    )
+    session_manager = RealtimeSessionManager(
+        cache_dir=resolved.cache_dir,
+        registry=registry,
+        engine_cache=engine_cache,
+        batch_manager=batch_manager,
+        runtime_tier=resolved.runtime_tier,
+        ffmpeg_path=resolved.ffmpeg_path,
+        ffprobe_path=resolved.ffprobe_path,
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            session_manager.shutdown()
+
     app = FastAPI(
         title="Jellyfin AI Upscale Worker",
         version=__version__,
         description="Dockerized NVIDIA GPU TensorRT/PyTorch upscaling worker.",
+        lifespan=lifespan,
     )
     app.state.settings = resolved
-    registry = ModelRegistry(resolved.data_dir)
-    engine_cache = EngineCache(resolved.data_dir)
-    benchmark_store = BenchmarkStore(resolved.data_dir / "benchmarks.json")
     app.state.registry = registry
     app.state.engine_cache = engine_cache
     app.state.benchmark_store = benchmark_store
+    app.state.event_bus = event_bus
+    app.state.gpu_scheduler = gpu_scheduler
+    app.state.batch_manager = batch_manager
+    app.state.session_manager = session_manager
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: settings
@@ -103,6 +171,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             "tensorrt_version": get_tensorrt_version(),
             "gpus": [g.model_dump() for g in gpus],
             "warnings": warnings,
+            "scheduler": gpu_scheduler.snapshot(),
         }
 
     @app.get("/models", dependencies=[Depends(verify_api_key)])
@@ -257,6 +326,154 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         finally:
             backend.unload()
 
+    @app.post("/jobs", dependencies=[Depends(verify_api_key)], status_code=202)
+    def create_job(req: CreateJobRequest) -> JobManifest:
+        try:
+            return batch_manager.submit_job(
+                source_path=req.source_path,
+                output_path=req.output_path,
+                settings=req.settings,
+                job_id=req.job_id,
+                auto_start=req.auto_start,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/jobs", dependencies=[Depends(verify_api_key)])
+    def list_jobs() -> dict[str, Any]:
+        return {"jobs": [j.model_dump() for j in batch_manager.list_jobs()]}
+
+    @app.get("/jobs/{job_id}", dependencies=[Depends(verify_api_key)])
+    def get_job(job_id: str) -> JobManifest:
+        job = batch_manager.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.post("/jobs/{job_id}/pause", dependencies=[Depends(verify_api_key)])
+    def pause_job(job_id: str) -> JobManifest:
+        job = batch_manager.pause_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.post("/jobs/{job_id}/resume", dependencies=[Depends(verify_api_key)])
+    def resume_job(job_id: str) -> JobManifest:
+        job = batch_manager.resume_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.delete("/jobs/{job_id}", dependencies=[Depends(verify_api_key)])
+    def delete_job(job_id: str, delete_cache: bool = False) -> dict[str, Any]:
+        found = batch_manager.cancel_job(job_id, delete_cache=delete_cache)
+        if not found:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return {"job_id": job_id, "cancelled": True, "cache_deleted": delete_cache}
+
+    @app.websocket("/events")
+    async def events_ws(websocket: WebSocket) -> None:
+        expected = resolved.api_key.strip()
+        if expected:
+            provided = (
+                websocket.headers.get("x-api-key")
+                or websocket.query_params.get("api_key")
+                or ""
+            )
+            if not provided or not secrets.compare_digest(provided, expected):
+                await websocket.close(code=4401)
+                return
+
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        q = event_bus.subscribe(loop)
+        try:
+            await websocket.send_json(
+                {"event": "connected", "jobs": [j.model_dump() for j in batch_manager.list_jobs()]}
+            )
+            while True:
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=15.0)
+                    await websocket.send_json(event)
+                except asyncio.TimeoutError:
+                    await websocket.send_json({"event": "heartbeat"})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                event_bus.unsubscribe(q)
+
+    @app.post("/classify/visual", dependencies=[Depends(verify_api_key)])
+    def classify_visual(req: VisualClassifyRequest) -> VisualClassificationResult:
+        try:
+            return classify_video_visually(
+                req.video_path,
+                num_samples=req.num_samples,
+                ffmpeg_path=resolved.ffmpeg_path,
+                ffprobe_path=resolved.ffprobe_path,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"Visual classification failed: {exc}"
+            ) from exc
+
+    @app.post("/sessions", dependencies=[Depends(verify_api_key)], status_code=201)
+    def create_session(req: RealtimeSessionRequest) -> RealtimeSessionInfo:
+        try:
+            return session_manager.start_session(req)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SessionCapacityError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/sessions", dependencies=[Depends(verify_api_key)])
+    def list_sessions() -> dict[str, Any]:
+        return {"sessions": [s.model_dump() for s in session_manager.list_sessions()]}
+
+    @app.get("/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
+    def get_session(session_id: str) -> RealtimeSessionInfo:
+        info = session_manager.get_session(session_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return info
+
+    @app.post("/sessions/{session_id}/seek", dependencies=[Depends(verify_api_key)])
+    def seek_session(session_id: str, req: SeekSessionRequest) -> RealtimeSessionInfo:
+        info = session_manager.seek_session(session_id, req.position_seconds)
+        if info is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return info
+
+    @app.delete("/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
+    def delete_session(session_id: str) -> dict[str, Any]:
+        stopped = session_manager.stop_session(session_id)
+        if not stopped:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return {"session_id": session_id, "stopped": True}
+
+    @app.get("/sessions/{session_id}/{filename}", dependencies=[Depends(verify_api_key)])
+    def get_session_file(session_id: str, filename: str) -> FileResponse:
+        path = session_manager.resolve_session_file(session_id, filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="HLS asset not found.")
+        suffix = path.suffix.lower()
+        media_type = (
+            "application/vnd.apple.mpegurl"
+            if suffix == ".m3u8"
+            else ("video/mp4" if suffix == ".mp4" else "video/iso.segment")
+        )
+        return FileResponse(path, media_type=media_type)
+
     return app
 
 
@@ -296,6 +513,7 @@ def cli(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     settings = get_settings()
+    configure_logging(level=settings.log_level, json_format=(settings.log_format == "json"))
 
     if args.command in (None, "serve"):
         host = getattr(args, "host", None) or settings.host
