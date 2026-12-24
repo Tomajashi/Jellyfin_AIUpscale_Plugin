@@ -1,6 +1,6 @@
 # Jellyfin AI Upscale Plugin (v1.0)
 
-Server-side NVIDIA GPU AI video upscaling for **Jellyfin 10.11+**, inspired by [REAL-Video-Enhancer](https://github.com/TNTwise/REAL-Video-Enhancer) (Spandrel model loading, TensorRT + PyTorch CUDA backends, FFmpeg NVDEC/NVENC pipe pipeline).
+Server-side NVIDIA GPU AI video upscaling for **Jellyfin 12.4+**, inspired by [REAL-Video-Enhancer](https://github.com/TNTwise/REAL-Video-Enhancer) (Spandrel model loading, TensorRT + PyTorch CUDA backends, FFmpeg NVDEC/NVENC pipe pipeline).
 
 ## Features
 
@@ -14,7 +14,7 @@ Server-side NVIDIA GPU AI video upscaling for **Jellyfin 10.11+**, inspired by [
 
 Two cooperating services communicating over HTTP/WebSocket on default port **`7865`** (configurable within `1000–7999` via `AIUPSCALE_PORT`):
 
-1. **`Jellyfin.Plugin.AIUpscale`** (C#, `.NET 9`, Jellyfin `10.11+`): Dashboard UI, REST API, SQLite job queue, scheduled reconciliation & cache cleanup tasks, metadata classifier & recommender, `IMediaSourceProvider` + `ILiveStream`, authenticated HLS stream proxy, and embedded Web client UI.
+1. **`Jellyfin.Plugin.AIUpscale`** (C#, `.NET 10`, Jellyfin `12.4+`): Dashboard UI, REST API, SQLite job queue, scheduled reconciliation & cache cleanup tasks, metadata classifier & recommender, `IMediaSourceProvider` + `ILiveStream`, authenticated HLS stream proxy, and embedded Web client UI.
 2. **`aiupscale-worker`** (Python, **Docker** with NVIDIA Container Toolkit): GPU inference worker (`Dockerfile.modern` and `Dockerfile.legacy`), multi-GPU VRAM/NVENC scheduler, TensorRT engine cache, resumable chunked batch runner, real-time HLS streamer with GPU priority over batch jobs, and visual frame classifier.
 
 ## Documentation
@@ -37,12 +37,12 @@ docker compose -f deploy/docker-compose.example.yml --env-file .env up -d
 .\deploy\windows\setup-docker-worker.ps1 -Port 7865 -MediaDir "D:\Media" -StartNow
 ```
 
-Then install the plugin from `manifest.json` in Jellyfin 10.11 and configure **Worker URL** (`http://aiupscale-worker:7865`) and **Worker API Key** in **Dashboard → Plugins → AI Upscale**.
+Then install the plugin from `manifest.json` in Jellyfin 12.4 and configure **Worker URL** (`http://aiupscale-worker:7865`) and **Worker API Key** in **Dashboard → Plugins → AI Upscale**.
 
 ## Development & Tests
 
 ```bash
-# Jellyfin Plugin (.NET 9)
+# Jellyfin Plugin (.NET 10 / Jellyfin 12.4)
 dotnet build Jellyfin.Plugin.AIUpscale.sln --configuration Release
 dotnet test Jellyfin.Plugin.AIUpscale.sln --configuration Release
 

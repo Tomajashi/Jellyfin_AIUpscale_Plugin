@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-1. **Jellyfin Server 10.11+** (`.NET 9`).
+1. **Jellyfin Server 12.4+** (`.NET 10`).
 2. **Docker + NVIDIA Container Toolkit** on the machine hosting your NVIDIA GPU (either the same machine as Jellyfin or a dedicated GPU host on your LAN).
 3. **NVIDIA GPU (Pascal-era Tesla and newer):**
    - **Modern image (`:latest`):** Turing (Tesla T4, RTX 20), Ampere (A10/A40/A100, RTX 30), Ada (L4/L40, RTX 40), Hopper (H100\*), Blackwell (RTX 50) — requires CUDA 12.8+ NVIDIA driver branch.
@@ -40,7 +40,7 @@ Mount your media directories at the **exact same container paths** inside both `
 2. Add:
    - **Repository Name:** `AI Upscale`
    - **Repository URL:** `https://raw.githubusercontent.com/Tomajashi/Jellyfin_AIUpscale_Plugin/main/manifest.json`
-3. Open **Catalog → General → AI Upscale**, install the latest `10.11.0.0` build, and restart Jellyfin.
+3. Open **Catalog → General → AI Upscale**, install the latest `12.4.0.0` build, and restart Jellyfin.
 
 ---
 

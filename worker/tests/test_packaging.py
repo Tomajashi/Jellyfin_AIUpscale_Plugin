@@ -17,15 +17,16 @@ def test_manifest_and_build_yaml_share_guid_and_target_abi() -> None:
     assert isinstance(manifest, list) and len(manifest) == 1
     entry = manifest[0]
     assert entry["guid"] == build_cfg["guid"] == "e9d4f2a8-6b3c-4f91-9e5a-2c8d1f7b4a03"
-    assert build_cfg["targetAbi"] == "10.11.0.0"
-    assert build_cfg["framework"] == "net9.0"
-    assert entry["versions"][0]["targetAbi"] == "10.11.0.0"
+    assert build_cfg["targetAbi"] == "12.4.0.0"
+    assert build_cfg["framework"] == "net10.0"
+    assert entry["versions"][0]["targetAbi"] == "12.4.0.0"
 
 
 def test_docker_compose_and_dockerfiles_use_port_7865_within_1000_to_7999() -> None:
     compose = yaml.safe_load(
         (REPO_ROOT / "deploy" / "docker-compose.example.yml").read_text(encoding="utf-8")
     )
+    assert compose["services"]["jellyfin"]["image"] == "jellyfin/jellyfin:12.4"
     worker_svc = compose["services"]["aiupscale-worker"]
     env_joined = "\n".join(worker_svc["environment"])
     assert "7865" in env_joined

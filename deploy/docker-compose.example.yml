@@ -1,4 +1,4 @@
-# Docker Compose stack pairing Jellyfin 10.11 with the NVIDIA GPU aiupscale-worker.
+# Docker Compose stack pairing Jellyfin 12.4 with the NVIDIA GPU aiupscale-worker.
 # The Jellyfin plugin communicates with the worker container over HTTP/WebSocket on port 7865
 # (configurable between 1000 and 7999 via AIUPSCALE_PORT).
 #
@@ -12,7 +12,7 @@
 
 services:
   jellyfin:
-    image: jellyfin/jellyfin:10.11
+    image: jellyfin/jellyfin:12.4
     container_name: jellyfin
     restart: unless-stopped
     ports:

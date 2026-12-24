@@ -27,7 +27,8 @@
     const api = getApiClient();
     const headers = { 'Content-Type': 'application/json' };
     if (api && typeof api.accessToken === 'function' && api.accessToken()) {
-      headers['X-Emby-Token'] = api.accessToken();
+      // Jellyfin 12+ disables legacy X-Emby-Token headers by default; use standard Authorization header.
+      headers['Authorization'] = `MediaBrowser Token="${api.accessToken()}"`;
     }
     return headers;
   }
@@ -100,7 +101,7 @@
     if (window.Hls && window.Hls.isSupported()) {
       const hls = new window.Hls({
         xhrSetup: (xhr) => {
-          if (token) xhr.setRequestHeader('X-Emby-Token', token);
+          if (token) xhr.setRequestHeader('Authorization', `MediaBrowser Token="${token}"`);
         },
       });
       hls.loadSource(authedUrl);
