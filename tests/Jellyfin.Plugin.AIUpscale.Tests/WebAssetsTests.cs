@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Web;
 using Xunit;
@@ -42,5 +43,57 @@ public class WebAssetsTests
         Assert.Contains("/AIUpscale/Web/aiupscale.css", result);
         Assert.Contains("/AIUpscale/Web/aiupscale.js", result);
         Assert.Equal(result, IndexHtmlTransformer.InjectScriptTag(result));
+    }
+
+    [Fact]
+    public void ConfigPage_HasRatingsStyleTabsAndGreenWorkerReachableStatus()
+    {
+        var asm = typeof(Plugin).Assembly;
+        string? htmlRes = asm.GetManifestResourceNames()
+            .FirstOrDefault(n => n.EndsWith(".Configuration.configPage.html", StringComparison.OrdinalIgnoreCase));
+        string? jsRes = asm.GetManifestResourceNames()
+            .FirstOrDefault(n => n.EndsWith(".Configuration.configPage.js", StringComparison.OrdinalIgnoreCase));
+
+        Assert.NotNull(htmlRes);
+        Assert.NotNull(jsRes);
+
+        using var htmlReader = new StreamReader(asm.GetManifestResourceStream(htmlRes!)!);
+        using var jsReader = new StreamReader(asm.GetManifestResourceStream(jsRes!)!);
+        string html = htmlReader.ReadToEnd();
+        string js = jsReader.ReadToEnd();
+
+        // Sub-category tabs and matching tab panels
+        string[] expectedTabs = ["connection", "hardware", "models", "upscaling", "storage", "queue"];
+        foreach (string tab in expectedTabs)
+        {
+            Assert.Contains($"data-tab=\"{tab}\"", html);
+            Assert.Contains($"data-panel=\"{tab}\"", html);
+        }
+
+        // Green status styling (#4caf50) for Worker reachable indicator & stat card
+        Assert.Contains("aiu-status-ok", html);
+        Assert.Contains("#4caf50", html);
+        Assert.Contains("id=\"WorkerStatusBanner\"", html);
+        Assert.Contains("id=\"WorkerHeaderPill\"", html);
+        Assert.Contains("id=\"StatWorkerCard\"", html);
+        Assert.Contains("aiu-status-ok", js);
+        Assert.Contains("status.WorkerReachable", js);
+        Assert.Contains("activateTab(", js);
+
+        // Every DOM ID queried by configPage.js must exist in configPage.html
+        var htmlIds = new HashSet<string>(
+            Regex.Matches(html, @"id=""([^""]+)""").Select(m => m.Groups[1].Value),
+            StringComparer.Ordinal);
+        foreach (Match match in Regex.Matches(js, @"querySelector\(['""]#([A-Za-z0-9_-]+)['""]\)"))
+        {
+            string id = match.Groups[1].Value;
+            Assert.Contains(id, htmlIds);
+        }
+
+        // Every ARIA tab reference must match an existing element ID
+        foreach (Match match in Regex.Matches(html, @"aria-(?:controls|labelledby)=""([^""]+)"""))
+        {
+            Assert.Contains(match.Groups[1].Value, htmlIds);
+        }
     }
 }

@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Jellyfin AI Upscale Hero Banner (AI-generated graphic)">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#14112b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="55%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <linearGradient id="skySharp" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e1b4b"/>
+      <stop offset="60%" stop-color="#312e81"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <radialGradient id="glowViolet" cx="25%" cy="30%" r="55%">
+      <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#7c3aed" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGreen" cx="82%" cy="75%" r="48%">
+      <stop offset="0%" stop-color="#22c55e" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="5" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="screenClip">
+      <rect x="740" y="64" width="484" height="272" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base card -->
+  <rect width="1280" height="400" rx="18" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="18" fill="url(#glowViolet)"/>
+  <rect width="1280" height="400" rx="18" fill="url(#glowGreen)"/>
+  <rect x="1.5" y="1.5" width="1277" height="397" rx="17" fill="none" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Subtle circuit grid left -->
+  <g stroke="#1e293b" stroke-width="1" opacity="0.65">
+    <line x1="0" y1="80" x2="680" y2="80"/>
+    <line x1="0" y1="160" x2="680" y2="160"/>
+    <line x1="0" y1="240" x2="680" y2="240"/>
+    <line x1="0" y1="320" x2="680" y2="320"/>
+    <line x1="120" y1="0" x2="120" y2="400"/>
+    <line x1="280" y1="0" x2="280" y2="400"/>
+    <line x1="440" y1="0" x2="440" y2="400"/>
+    <line x1="600" y1="0" x2="600" y2="400"/>
+  </g>
+
+  <!-- Top accent line -->
+  <rect x="52" y="54" width="120" height="5" rx="2.5" fill="url(#accent)"/>
+
+  <!-- Title & Subtitle -->
+  <text x="52" y="128" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-0.8">Jellyfin AI Upscale</text>
+  <text x="52" y="170" fill="#cbd5e1" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="21" font-weight="500">Server-Side NVIDIA TensorRT &amp; PyTorch Video Upscaling</text>
+  <text x="52" y="202" fill="#94a3b8" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="16">Real-time HLS fullscreen upscaling · Crash-safe pre-upscaling · Smart Anime vs. Live-Action models</text>
+
+  <!-- Feature Pills -->
+  <g font-family="Segoe UI, Inter, Arial, sans-serif" font-size="13.5" font-weight="700">
+    <rect x="52" y="236" width="144" height="34" rx="17" fill="#1e293b" stroke="#3b82f6" stroke-width="1.2"/>
+    <text x="124" y="258" fill="#93c5fd" text-anchor="middle">Jellyfin 12.4+</text>
+
+    <rect x="208" y="236" width="164" height="34" rx="17" fill="#14291d" stroke="#22c55e" stroke-width="1.2"/>
+    <text x="290" y="258" fill="#86efac" text-anchor="middle">NVIDIA TensorRT</text>
+
+    <rect x="384" y="236" width="166" height="34" rx="17" fill="#1e1b4b" stroke="#8b5cf6" stroke-width="1.2"/>
+    <text x="467" y="258" fill="#c4b5fd" text-anchor="middle">Docker Port 7865</text>
+
+    <rect x="52" y="284" width="214" height="34" rx="17" fill="#172033" stroke="#475569" stroke-width="1.2"/>
+    <text x="159" y="306" fill="#cbd5e1" text-anchor="middle">Pascal Tesla -&gt; Blackwell</text>
+
+    <rect x="278" y="284" width="210" height="34" rx="17" fill="#172033" stroke="#475569" stroke-width="1.2"/>
+    <text x="383" y="306" fill="#cbd5e1" text-anchor="middle">Crash-Safe Chunk Cache</text>
+  </g>
+
+  <!-- Right Side Split-Screen Cinema Visual -->
+  <rect x="734" y="58" width="496" height="284" rx="18" fill="#0b1120" stroke="#475569" stroke-width="2"/>
+  <g clip-path="url(#screenClip)">
+    <!-- Left half: pixelated 480p blocks -->
+    <rect x="740" y="64" width="242" height="272" fill="#1e2547"/>
+    <g opacity="0.85">
+      <rect x="740" y="64" width="40" height="34" fill="#1a1f3d"/>
+      <rect x="780" y="64" width="40" height="34" fill="#232952"/>
+      <rect x="820" y="64" width="40" height="34" fill="#28305e"/>
+      <rect x="860" y="64" width="40" height="34" fill="#252c57"/>
+      <rect x="900" y="64" width="40" height="34" fill="#2c3569"/>
+      <rect x="940" y="64" width="42" height="34" fill="#313c75"/>
+      <rect x="740" y="98" width="40" height="34" fill="#252d59"/>
+      <rect x="780" y="98" width="40" height="34" fill="#2c356b"/>
+      <rect x="820" y="98" width="40" height="34" fill="#323d7a"/>
+      <rect x="860" y="98" width="40" height="34" fill="#374485"/>
+      <rect x="900" y="98" width="40" height="34" fill="#3b498c"/>
+      <rect x="940" y="98" width="42" height="34" fill="#374382"/>
+      <!-- Blocky low-res silhouette -->
+      <rect x="740" y="190" width="54" height="146" fill="#11172a"/>
+      <rect x="794" y="218" width="52" height="118" fill="#161e36"/>
+      <rect x="846" y="168" width="60" height="168" fill="#0f1526"/>
+      <rect x="906" y="202" width="76" height="134" fill="#141b30"/>
+      <!-- Blurry window blobs -->
+      <rect x="862" y="196" width="22" height="18" fill="#94a3b8" opacity="0.55"/>
+      <rect x="862" y="232" width="22" height="18" fill="#cbd5e1" opacity="0.45"/>
+      <rect x="926" y="226" width="24" height="18" fill="#fde047" opacity="0.45"/>
+    </g>
+
+    <!-- Right half: crisp 4K AI upscaled vector skyline -->
+    <rect x="982" y="64" width="242" height="272" fill="url(#skySharp)"/>
+    <circle cx="1148" cy="126" r="32" fill="#fef08a" filter="url(#softGlow)"/>
+    <circle cx="1148" cy="126" r="28" fill="#fef9c3"/>
+    <circle cx="1028" cy="96" r="2" fill="#ffffff"/>
+    <circle cx="1076" cy="112" r="1.8" fill="#e0f2fe"/>
+    <circle cx="1192" cy="94" r="2" fill="#ffffff"/>
+    <!-- Sharp skyline -->
+    <polygon points="982,250 1030,196 1090,236 1152,182 1224,228 1224,336 982,336" fill="#17203a"/>
+    <rect x="996" y="164" width="58" height="172" fill="#0b1022" stroke="#60a5fa" stroke-width="1.5"/>
+    <rect x="1064" y="196" width="50" height="140" fill="#0d1429" stroke="#818cf8" stroke-width="1.5"/>
+    <rect x="1124" y="146" width="66" height="190" fill="#0a0f1f" stroke="#38bdf8" stroke-width="1.5"/>
+    <!-- Crisp illuminated windows -->
+    <g fill="#7dd3fc">
+      <rect x="1008" y="178" width="10" height="12" rx="1"/>
+      <rect x="1028" y="178" width="10" height="12" rx="1"/>
+      <rect x="1008" y="200" width="10" height="12" rx="1"/>
+      <rect x="1028" y="222" width="10" height="12" rx="1"/>
+      <rect x="1138" y="162" width="10" height="12" rx="1"/>
+      <rect x="1158" y="162" width="10" height="12" rx="1"/>
+      <rect x="1138" y="186" width="10" height="12" rx="1"/>
+      <rect x="1158" y="210" width="10" height="12" rx="1"/>
+    </g>
+    <g fill="#fde047">
+      <rect x="1076" y="212" width="9" height="11" rx="1"/>
+      <rect x="1094" y="212" width="9" height="11" rx="1"/>
+      <rect x="1076" y="234" width="9" height="11" rx="1"/>
+      <rect x="1158" y="186" width="10" height="12" rx="1"/>
+      <rect x="1138" y="234" width="10" height="12" rx="1"/>
+    </g>
+
+    <!-- Glowing split scanline -->
+    <line x1="982" y1="64" x2="982" y2="336" stroke="#60a5fa" stroke-width="4" filter="url(#softGlow)"/>
+    <circle cx="982" cy="200" r="15" fill="#1e293b" stroke="#93c5fd" stroke-width="2.5"/>
+    <text x="982" y="205" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="800" text-anchor="middle">&lt;&gt;</text>
+
+    <!-- Labels inside split frame -->
+    <rect x="756" y="78" width="114" height="28" rx="6" fill="#0f172a" fill-opacity="0.86" stroke="#64748b"/>
+    <text x="813" y="97" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">480p Original</text>
+
+    <rect x="1084" y="78" width="124" height="28" rx="6" fill="#1e1b4b" fill-opacity="0.92" stroke="#818cf8"/>
+    <text x="1146" y="97" fill="#e0e7ff" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="700" text-anchor="middle">4K AI TensorRT</text>
+  </g>
+
+  <!-- Explicit AI-generated label -->
+  <rect x="1086" y="356" width="154" height="24" rx="12" fill="#1e293b" stroke="#475569"/>
+  <text x="1163" y="372" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="600" text-anchor="middle">AI-generated graphic</text>
+</svg>
