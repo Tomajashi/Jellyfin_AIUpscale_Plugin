@@ -14,6 +14,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from aiupscale_worker import __version__
@@ -41,6 +42,11 @@ from aiupscale_worker.models.downloader import ChecksumMismatchError, download_m
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.frame_pipeline import run_video_pipeline
+from aiupscale_worker.realtime.hls_session import RealtimeSessionInfo, RealtimeSessionRequest
+from aiupscale_worker.realtime.session_manager import (
+    RealtimeSessionManager,
+    SessionCapacityError,
+)
 
 
 class BuildEngineRequest(BaseModel):
@@ -68,6 +74,10 @@ class CreateJobRequest(BaseModel):
 class VisualClassifyRequest(BaseModel):
     video_path: str
     num_samples: int = Field(default=8, ge=1, le=16)
+
+
+class SeekSessionRequest(BaseModel):
+    position_seconds: float = Field(ge=0.0)
 
 
 def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
@@ -102,11 +112,21 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         ffprobe_path=resolved.ffprobe_path,
         event_bus=event_bus,
     )
+    session_manager = RealtimeSessionManager(
+        cache_dir=resolved.cache_dir,
+        registry=registry,
+        engine_cache=engine_cache,
+        batch_manager=batch_manager,
+        runtime_tier=resolved.runtime_tier,
+        ffmpeg_path=resolved.ffmpeg_path,
+        ffprobe_path=resolved.ffprobe_path,
+    )
     app.state.registry = registry
     app.state.engine_cache = engine_cache
     app.state.benchmark_store = benchmark_store
     app.state.event_bus = event_bus
     app.state.batch_manager = batch_manager
+    app.state.session_manager = session_manager
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: settings
@@ -387,6 +407,57 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=500, detail=f"Visual classification failed: {exc}"
             ) from exc
+
+    @app.post("/sessions", dependencies=[Depends(verify_api_key)], status_code=201)
+    def create_session(req: RealtimeSessionRequest) -> RealtimeSessionInfo:
+        try:
+            return session_manager.start_session(req)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SessionCapacityError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/sessions", dependencies=[Depends(verify_api_key)])
+    def list_sessions() -> dict[str, Any]:
+        return {"sessions": [s.model_dump() for s in session_manager.list_sessions()]}
+
+    @app.get("/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
+    def get_session(session_id: str) -> RealtimeSessionInfo:
+        info = session_manager.get_session(session_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return info
+
+    @app.post("/sessions/{session_id}/seek", dependencies=[Depends(verify_api_key)])
+    def seek_session(session_id: str, req: SeekSessionRequest) -> RealtimeSessionInfo:
+        info = session_manager.seek_session(session_id, req.position_seconds)
+        if info is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return info
+
+    @app.delete("/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
+    def delete_session(session_id: str) -> dict[str, Any]:
+        stopped = session_manager.stop_session(session_id)
+        if not stopped:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return {"session_id": session_id, "stopped": True}
+
+    @app.get("/sessions/{session_id}/{filename}", dependencies=[Depends(verify_api_key)])
+    def get_session_file(session_id: str, filename: str) -> FileResponse:
+        path = session_manager.resolve_session_file(session_id, filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="HLS asset not found.")
+        suffix = path.suffix.lower()
+        media_type = (
+            "application/vnd.apple.mpegurl"
+            if suffix == ".m3u8"
+            else ("video/mp4" if suffix == ".mp4" else "video/iso.segment")
+        )
+        return FileResponse(path, media_type=media_type)
 
     return app
 

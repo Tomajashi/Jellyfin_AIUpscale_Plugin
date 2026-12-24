@@ -313,3 +313,103 @@ public sealed class WorkerVisualClassificationResult
     [JsonPropertyName("reason")]
     public string Reason { get; set; } = string.Empty;
 }
+
+public sealed class WorkerStartSessionRequest
+{
+    [JsonPropertyName("source_path")]
+    public string SourcePath { get; set; } = string.Empty;
+
+    [JsonPropertyName("model_id")]
+    public string ModelId { get; set; } = "lanczos_2x";
+
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = "auto";
+
+    [JsonPropertyName("precision")]
+    public string Precision { get; set; } = "auto";
+
+    [JsonPropertyName("target_height")]
+    public int TargetHeight { get; set; } = 1080;
+
+    [JsonPropertyName("target_width")]
+    public int? TargetWidth { get; set; }
+
+    [JsonPropertyName("start_seconds")]
+    public double StartSeconds { get; set; }
+
+    [JsonPropertyName("codec")]
+    public string Codec { get; set; } = "h264_nvenc";
+
+    [JsonPropertyName("cq")]
+    public int Cq { get; set; } = 22;
+
+    [JsonPropertyName("preset")]
+    public string Preset { get; set; } = "p2";
+
+    [JsonPropertyName("audio_policy")]
+    public string AudioPolicy { get; set; } = "copy";
+
+    [JsonPropertyName("gpu_index")]
+    public int GpuIndex { get; set; }
+
+    [JsonPropertyName("allow_cpu_fallback")]
+    public bool AllowCpuFallback { get; set; } = true;
+}
+
+public sealed class WorkerRealtimeSessionInfo
+{
+    [JsonPropertyName("session_id")]
+    public string SessionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("source_path")]
+    public string SourcePath { get; set; } = string.Empty;
+
+    [JsonPropertyName("model_id")]
+    public string ModelId { get; set; } = string.Empty;
+
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = string.Empty;
+
+    [JsonPropertyName("precision")]
+    public string Precision { get; set; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = string.Empty;
+
+    [JsonPropertyName("start_seconds")]
+    public double StartSeconds { get; set; }
+
+    [JsonPropertyName("source_width")]
+    public int SourceWidth { get; set; }
+
+    [JsonPropertyName("source_height")]
+    public int SourceHeight { get; set; }
+
+    [JsonPropertyName("output_width")]
+    public int OutputWidth { get; set; }
+
+    [JsonPropertyName("output_height")]
+    public int OutputHeight { get; set; }
+
+    [JsonPropertyName("fps")]
+    public double Fps { get; set; }
+
+    [JsonPropertyName("frames_processed")]
+    public int FramesProcessed { get; set; }
+
+    [JsonPropertyName("avg_fps")]
+    public double AvgFps { get; set; }
+
+    [JsonPropertyName("playlist_file")]
+    public string PlaylistFile { get; set; } = "index.m3u8";
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+}
+
+public sealed class WorkerStreamAsset
+{
+    public byte[] Content { get; init; } = [];
+
+    public string ContentType { get; init; } = "application/octet-stream";
+}

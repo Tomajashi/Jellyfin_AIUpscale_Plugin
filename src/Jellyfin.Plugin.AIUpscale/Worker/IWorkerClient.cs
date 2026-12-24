@@ -61,4 +61,22 @@ public interface IWorkerClient
         string videoPath,
         int numSamples = 8,
         CancellationToken cancellationToken = default);
+
+    Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
+        WorkerStartSessionRequest request,
+        CancellationToken cancellationToken = default);
+
+    Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(
+        string sessionId,
+        double positionSeconds,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> StopRealtimeSessionAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default);
+
+    Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(
+        string sessionId,
+        string filename,
+        CancellationToken cancellationToken = default);
 }
