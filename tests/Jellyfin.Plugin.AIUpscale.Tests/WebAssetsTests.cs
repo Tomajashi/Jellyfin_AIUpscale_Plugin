@@ -63,12 +63,15 @@ public class WebAssetsTests
         string js = jsReader.ReadToEnd();
 
         // Sub-category tabs and matching tab panels
-        string[] expectedTabs = ["connection", "hardware", "models", "upscaling", "storage", "queue"];
+        string[] expectedTabs = ["connection", "hardware", "models", "upscaling", "storage", "scanner", "queue"];
         foreach (string tab in expectedTabs)
         {
             Assert.Contains($"data-tab=\"{tab}\"", html);
             Assert.Contains($"data-panel=\"{tab}\"", html);
         }
+
+        Assert.Contains("AIUpscale/Scanner", js);
+        Assert.Contains("AIUpscale/Scanner/Enqueue", js);
 
         // Green status styling (#4caf50) for Worker reachable indicator & stat card
         Assert.Contains("aiu-status-ok", html);

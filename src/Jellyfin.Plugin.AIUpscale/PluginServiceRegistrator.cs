@@ -1,6 +1,7 @@
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
+using Jellyfin.Plugin.AIUpscale.Library;
 using Jellyfin.Plugin.AIUpscale.MediaSources;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Worker;
@@ -30,6 +31,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IWorkerClient, WorkerClient>();
         serviceCollection.AddSingleton<ContentClassifier>();
         serviceCollection.AddSingleton<ModelRecommender>();
+        serviceCollection.AddSingleton<MediaScanner>();
         serviceCollection.AddSingleton<RealtimeSessionManager>();
         serviceCollection.AddSingleton(sp =>
         {

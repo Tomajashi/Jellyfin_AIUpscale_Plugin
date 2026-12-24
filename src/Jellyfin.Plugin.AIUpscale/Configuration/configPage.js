@@ -6,6 +6,12 @@ const AIUpscaleConfig = {
 export default function (view) {
   let savedAnimationModelId = 'auto';
   let savedLiveActionModelId = 'auto';
+  let scannerLoadedOnce = false;
+  let scannerOffset = 0;
+  const scannerLimit = 50;
+  let lastScanResult = null;
+  const selectedScanIds = new Set();
+  let searchDebounceTimer = null;
 
   function escapeHtml(value) {
     return String(value ?? '')
@@ -24,7 +30,17 @@ export default function (view) {
     });
   }
 
-  function activateTab(tabName) {
+  function apiPostJson(path, body) {
+    return ApiClient.ajax({
+      type: 'POST',
+      url: ApiClient.getUrl(path),
+      contentType: 'application/json',
+      data: JSON.stringify(body),
+      dataType: 'json',
+    });
+  }
+
+  function activateTab(tabName, triggerScan = true) {
     const buttons = Array.from(view.querySelectorAll('.aiu-tab-btn'));
     const panels = Array.from(view.querySelectorAll('.aiu-tab-panel'));
     const exists = buttons.some((b) => b.dataset.tab === tabName);
@@ -45,6 +61,10 @@ export default function (view) {
       window.sessionStorage.setItem(AIUpscaleConfig.activeTabKey, target);
     } catch {
       // Ignore storage errors in restricted browser modes.
+    }
+
+    if (triggerScan && target === 'scanner' && !scannerLoadedOnce) {
+      runMediaScan(0);
     }
   }
 
@@ -74,7 +94,7 @@ export default function (view) {
     } catch {
       initialTab = 'connection';
     }
-    activateTab(initialTab);
+    activateTab(initialTab, false);
   }
 
   function updateOutputFolderState() {
@@ -189,6 +209,14 @@ export default function (view) {
       populateModelSelect(view.querySelector('#AnimationModelId'), [], 'animation', savedAnimationModelId);
       populateModelSelect(view.querySelector('#LiveActionModelId'), [], 'live_action', savedLiveActionModelId);
 
+      const scanTargetSelect = view.querySelector('#ScanTargetHeight');
+      if (scanTargetSelect) {
+        const defH = String(config.DefaultTargetHeight || 1080);
+        if (['1080', '1440', '2160'].includes(defH)) {
+          scanTargetSelect.value = defH;
+        }
+      }
+
       updateOutputFolderState();
       Dashboard.hideLoadingMsg();
       refreshAll();
@@ -200,6 +228,10 @@ export default function (view) {
     refreshGpus();
     refreshModels();
     refreshJobs();
+    const scannerPanel = view.querySelector('#TabPanelScanner');
+    if (scannerLoadedOnce || (scannerPanel && scannerPanel.classList.contains('is-active'))) {
+      runMediaScan(scannerOffset);
+    }
   }
 
   function refreshStatus() {
@@ -340,6 +372,7 @@ export default function (view) {
 
         populateModelSelect(view.querySelector('#AnimationModelId'), list, 'animation', savedAnimationModelId);
         populateModelSelect(view.querySelector('#LiveActionModelId'), list, 'live_action', savedLiveActionModelId);
+        populateScannerModelSelect(list);
 
         tbody.innerHTML = '';
         if (list.length === 0) {
@@ -513,6 +546,331 @@ export default function (view) {
       });
   }
 
+  function populateScannerModelSelect(models) {
+    const selectEl = view.querySelector('#ScanModelId');
+    if (!selectEl) return;
+    const current = selectEl.value || 'auto';
+    selectEl.innerHTML = '';
+
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = 'Auto (Smart Per-Item)';
+    selectEl.appendChild(autoOpt);
+
+    (models || []).forEach((m) => {
+      if (!m.spec) return;
+      const opt = document.createElement('option');
+      opt.value = m.spec.id;
+      const readiness = m.spec.builtin
+        ? 'Built-in'
+        : (m.installed ? (m.engine_ready ? 'TRT Ready' : 'Installed') : 'Not Installed');
+      opt.textContent = `${m.spec.name} (${m.spec.content_type}, ${readiness})`;
+      selectEl.appendChild(opt);
+    });
+    selectEl.value = Array.from(selectEl.options).some((o) => o.value === current) ? current : 'auto';
+  }
+
+  function updateSelectionUi() {
+    const countPill = view.querySelector('#ScanSelectionCount');
+    const queueBtn = view.querySelector('#QueueSelectedBtn');
+    const n = selectedScanIds.size;
+    if (countPill) countPill.textContent = `${n} selected`;
+    if (queueBtn) queueBtn.disabled = n === 0;
+
+    const selectAll = view.querySelector('#ScanSelectAllCheckbox');
+    if (selectAll) {
+      const checks = Array.from(view.querySelectorAll('.aiu-row-check:not(:disabled)'));
+      selectAll.checked = checks.length > 0 && checks.every((c) => c.checked);
+    }
+  }
+
+  function resolutionPillClass(bucket) {
+    if (bucket === 'sd' || bucket === '480p' || bucket === '576p') return 'aiu-pill-err';
+    if (bucket === '720p') return 'aiu-pill-warn';
+    if (bucket === '1080p') return 'aiu-pill-info';
+    if (bucket === '1440p' || bucket === '2160p' || bucket === '4320p') return 'aiu-pill-ok';
+    return 'aiu-pill-muted';
+  }
+
+  function distributionBarTier(bucket) {
+    if (bucket === 'sd' || bucket === '480p' || bucket === '576p') return 'tier-low';
+    if (bucket === '720p') return 'tier-hd';
+    if (bucket === '1080p') return 'tier-fhd';
+    return 'tier-uhd';
+  }
+
+  function renderScanBreakdown(data) {
+    const container = view.querySelector('#ScanResolutionBreakdown');
+    const summaryText = view.querySelector('#ScanSummaryText');
+    const pillsEl = view.querySelector('#ScanSummaryPills');
+    const tabCount = view.querySelector('#TabCountScanner');
+
+    if (tabCount) tabCount.textContent = String(data.EligibleCount ?? 0);
+    if (summaryText) {
+      summaryText.textContent = `${data.TotalScanned || 0} videos · ${data.EligibleCount || 0} below ${data.TargetHeight || 1080}p`;
+    }
+
+    if (pillsEl) {
+      pillsEl.innerHTML = `
+        <span class="aiu-pill aiu-pill-info">Total: ${escapeHtml(data.TotalScanned || 0)}</span>
+        <span class="aiu-pill aiu-pill-warn">Eligible: ${escapeHtml(data.EligibleCount || 0)}</span>
+        <span class="aiu-pill aiu-pill-ok">AI Upscaled: ${escapeHtml(data.AlreadyUpscaledCount || 0)}</span>
+        <span class="aiu-pill aiu-pill-muted">In Queue: ${escapeHtml(data.QueuedOrActiveCount || 0)}</span>`;
+    }
+
+    if (!container) return;
+    const buckets = data.ResolutionBreakdown || [];
+    if (buckets.length === 0) {
+      container.innerHTML = '<div class="aiu-empty">No video items found in Jellyfin libraries.</div>';
+      return;
+    }
+
+    container.innerHTML = '';
+    buckets.forEach((b) => {
+      const row = document.createElement('div');
+      row.className = 'aiu-dist-row';
+      row.title = b.MaxHeight > 0 ? `Click to filter to ${b.MaxHeight}p & below` : '';
+      const pct = Math.max(2, Math.min(100, Number(b.Percentage || 0)));
+      row.innerHTML = `
+        <div class="aiu-dist-label">${escapeHtml(b.Label)}</div>
+        <div class="aiu-dist-track"><div class="aiu-dist-bar ${distributionBarTier(b.Key)}" style="width:${pct.toFixed(1)}%"></div></div>
+        <div class="aiu-dist-count">${escapeHtml(b.Count)} (${escapeHtml(b.Percentage)}%)</div>`;
+      if (b.MaxHeight > 0 && b.MaxHeight <= 1440) {
+        row.addEventListener('click', () => {
+          const maxResSelect = view.querySelector('#ScanFilterMaxRes');
+          if (maxResSelect) {
+            maxResSelect.value = String(b.MaxHeight);
+            runMediaScan(0);
+          }
+        });
+      }
+      container.appendChild(row);
+    });
+  }
+
+  function renderScanTable(data) {
+    const tbody = view.querySelector('#ScannerTableBody');
+    const showingText = view.querySelector('#ScanShowingText');
+    const pageInfo = view.querySelector('#ScanPaginationInfo');
+    const prevBtn = view.querySelector('#ScanPrevPageBtn');
+    const nextBtn = view.querySelector('#ScanNextPageBtn');
+    const libSelect = view.querySelector('#ScanFilterLibrary');
+
+    if (libSelect && data.Libraries) {
+      const currentLib = libSelect.value || 'all';
+      libSelect.innerHTML = '<option value="all">All Libraries</option>';
+      data.Libraries.forEach((lib) => {
+        const opt = document.createElement('option');
+        opt.value = lib;
+        opt.textContent = lib;
+        libSelect.appendChild(opt);
+      });
+      libSelect.value = Array.from(libSelect.options).some((o) => o.value === currentLib) ? currentLib : 'all';
+    }
+
+    const items = data.Items || [];
+    const totalFiltered = data.TotalFiltered || 0;
+    const startNum = totalFiltered === 0 ? 0 : (data.Offset || 0) + 1;
+    const endNum = (data.Offset || 0) + items.length;
+
+    if (showingText) showingText.textContent = `${totalFiltered} matching items`;
+    if (pageInfo) pageInfo.textContent = totalFiltered > 0 ? `Showing ${startNum}–${endNum} of ${totalFiltered}` : 'No matching items';
+    if (prevBtn) prevBtn.disabled = (data.Offset || 0) <= 0;
+    if (nextBtn) nextBtn.disabled = endNum >= totalFiltered;
+
+    tbody.innerHTML = '';
+    if (items.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">No media matches your current filters.</td></tr>';
+      updateSelectionUi();
+      return;
+    }
+
+    const targetHeight = parseInt(view.querySelector('#ScanTargetHeight')?.value, 10) || data.TargetHeight || 1080;
+
+    items.forEach((item) => {
+      const isQueued = item.ActiveJobState && !['Completed', 'Failed', 'Cancelled'].includes(item.ActiveJobState);
+      const canQueue = !isQueued && !item.IsAiOutput && item.EffectiveHeight > 0 && item.EffectiveHeight < targetHeight;
+      const tr = document.createElement('tr');
+
+      const resText = item.Width > 0 && item.Height > 0 ? `${item.Width}×${item.Height}` : 'Unknown';
+      const streamDetails = [
+        resText,
+        item.Codec ? item.Codec.toUpperCase() : '',
+        item.BitrateKbps > 0 ? `${(item.BitrateKbps / 1000).toFixed(1)} Mbps` : '',
+        item.VideoRange && item.VideoRange !== 'SDR' ? item.VideoRange : '',
+      ].filter(Boolean).join(' · ');
+
+      const contentPill = item.ContentClass === 'Animation'
+        ? '<span class="aiu-pill aiu-pill-info">Animation</span>'
+        : (item.ContentClass === 'LiveAction'
+          ? '<span class="aiu-pill aiu-pill-muted">Live Action</span>'
+          : '<span class="aiu-pill aiu-pill-warn">Uncertain</span>');
+
+      let statusHtml;
+      if (isQueued) {
+        const pctStr = item.ActiveJobProgress ? ` (${item.ActiveJobProgress}%)` : '';
+        statusHtml = `<span class="aiu-pill aiu-pill-info">${escapeHtml(item.ActiveJobState)}${escapeHtml(pctStr)}</span>`;
+      } else if (item.IsAiOutput) {
+        statusHtml = '<span class="aiu-pill aiu-pill-ok">AI Output</span>';
+      } else if (item.HasUpscaledVersion) {
+        statusHtml = '<span class="aiu-pill aiu-pill-ok">AI Upscaled</span>';
+      } else if (item.EffectiveHeight > 0 && item.EffectiveHeight < targetHeight) {
+        statusHtml = `<span class="aiu-pill aiu-pill-warn">Below ${escapeHtml(targetHeight)}p</span>`;
+      } else {
+        statusHtml = `<span class="aiu-pill aiu-pill-muted">At Target</span>`;
+      }
+
+      const metaSub = [
+        item.LibraryName,
+        item.ItemType,
+        item.DurationMinutes > 0 ? `${item.DurationMinutes} min` : '',
+      ].filter(Boolean).join(' · ');
+
+      tr.innerHTML = `
+        <td class="aiu-checkbox-cell">
+          <input type="checkbox" class="aiu-scan-check aiu-row-check" data-item-id="${escapeHtml(item.ItemId)}" ${canQueue ? '' : 'disabled'} ${selectedScanIds.has(item.ItemId) && canQueue ? 'checked' : ''} />
+        </td>
+        <td title="${escapeHtml(item.Path)}">
+          <strong>${escapeHtml(item.DisplayTitle || item.Name)}</strong>
+          <div class="fieldDescription">${escapeHtml(metaSub)}</div>
+        </td>
+        <td>
+          <span class="aiu-pill ${resolutionPillClass(item.ResolutionBucket)}">${escapeHtml(item.ResolutionLabel)}</span>
+          <div class="fieldDescription">${escapeHtml(streamDetails)}</div>
+        </td>
+        <td>
+          ${contentPill}
+          <div class="fieldDescription">${escapeHtml(item.RecommendedModelName || item.RecommendedModelId)}</div>
+        </td>
+        <td>${statusHtml}</td>
+        <td class="aiu-actions"></td>`;
+
+      const check = tr.querySelector('.aiu-row-check');
+      if (check) {
+        check.addEventListener('change', () => {
+          if (check.checked) selectedScanIds.add(item.ItemId);
+          else selectedScanIds.delete(item.ItemId);
+          updateSelectionUi();
+        });
+      }
+
+      const actionCell = tr.querySelector('.aiu-actions');
+      if (isQueued) {
+        const viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'raised emby-button aiu-btn-sm';
+        viewBtn.textContent = 'View Queue';
+        viewBtn.addEventListener('click', () => activateTab('queue'));
+        actionCell.appendChild(viewBtn);
+      } else if (canQueue) {
+        const qBtn = document.createElement('button');
+        qBtn.type = 'button';
+        qBtn.className = 'raised emby-button aiu-btn-sm button-submit';
+        qBtn.textContent = item.HasUpscaledVersion ? '+ Re-Queue' : '+ Queue';
+        qBtn.addEventListener('click', () => enqueueScannerItems([item.ItemId]));
+        actionCell.appendChild(qBtn);
+      } else {
+        actionCell.innerHTML = '<span class="fieldDescription">—</span>';
+      }
+
+      tbody.appendChild(tr);
+    });
+
+    updateSelectionUi();
+  }
+
+  function runMediaScan(newOffset = 0) {
+    scannerOffset = Math.max(0, newOffset);
+    scannerLoadedOnce = true;
+
+    const params = new URLSearchParams();
+    const lib = view.querySelector('#ScanFilterLibrary')?.value;
+    const type = view.querySelector('#ScanFilterType')?.value;
+    const maxRes = view.querySelector('#ScanFilterMaxRes')?.value;
+    const content = view.querySelector('#ScanFilterContent')?.value;
+    const status = view.querySelector('#ScanFilterStatus')?.value;
+    const sortBy = view.querySelector('#ScanSortBy')?.value || 'resolution_asc';
+    const search = view.querySelector('#ScanSearchInput')?.value?.trim();
+    const targetHeight = view.querySelector('#ScanTargetHeight')?.value || '1080';
+    const includeAi = view.querySelector('#ScanIncludeAiOutputs')?.checked ? 'true' : 'false';
+
+    if (lib && lib !== 'all') params.set('library', lib);
+    if (type && type !== 'all') params.set('itemType', type);
+    if (maxRes) params.set('maxResolution', maxRes);
+    if (content && content !== 'all') params.set('contentClass', content);
+    if (status && status !== 'all') params.set('status', status);
+    if (search) params.set('search', search);
+    params.set('sortBy', sortBy);
+    params.set('targetHeight', targetHeight);
+    params.set('includeAiOutputs', includeAi);
+    params.set('offset', String(scannerOffset));
+    params.set('limit', String(scannerLimit));
+
+    const tbody = view.querySelector('#ScannerTableBody');
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">Scanning Jellyfin libraries...</td></tr>';
+    }
+
+    ApiClient.getJSON(ApiClient.getUrl(`AIUpscale/Scanner?${params.toString()}`))
+      .then((data) => {
+        lastScanResult = data;
+        renderScanBreakdown(data);
+        renderScanTable(data);
+      })
+      .catch((err) => {
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="6" class="aiu-empty">Failed to scan library: ${escapeHtml(err)}</td></tr>`;
+        }
+      });
+  }
+
+  function enqueueScannerItems(itemIds) {
+    if (!itemIds || itemIds.length === 0) return;
+
+    const targetHeight = parseInt(view.querySelector('#ScanTargetHeight')?.value, 10) || 1080;
+    const modelId = view.querySelector('#ScanModelId')?.value || 'auto';
+    const codec = view.querySelector('#ScanCodec')?.value || null;
+    const feedback = view.querySelector('#ScanEnqueueFeedback');
+    const feedbackText = view.querySelector('#ScanEnqueueFeedbackText');
+
+    Dashboard.showLoadingMsg();
+    apiPostJson('AIUpscale/Scanner/Enqueue', {
+      ItemIds: itemIds,
+      TargetHeight: targetHeight,
+      ModelId: modelId,
+      Codec: codec || undefined,
+    })
+      .then((res) => {
+        Dashboard.hideLoadingMsg();
+        const queuedCount = (res.Queued || []).length;
+        const skippedCount = (res.Skipped || []).length;
+        itemIds.forEach((id) => selectedScanIds.delete(id));
+        updateSelectionUi();
+
+        if (feedback && feedbackText) {
+          feedback.style.display = 'flex';
+          feedback.classList.remove('aiu-status-ok', 'aiu-status-checking', 'aiu-status-err');
+          feedback.classList.add(queuedCount > 0 ? 'aiu-status-ok' : 'aiu-status-checking');
+          const skippedMsg = skippedCount > 0 ? ` (${skippedCount} skipped)` : '';
+          feedbackText.textContent = queuedCount > 0
+            ? `Queued ${queuedCount} item${queuedCount === 1 ? '' : 's'} for ${targetHeight}p pre-upscaling${skippedMsg}.`
+            : `No new items queued${skippedMsg}.`;
+        }
+
+        refreshJobs();
+        runMediaScan(scannerOffset);
+      })
+      .catch((err) => {
+        Dashboard.hideLoadingMsg();
+        if (feedback && feedbackText) {
+          feedback.style.display = 'flex';
+          feedback.classList.remove('aiu-status-ok', 'aiu-status-checking');
+          feedback.classList.add('aiu-status-err');
+          feedbackText.textContent = `Failed to enqueue items: ${err}`;
+        }
+      });
+  }
+
   setupTabs();
   view.addEventListener('viewshow', loadConfig);
   view.querySelector('#TestWorkerBtn').addEventListener('click', refreshAll);
@@ -521,6 +879,79 @@ export default function (view) {
   view.querySelector('#RefreshModelsBtn').addEventListener('click', refreshModels);
   view.querySelector('#RefreshJobsBtn').addEventListener('click', refreshJobs);
   view.querySelector('#OutputMode').addEventListener('change', updateOutputFolderState);
+
+  // Media Scanner event bindings
+  view.querySelector('#RunScanBtn').addEventListener('click', () => runMediaScan(0));
+  view.querySelector('#ResetScanFiltersBtn').addEventListener('click', () => {
+    view.querySelector('#ScanFilterLibrary').value = 'all';
+    view.querySelector('#ScanFilterType').value = 'all';
+    view.querySelector('#ScanFilterMaxRes').value = '';
+    view.querySelector('#ScanFilterContent').value = 'all';
+    view.querySelector('#ScanFilterStatus').value = 'all';
+    view.querySelector('#ScanSortBy').value = 'resolution_asc';
+    view.querySelector('#ScanSearchInput').value = '';
+    view.querySelector('#ScanIncludeAiOutputs').checked = false;
+    runMediaScan(0);
+  });
+
+  ['#ScanFilterLibrary', '#ScanFilterType', '#ScanFilterMaxRes', '#ScanFilterContent', '#ScanFilterStatus', '#ScanSortBy', '#ScanTargetHeight', '#ScanIncludeAiOutputs'].forEach((sel) => {
+    const el = view.querySelector(sel);
+    if (el) el.addEventListener('change', () => runMediaScan(0));
+  });
+
+  const scanSearch = view.querySelector('#ScanSearchInput');
+  if (scanSearch) {
+    scanSearch.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runMediaScan(0);
+      }
+    });
+    scanSearch.addEventListener('input', () => {
+      if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => runMediaScan(0), 300);
+    });
+  }
+
+  view.querySelector('#ScanSelectAllCheckbox').addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    view.querySelectorAll('.aiu-row-check:not(:disabled)').forEach((cb) => {
+      cb.checked = checked;
+      if (checked) selectedScanIds.add(cb.dataset.itemId);
+      else selectedScanIds.delete(cb.dataset.itemId);
+    });
+    updateSelectionUi();
+  });
+
+  view.querySelector('#ScanSelectEligibleBtn').addEventListener('click', () => {
+    view.querySelectorAll('.aiu-row-check:not(:disabled)').forEach((cb) => {
+      cb.checked = true;
+      selectedScanIds.add(cb.dataset.itemId);
+    });
+    updateSelectionUi();
+  });
+
+  view.querySelector('#ScanClearSelectionBtn').addEventListener('click', () => {
+    selectedScanIds.clear();
+    view.querySelectorAll('.aiu-row-check').forEach((cb) => { cb.checked = false; });
+    updateSelectionUi();
+  });
+
+  view.querySelector('#QueueSelectedBtn').addEventListener('click', () => {
+    enqueueScannerItems(Array.from(selectedScanIds));
+  });
+
+  view.querySelector('#ScanOpenQueueBtn').addEventListener('click', () => activateTab('queue'));
+
+  view.querySelector('#ScanPrevPageBtn').addEventListener('click', () => {
+    runMediaScan(Math.max(0, scannerOffset - scannerLimit));
+  });
+
+  view.querySelector('#ScanNextPageBtn').addEventListener('click', () => {
+    if (lastScanResult && scannerOffset + scannerLimit < (lastScanResult.TotalFiltered || 0)) {
+      runMediaScan(scannerOffset + scannerLimit);
+    }
+  });
 
   const copyBtn = view.querySelector('#CopySnippetBtn');
   if (copyBtn) {

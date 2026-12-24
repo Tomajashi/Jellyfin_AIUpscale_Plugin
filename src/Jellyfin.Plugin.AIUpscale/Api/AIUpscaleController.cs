@@ -4,6 +4,7 @@ using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
+using Jellyfin.Plugin.AIUpscale.Library;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Web;
 using Jellyfin.Plugin.AIUpscale.Worker;
@@ -31,6 +32,7 @@ public class AIUpscaleController : ControllerBase
     private readonly RealtimeSessionManager _sessionManager;
     private readonly ContentClassifier _classifier;
     private readonly ModelRecommender _recommender;
+    private readonly MediaScanner _mediaScanner;
     private readonly ILibraryManager _libraryManager;
     private readonly ILogger<AIUpscaleController> _logger;
 
@@ -43,6 +45,7 @@ public class AIUpscaleController : ControllerBase
         RealtimeSessionManager sessionManager,
         ContentClassifier classifier,
         ModelRecommender recommender,
+        MediaScanner mediaScanner,
         ILibraryManager libraryManager,
         ILogger<AIUpscaleController> logger)
     {
@@ -51,6 +54,7 @@ public class AIUpscaleController : ControllerBase
         _sessionManager = sessionManager;
         _classifier = classifier;
         _recommender = recommender;
+        _mediaScanner = mediaScanner;
         _libraryManager = libraryManager;
         _logger = logger;
     }
@@ -360,6 +364,203 @@ public class AIUpscaleController : ControllerBase
 
         bool found = await _jobManager.CancelJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
         return found ? Ok(new { jobId, cancelled = true, deleteCache }) : NotFound();
+    }
+
+    /// <summary>
+    /// Scans Jellyfin video libraries to report present media, resolutions, content classes,
+    /// existing upscaled versions, and active queue state.
+    /// </summary>
+    [HttpGet("Scanner")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<MediaScanResultDto>> ScanMediaLibrary(
+        [FromQuery] string? library = null,
+        [FromQuery] string? itemType = null,
+        [FromQuery] int? maxResolution = null,
+        [FromQuery] string? contentClass = null,
+        [FromQuery] string? status = null,
+        [FromQuery] string? search = null,
+        [FromQuery] string sortBy = "resolution_asc",
+        [FromQuery] int? targetHeight = null,
+        [FromQuery] bool includeAiOutputs = false,
+        [FromQuery] int offset = 0,
+        [FromQuery] int limit = 100,
+        CancellationToken cancellationToken = default)
+    {
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+
+        List<WorkerModelStatus> models = [];
+        List<WorkerBenchmarkResult> benchmarks = [];
+        try
+        {
+            models = await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false);
+            benchmarks = await _worker.GetBenchmarksAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Worker unavailable during library scan; using local classifier defaults.");
+        }
+
+        var query = new MediaScanQuery
+        {
+            Library = library,
+            ItemType = itemType,
+            MaxResolution = maxResolution,
+            ContentClass = contentClass,
+            Status = status,
+            Search = search,
+            SortBy = sortBy,
+            TargetHeight = targetHeight,
+            IncludeAiOutputs = includeAiOutputs,
+            Offset = offset,
+            Limit = limit
+        };
+
+        MediaScanResultDto result = _mediaScanner.ScanLibrary(
+            query,
+            _jobManager.GetJobs(),
+            models,
+            benchmarks,
+            config);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Enqueues multiple scanned media items into the pre-upscaling queue with per-item auto model resolution.
+    /// </summary>
+    [HttpPost("Scanner/Enqueue")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<ActionResult<BulkEnqueueResultDto>> BulkEnqueueFromScanner(
+        [FromBody] BulkEnqueueRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        int targetHeight = request.TargetHeight is > 0 ? request.TargetHeight.Value : config.DefaultTargetHeight;
+        if (targetHeight <= 0)
+        {
+            targetHeight = 1080;
+        }
+
+        List<WorkerModelStatus> models = [];
+        List<WorkerBenchmarkResult> benchmarks = [];
+        bool useAutoModel = string.IsNullOrWhiteSpace(request.ModelId) ||
+            string.Equals(request.ModelId, "auto", StringComparison.OrdinalIgnoreCase);
+
+        if (useAutoModel)
+        {
+            try
+            {
+                models = await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false);
+                benchmarks = await _worker.GetBenchmarksAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Worker unavailable while resolving batch scanner models.");
+            }
+        }
+
+        HashSet<Guid> activeItemIds = _jobManager.GetJobs()
+            .Where(j => !j.IsTerminal)
+            .Select(j => j.ItemId)
+            .ToHashSet();
+
+        var response = new BulkEnqueueResultDto();
+        var seen = new HashSet<Guid>();
+
+        foreach (Guid itemId in request.ItemIds ?? [])
+        {
+            if (itemId == Guid.Empty || !seen.Add(itemId))
+            {
+                continue;
+            }
+
+            BaseItem? item = _libraryManager.GetItemById(itemId);
+            if (item is null || string.IsNullOrWhiteSpace(item.Path))
+            {
+                response.Skipped.Add(new SkippedScanItemDto
+                {
+                    ItemId = itemId,
+                    ItemName = itemId.ToString("N"),
+                    Reason = "Item not found or has no media path."
+                });
+                continue;
+            }
+
+            string displayName = item.Name ?? itemId.ToString("N");
+            if (activeItemIds.Contains(itemId))
+            {
+                response.Skipped.Add(new SkippedScanItemDto
+                {
+                    ItemId = itemId,
+                    ItemName = displayName,
+                    Reason = "Already queued or processing."
+                });
+                continue;
+            }
+
+            SourceVideoMetrics metrics = ExtractSourceMetrics(item);
+            int effectiveHeight = MediaScanner.ComputeEffectiveHeight(metrics.Width, metrics.Height);
+            if (effectiveHeight >= targetHeight)
+            {
+                response.Skipped.Add(new SkippedScanItemDto
+                {
+                    ItemId = itemId,
+                    ItemName = displayName,
+                    Reason = $"Already at or above {targetHeight}p ({metrics.Width}x{metrics.Height})."
+                });
+                continue;
+            }
+
+            string resolvedModelId = request.ModelId ?? "auto";
+            if (useAutoModel)
+            {
+                ContentClassificationResult cls = _classifier.Classify(ContentMetadataSnapshot.FromBaseItem(item));
+                ModelRecommendationResult rec = _recommender.Recommend(
+                    cls,
+                    metrics,
+                    UpscaleMode.PreUpscale,
+                    models,
+                    benchmarks,
+                    config);
+                resolvedModelId = rec.RecommendedModelId;
+            }
+
+            var jobReq = new EnqueueJobRequest
+            {
+                ItemId = itemId,
+                ModelId = resolvedModelId,
+                TargetHeight = targetHeight,
+                Codec = request.Codec,
+                Cq = request.Cq,
+                OutputMode = request.OutputMode
+            };
+
+            UpscaleJob job = _jobManager.EnqueueJob(item.Id, displayName, item.Path, userId, jobReq);
+            activeItemIds.Add(itemId);
+            response.Queued.Add(job);
+        }
+
+        if (response.Queued.Count > 0)
+        {
+            try
+            {
+                await _jobManager.ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Immediate dispatch after bulk scanner enqueue failed; scheduled task will retry.");
+            }
+        }
+
+        return Accepted(response);
     }
 
     /// <summary>

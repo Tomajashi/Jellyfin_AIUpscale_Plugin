@@ -431,6 +431,110 @@
         color: rgba(255, 255, 255, 0.5);
       }
 
+      /* Media Scanner filters, Ratings-style distribution bars & bulk queue toolbar */
+      #AIUpscaleConfigPage .aiu-filter-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 14px;
+      }
+      #AIUpscaleConfigPage .aiu-filter-grid .inputContainer,
+      #AIUpscaleConfigPage .aiu-filter-grid .selectContainer {
+        margin-bottom: 0.4em;
+      }
+      #AIUpscaleConfigPage .aiu-dist-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      #AIUpscaleConfigPage .aiu-dist-row {
+        display: grid;
+        grid-template-columns: 96px 1fr 84px;
+        align-items: center;
+        gap: 10px;
+        padding: 4px 6px;
+        border-radius: 6px;
+        cursor: pointer;
+        transition: background 0.15s;
+      }
+      #AIUpscaleConfigPage .aiu-dist-row:hover {
+        background: rgba(255, 255, 255, 0.04);
+      }
+      #AIUpscaleConfigPage .aiu-dist-label {
+        font-size: 0.86em;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.85);
+      }
+      #AIUpscaleConfigPage .aiu-dist-track {
+        height: 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+      }
+      #AIUpscaleConfigPage .aiu-dist-bar {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 0.25s ease;
+      }
+      #AIUpscaleConfigPage .aiu-dist-bar.tier-low {
+        background: linear-gradient(90deg, #ff6b6b 0%, #f59e0b 100%);
+      }
+      #AIUpscaleConfigPage .aiu-dist-bar.tier-hd {
+        background: linear-gradient(90deg, #f59e0b 0%, #fbbf24 100%);
+      }
+      #AIUpscaleConfigPage .aiu-dist-bar.tier-fhd {
+        background: linear-gradient(90deg, #00a4dc 0%, #38bdf8 100%);
+      }
+      #AIUpscaleConfigPage .aiu-dist-bar.tier-uhd {
+        background: linear-gradient(90deg, #4caf50 0%, #2e7d32 100%);
+      }
+      #AIUpscaleConfigPage .aiu-dist-count {
+        text-align: right;
+        font-size: 0.82em;
+        color: rgba(255, 255, 255, 0.72);
+        white-space: nowrap;
+      }
+      #AIUpscaleConfigPage .aiu-dist-summary {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      #AIUpscaleConfigPage .aiu-bulk-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        gap: 12px;
+      }
+      #AIUpscaleConfigPage .aiu-bulk-field {
+        min-width: 170px;
+        flex: 1 1 170px;
+        margin-bottom: 0 !important;
+      }
+      #AIUpscaleConfigPage .aiu-checkbox-cell {
+        width: 34px;
+        text-align: center !important;
+      }
+      #AIUpscaleConfigPage .aiu-scan-check {
+        width: 16px;
+        height: 16px;
+        accent-color: #00a4dc;
+        cursor: pointer;
+      }
+      #AIUpscaleConfigPage .aiu-pagination {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        font-size: 0.88em;
+        color: rgba(255, 255, 255, 0.7);
+      }
+
       @media (max-width: 1024px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -440,7 +544,8 @@
         }
       }
       @media (max-width: 560px) {
-        #AIUpscaleConfigPage .aiu-stats-grid {
+        #AIUpscaleConfigPage .aiu-stats-grid,
+        #AIUpscaleConfigPage .aiu-filter-grid {
           grid-template-columns: 1fr;
         }
       }
@@ -508,6 +613,10 @@
             </button>
             <button type="button" role="tab" class="aiu-tab-btn" id="TabBtnStorage" data-tab="storage" aria-selected="false" aria-controls="TabPanelStorage">
               <span>Storage &amp; Cache</span>
+            </button>
+            <button type="button" role="tab" class="aiu-tab-btn" id="TabBtnScanner" data-tab="scanner" aria-selected="false" aria-controls="TabPanelScanner">
+              <span>Scanner</span>
+              <span class="aiu-tab-count" id="TabCountScanner">-</span>
             </button>
             <button type="button" role="tab" class="aiu-tab-btn" id="TabBtnQueue" data-tab="queue" aria-selected="false" aria-controls="TabPanelQueue">
               <span>Queue</span>
@@ -791,7 +900,191 @@
             </div>
           </div>
 
-          <!-- TAB 6: QUEUE -->
+          <!-- TAB 6: MEDIA SCANNER -->
+          <div class="aiu-tab-panel" id="TabPanelScanner" role="tabpanel" aria-labelledby="TabBtnScanner" data-panel="scanner">
+            <div class="aiu-grid-2" style="margin-bottom: 16px;">
+              <div class="aiu-section">
+                <div class="aiu-section-header">
+                  <h3 class="aiu-section-title">Media Library Scanner</h3>
+                  <div class="aiu-actions">
+                    <button id="ResetScanFiltersBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                      <span>Reset</span>
+                    </button>
+                    <button id="RunScanBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm">
+                      <span>Scan Library</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="aiu-filter-grid">
+                  <div class="selectContainer">
+                    <label class="selectLabel" for="ScanFilterLibrary">Library</label>
+                    <select id="ScanFilterLibrary" is="emby-select" class="emby-select-withcolor emby-select">
+                      <option value="all">All Libraries</option>
+                    </select>
+                  </div>
+                  <div class="selectContainer">
+                    <label class="selectLabel" for="ScanFilterType">Media Type</label>
+                    <select id="ScanFilterType" is="emby-select" class="emby-select-withcolor emby-select">
+                      <option value="all">All Types</option>
+                      <option value="Movie">Movies</option>
+                      <option value="Episode">Episodes</option>
+                      <option value="Video">Videos</option>
+                    </select>
+                  </div>
+                  <div class="selectContainer">
+                    <label class="selectLabel" for="ScanFilterMaxRes">Max Resolution</label>
+                    <select id="ScanFilterMaxRes" is="emby-select" class="emby-select-withcolor emby-select">
+                      <option value="">Any Resolution</option>
+                      <option value="480">480p &amp; Below (SD)</option>
+                      <option value="576">576p &amp; Below (PAL)</option>
+                      <option value="720">720p &amp; Below (HD)</option>
+                      <option value="1080">1080p &amp; Below (Full HD)</option>
+                      <option value="1440">1440p &amp; Below (QHD)</option>
+                    </select>
+                  </div>
+                  <div class="selectContainer">
+                    <label class="selectLabel" for="ScanFilterContent">Content Class</label>
+                    <select id="ScanFilterContent" is="emby-select" class="emby-select-withcolor emby-select">
+                      <option value="all">All Content</option>
+                      <option value="Animation">Animation / Anime</option>
+                      <option value="LiveAction">Live Action</option>
+                    </select>
+                  </div>
+                  <div class="selectContainer">
+                    <label class="selectLabel" for="ScanFilterStatus">Upscale Status</label>
+                    <select id="ScanFilterStatus" is="emby-select" class="emby-select-withcolor emby-select">
+                      <option value="all">All Items</option>
+                      <option value="eligible">Needs Upscale (Eligible)</option>
+                      <option value="below_target">Below Target Resolution</option>
+                      <option value="upscaled">Already Upscaled</option>
+                      <option value="queued">Queued / Processing</option>
+                    </select>
+                  </div>
+                  <div class="selectContainer">
+                    <label class="selectLabel" for="ScanSortBy">Sort By</label>
+                    <select id="ScanSortBy" is="emby-select" class="emby-select-withcolor emby-select">
+                      <option value="resolution_asc">Lowest Resolution First</option>
+                      <option value="resolution_desc">Highest Resolution First</option>
+                      <option value="name_asc">Title (A–Z)</option>
+                      <option value="bitrate_asc">Lowest Bitrate First</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="inputContainer" style="margin-top: 8px; margin-bottom: 8px;">
+                  <label class="inputLabel inputLabelUnfocused" for="ScanSearchInput">Search Library Media</label>
+                  <input id="ScanSearchInput" type="text" is="emby-input" placeholder="Search by title, series, library, or file path..." />
+                </div>
+                <div class="checkboxContainer" style="margin-bottom: 0;">
+                  <label class="emby-checkbox-label">
+                    <input id="ScanIncludeAiOutputs" type="checkbox" is="emby-checkbox" />
+                    <span>Include existing AI-upscaled output files in list</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="aiu-section">
+                <div class="aiu-section-header">
+                  <h3 class="aiu-section-title">Resolution Distribution</h3>
+                  <span class="fieldDescription" id="ScanSummaryText">Click "Scan Library" to inspect media.</span>
+                </div>
+                <div class="aiu-dist-list" id="ScanResolutionBreakdown">
+                  <div class="aiu-empty">No scan data loaded yet.</div>
+                </div>
+                <div class="aiu-dist-summary" id="ScanSummaryPills"></div>
+              </div>
+            </div>
+
+            <!-- Batch Queue Controls -->
+            <div class="aiu-section">
+              <div class="aiu-section-header">
+                <h3 class="aiu-section-title">Queue Selected Media</h3>
+                <span class="aiu-pill aiu-pill-info" id="ScanSelectionCount">0 selected</span>
+              </div>
+              <div class="aiu-bulk-bar">
+                <div class="selectContainer aiu-bulk-field">
+                  <label class="selectLabel" for="ScanTargetHeight">Target Resolution</label>
+                  <select id="ScanTargetHeight" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="1080">1080p (Full HD)</option>
+                    <option value="1440">1440p (QHD)</option>
+                    <option value="2160">2160p (4K UHD)</option>
+                  </select>
+                </div>
+                <div class="selectContainer aiu-bulk-field">
+                  <label class="selectLabel" for="ScanModelId">Model</label>
+                  <select id="ScanModelId" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="auto">Auto (Smart Per-Item)</option>
+                  </select>
+                </div>
+                <div class="selectContainer aiu-bulk-field">
+                  <label class="selectLabel" for="ScanCodec">Encoder Codec</label>
+                  <select id="ScanCodec" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="">Default Plugin Codec</option>
+                    <option value="hevc_nvenc">HEVC NVENC</option>
+                    <option value="av1_nvenc">AV1 NVENC (Ada / RTX 40+)</option>
+                    <option value="h264_nvenc">H.264 NVENC</option>
+                  </select>
+                </div>
+                <div class="aiu-actions" style="padding-bottom: 4px;">
+                  <button id="ScanSelectEligibleBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                    <span>Select Visible Eligible</span>
+                  </button>
+                  <button id="ScanClearSelectionBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                    <span>Clear</span>
+                  </button>
+                  <button id="QueueSelectedBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" disabled>
+                    <span>Queue Selected</span>
+                  </button>
+                </div>
+              </div>
+              <div class="aiu-status-banner aiu-status-ok" id="ScanEnqueueFeedback" style="display:none; margin-top: 12px; margin-bottom: 0;">
+                <span class="aiu-status-dot"></span>
+                <span id="ScanEnqueueFeedbackText" style="flex: 1;"></span>
+                <button id="ScanOpenQueueBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                  <span>View Queue</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Scanned Media Results Table -->
+            <div class="aiu-section">
+              <div class="aiu-section-header">
+                <h3 class="aiu-section-title">Library Media</h3>
+                <span class="fieldDescription" id="ScanShowingText"></span>
+              </div>
+              <div class="aiu-table-wrap">
+                <table class="aiu-table" id="ScannerTable">
+                  <thead>
+                    <tr>
+                      <th class="aiu-checkbox-cell">
+                        <input type="checkbox" id="ScanSelectAllCheckbox" class="aiu-scan-check" aria-label="Select all visible eligible items" />
+                      </th>
+                      <th>Media Item</th>
+                      <th>Resolution / Stream</th>
+                      <th>Content &amp; Recommended Model</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ScannerTableBody">
+                    <tr><td colspan="6" class="aiu-empty">Open this tab or click "Scan Library" to scan your Jellyfin media.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="aiu-pagination" id="ScanPaginationBar">
+                <span id="ScanPaginationInfo"></span>
+                <div class="aiu-actions">
+                  <button id="ScanPrevPageBtn" is="emby-button" type="button" class="raised aiu-btn-sm" disabled>
+                    <span>Previous</span>
+                  </button>
+                  <button id="ScanNextPageBtn" is="emby-button" type="button" class="raised aiu-btn-sm" disabled>
+                    <span>Next</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 7: QUEUE -->
           <div class="aiu-tab-panel" id="TabPanelQueue" role="tabpanel" aria-labelledby="TabBtnQueue" data-panel="queue">
             <div class="aiu-section">
               <div class="aiu-section-header">

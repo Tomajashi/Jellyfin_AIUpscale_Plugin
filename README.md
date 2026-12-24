@@ -477,6 +477,8 @@ Expected response:
 | `POST /AIUpscale/Jobs` | Admin / Allowed | Enqueue a pre-upscaling job |
 | `POST /AIUpscale/Jobs/{jobId}/Pause\|Resume\|Retry` | Admin / Allowed | Pause at chunk boundary, resume from cache, or retry failed job |
 | `DELETE /AIUpscale/Jobs/{jobId}?deleteCache=false` | Admin / Allowed | Cancel job and optionally remove cached chunks |
+| `GET /AIUpscale/Scanner` | User | Scan Jellyfin libraries for present media, resolutions, content class, and queue status |
+| `POST /AIUpscale/Scanner/Enqueue` | Admin / Allowed | Bulk enqueue scanned media items into the pre-upscaling queue with per-item auto model resolution |
 | `POST /AIUpscale/Sessions` / `GET /AIUpscale/Sessions` | User | Start or list active real-time upscaling sessions |
 | `POST /AIUpscale/Sessions/{sessionId}/Seek` | User | Seek real-time HLS session to a new timestamp |
 | `DELETE /AIUpscale/Sessions/{sessionId}` | User | Stop real-time session and release GPU |
