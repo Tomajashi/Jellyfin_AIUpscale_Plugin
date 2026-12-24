@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import json
 import platform
+import secrets
 import shutil
 from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
 from aiupscale_worker import __version__
@@ -20,6 +23,8 @@ from aiupscale_worker.backends.tensorrt_backend import (
     create_backend,
     get_tensorrt_version,
 )
+from aiupscale_worker.batch.job_runner import BatchJobManager, EventBus
+from aiupscale_worker.batch.manifest import JobManifest, JobSettings
 from aiupscale_worker.config import WorkerSettings, get_settings
 from aiupscale_worker.gpu.benchmark import (
     BenchmarkResult,
@@ -48,6 +53,14 @@ class BenchmarkRequest(BaseModel):
     timed_frames: int = Field(default=10, ge=2, le=120)
 
 
+class CreateJobRequest(BaseModel):
+    job_id: str | None = None
+    source_path: str
+    output_path: str
+    settings: JobSettings = Field(default_factory=JobSettings)
+    auto_start: bool = True
+
+
 def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
     if not gpus:
         return None
@@ -70,9 +83,21 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     registry = ModelRegistry(resolved.data_dir)
     engine_cache = EngineCache(resolved.data_dir)
     benchmark_store = BenchmarkStore(resolved.data_dir / "benchmarks.json")
+    event_bus = EventBus()
+    batch_manager = BatchJobManager(
+        cache_dir=resolved.cache_dir,
+        registry=registry,
+        engine_cache=engine_cache,
+        runtime_tier=resolved.runtime_tier,
+        ffmpeg_path=resolved.ffmpeg_path,
+        ffprobe_path=resolved.ffprobe_path,
+        event_bus=event_bus,
+    )
     app.state.registry = registry
     app.state.engine_cache = engine_cache
     app.state.benchmark_store = benchmark_store
+    app.state.event_bus = event_bus
+    app.state.batch_manager = batch_manager
 
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: settings
@@ -256,6 +281,87 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             return result
         finally:
             backend.unload()
+
+    @app.post("/jobs", dependencies=[Depends(verify_api_key)], status_code=202)
+    def create_job(req: CreateJobRequest) -> JobManifest:
+        try:
+            return batch_manager.submit_job(
+                source_path=req.source_path,
+                output_path=req.output_path,
+                settings=req.settings,
+                job_id=req.job_id,
+                auto_start=req.auto_start,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/jobs", dependencies=[Depends(verify_api_key)])
+    def list_jobs() -> dict[str, Any]:
+        return {"jobs": [j.model_dump() for j in batch_manager.list_jobs()]}
+
+    @app.get("/jobs/{job_id}", dependencies=[Depends(verify_api_key)])
+    def get_job(job_id: str) -> JobManifest:
+        job = batch_manager.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.post("/jobs/{job_id}/pause", dependencies=[Depends(verify_api_key)])
+    def pause_job(job_id: str) -> JobManifest:
+        job = batch_manager.pause_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.post("/jobs/{job_id}/resume", dependencies=[Depends(verify_api_key)])
+    def resume_job(job_id: str) -> JobManifest:
+        job = batch_manager.resume_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.delete("/jobs/{job_id}", dependencies=[Depends(verify_api_key)])
+    def delete_job(job_id: str, delete_cache: bool = False) -> dict[str, Any]:
+        found = batch_manager.cancel_job(job_id, delete_cache=delete_cache)
+        if not found:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return {"job_id": job_id, "cancelled": True, "cache_deleted": delete_cache}
+
+    @app.websocket("/events")
+    async def events_ws(websocket: WebSocket) -> None:
+        expected = resolved.api_key.strip()
+        if expected:
+            provided = (
+                websocket.headers.get("x-api-key")
+                or websocket.query_params.get("api_key")
+                or ""
+            )
+            if not provided or not secrets.compare_digest(provided, expected):
+                await websocket.close(code=4401)
+                return
+
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        q = event_bus.subscribe(loop)
+        try:
+            await websocket.send_json(
+                {"event": "connected", "jobs": [j.model_dump() for j in batch_manager.list_jobs()]}
+            )
+            while True:
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=15.0)
+                    await websocket.send_json(event)
+                except asyncio.TimeoutError:
+                    await websocket.send_json({"event": "heartbeat"})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                event_bus.unsubscribe(q)
 
     return app
 
