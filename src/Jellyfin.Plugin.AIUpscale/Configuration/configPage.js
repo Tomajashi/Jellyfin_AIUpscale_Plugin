@@ -58,7 +58,11 @@ export default function (view) {
         }
         injBanner.textContent = status.FileTransformationRegistered
           ? 'Web player injection: active via File Transformation plugin.'
-          : 'Web player injection: File Transformation plugin not installed (native Version selector remains active; JavaScript Injector snippet available in docs).';
+          : 'Web player injection: File Transformation plugin not installed (native Version selector remains active).';
+        const snippetBox = view.querySelector('#ManualSnippetContainer');
+        if (snippetBox) {
+          snippetBox.style.display = status.FileTransformationRegistered ? 'none' : 'block';
+        }
       })
       .catch((err) => {
         banner.textContent = `Failed to query plugin status: ${err}`;

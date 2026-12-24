@@ -5,6 +5,7 @@ using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
 using Jellyfin.Plugin.AIUpscale.Sessions;
+using Jellyfin.Plugin.AIUpscale.Web;
 using Jellyfin.Plugin.AIUpscale.Worker;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -498,6 +499,26 @@ public class AIUpscaleController : ControllerBase
             ? "no-store"
             : "private, max-age=60";
         return File(asset.Content, asset.ContentType);
+    }
+
+    /// <summary>
+    /// Serves embedded Web UI scripts and stylesheets (<c>aiupscale.js</c>, <c>aiupscale.css</c>)
+    /// injected via File Transformation or the JavaScript Injector plugin.
+    /// </summary>
+    [HttpGet("Web/{filename}")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetWebAsset([FromRoute] string filename)
+    {
+        (byte[] Content, string ContentType)? asset = WebAssetProvider.ReadEmbeddedAsset(filename);
+        if (asset is null)
+        {
+            return NotFound();
+        }
+
+        Response.Headers.CacheControl = "public, max-age=3600";
+        return File(asset.Value.Content, asset.Value.ContentType);
     }
 
     private async Task<ModelRecommendationResult> RecommendForItemAsync(
