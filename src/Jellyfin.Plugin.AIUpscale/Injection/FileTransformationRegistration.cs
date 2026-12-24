@@ -123,6 +123,7 @@ public static class IndexHtmlTransformer
 {
     internal const string ScriptTagMarker = "data-aiupscale-client=\"true\"";
     internal const string ScriptSnippet =
+        "<link rel=\"stylesheet\" href=\"/AIUpscale/Web/aiupscale.css\" data-aiupscale-client=\"true\" />\n" +
         "<script defer src=\"/AIUpscale/Web/aiupscale.js\" data-aiupscale-client=\"true\"></script>";
 
     /// <summary>

@@ -29,6 +29,8 @@
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\configPage.js" />
     <EmbeddedResource Include="Detection\StudioList.json" />
+    <EmbeddedResource Include="Web\aiupscale.js" />
+    <EmbeddedResource Include="Web\aiupscale.css" />
   </ItemGroup>
 
 </Project>
