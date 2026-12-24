@@ -16,9 +16,9 @@
   },
   {
     "id": "2x_realesr_animevideo_v3",
-    "name": "RealESR-AnimeVideo v3 (2x Compact)",
+    "name": "RealESR-AnimeVideo v3 (4x Compact)",
     "architecture": "SRVGGNetCompact",
-    "scale": 2,
+    "scale": 4,
     "content_type": "animation",
     "speed_tier": "realtime",
     "degradation_tags": ["compressed", "noisy"],
@@ -27,7 +27,7 @@
     "filename": "realesr-animevideov3.pth",
     "download_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth",
     "sha256": null,
-    "description": "Lightweight SRVGGNetCompact anime video upscaler with permissive BSD-3-Clause license."
+    "description": "Lightweight 4x SRVGGNetCompact anime video upscaler with permissive BSD-3-Clause license."
   },
   {
     "id": "4x_animesharp",

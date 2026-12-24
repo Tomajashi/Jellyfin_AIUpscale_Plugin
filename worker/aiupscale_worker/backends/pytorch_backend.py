@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ class PyTorchBackend(UpscaleBackend):
         self._model: Any = None
         self._device: Any = None
         self._dtype: Any = None
+        self._infer_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -90,33 +92,37 @@ class PyTorchBackend(UpscaleBackend):
     def _infer_single_tensor(self, frame_rgb: np.ndarray) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
-        if self._model is None:
-            raise RuntimeError("PyTorchBackend.load_model must be called before inference.")
+        with self._infer_lock:
+            if self._model is None:
+                raise RuntimeError("PyTorchBackend.load_model must be called before inference.")
 
-        host_tensor = (
-            torch.from_numpy(np.ascontiguousarray(frame_rgb))
-            .permute(2, 0, 1)
-            .unsqueeze(0)
-        )
-        if self._device.type == "cuda":
-            host_tensor = host_tensor.pin_memory()
-        tensor = (
-            host_tensor.to(device=self._device, dtype=self._dtype, non_blocking=True)
-            .div_(255.0)
-        )
-        with torch.inference_mode():
-            out = self._model(tensor)
-        out_np = (
-            out.squeeze(0)
-            .clamp_(0.0, 1.0)
-            .mul_(255.0)
-            .round_()
-            .to(dtype=torch.uint8)
-            .permute(1, 2, 0)
-            .cpu()
-            .numpy()
-        )
-        return np.ascontiguousarray(out_np)
+            if self._device.type == "cuda":
+                torch.cuda.set_device(self._device)
+
+            host_tensor = (
+                torch.from_numpy(np.ascontiguousarray(frame_rgb))
+                .permute(2, 0, 1)
+                .unsqueeze(0)
+            )
+            tensor = (
+                host_tensor.to(device=self._device, dtype=self._dtype)
+                .div_(255.0)
+                .contiguous()
+            )
+            with torch.inference_mode():
+                out = self._model(tensor)
+            out_np = (
+                out.squeeze(0)
+                .to(dtype=torch.float32)
+                .clamp_(0.0, 1.0)
+                .mul_(255.0)
+                .round_()
+                .to(dtype=torch.uint8)
+                .permute(1, 2, 0)
+                .cpu()
+                .numpy()
+            )
+            return np.ascontiguousarray(out_np)
 
     def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
