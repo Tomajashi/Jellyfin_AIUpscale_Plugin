@@ -1,0 +1,97 @@
+namespace Jellyfin.Plugin.AIUpscale.Jobs;
+
+/// <summary>
+/// Lifecycle state of a pre-upscaling job tracked by the Jellyfin plugin.
+/// </summary>
+public enum UpscaleJobState
+{
+    Queued = 0,
+    Analyzing = 1,
+    Processing = 2,
+    Paused = 3,
+    Interrupted = 4,
+    Muxing = 5,
+    Finalizing = 6,
+    Completed = 7,
+    Failed = 8,
+    Cancelled = 9
+}
+
+/// <summary>
+/// Persistent representation of a pre-upscaling job stored in SQLite.
+/// </summary>
+public sealed class UpscaleJob
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+
+    public Guid ItemId { get; set; }
+
+    public string ItemName { get; set; } = string.Empty;
+
+    public Guid RequestedByUserId { get; set; }
+
+    public string SourcePath { get; set; } = string.Empty;
+
+    public string OutputPath { get; set; } = string.Empty;
+
+    public string ModelId { get; set; } = "lanczos_2x";
+
+    public string Backend { get; set; } = "auto";
+
+    public string Precision { get; set; } = "auto";
+
+    public int TargetHeight { get; set; } = 1080;
+
+    public int? TargetWidth { get; set; }
+
+    public string Codec { get; set; } = "hevc_nvenc";
+
+    public int Cq { get; set; } = 20;
+
+    public string Preset { get; set; } = "p4";
+
+    public int ChunkSeconds { get; set; } = 45;
+
+    public int GpuIndex { get; set; }
+
+    public UpscaleJobState State { get; set; } = UpscaleJobState.Queued;
+
+    public double ProgressPercent { get; set; }
+
+    public int CompletedChunks { get; set; }
+
+    public int TotalChunks { get; set; }
+
+    public double AvgFps { get; set; }
+
+    public double? EtaSeconds { get; set; }
+
+    public string? Error { get; set; }
+
+    public bool LibraryRefreshed { get; set; }
+
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+
+    public DateTime? CompletedAtUtc { get; set; }
+
+    public bool IsTerminal => State is UpscaleJobState.Completed or UpscaleJobState.Failed or UpscaleJobState.Cancelled;
+
+    public bool IsActiveOnWorker => State is UpscaleJobState.Analyzing or UpscaleJobState.Processing or UpscaleJobState.Muxing or UpscaleJobState.Finalizing;
+
+    public static UpscaleJobState ParseWorkerState(string? state) => (state ?? string.Empty).ToLowerInvariant() switch
+    {
+        "queued" => UpscaleJobState.Queued,
+        "analyzing" => UpscaleJobState.Analyzing,
+        "processing" => UpscaleJobState.Processing,
+        "paused" => UpscaleJobState.Paused,
+        "interrupted" => UpscaleJobState.Interrupted,
+        "muxing" => UpscaleJobState.Muxing,
+        "finalizing" => UpscaleJobState.Finalizing,
+        "completed" => UpscaleJobState.Completed,
+        "failed" => UpscaleJobState.Failed,
+        "cancelled" => UpscaleJobState.Cancelled,
+        _ => UpscaleJobState.Queued
+    };
+}

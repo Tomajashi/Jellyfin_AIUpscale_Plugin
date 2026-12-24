@@ -1,0 +1,82 @@
+using System.Net;
+using System.Text;
+using Jellyfin.Plugin.AIUpscale.Configuration;
+using Jellyfin.Plugin.AIUpscale.Worker;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Jellyfin.Plugin.AIUpscale.Tests;
+
+public class WorkerClientTests
+{
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return Task.FromResult(handler(request));
+        }
+    }
+
+    private sealed class HandlerClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    [Fact]
+    public async Task WorkerClient_SendsApiKeyAndParsesHealthAndGpuStatus()
+    {
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/health")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"status":"ok","version":"0.1.0","runtime_tier":"legacy","port":7865,"tensorrt_version":"8.6.1"}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            if (req.RequestUri.AbsolutePath == "/gpu")
+            {
+                Assert.True(req.Headers.TryGetValues("X-API-Key", out IEnumerable<string>? keys));
+                Assert.Equal("secret-7865", keys!.Single());
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"runtime_tier":"legacy","gpus":[{"index":0,"name":"Tesla P40","compute_major":6,"compute_minor":1,"recommended_precision":"fp32","tier_compatible":true}],"warnings":[]}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            WorkerUrl = "http://aiupscale-worker:7865",
+            WorkerApiKey = "secret-7865"
+        };
+        var client = new WorkerClient(
+            new HandlerClientFactory(handler),
+            () => config,
+            NullLogger<WorkerClient>.Instance);
+
+        WorkerHealthResponse health = await client.GetHealthAsync();
+        Assert.Equal("ok", health.Status);
+        Assert.Equal("legacy", health.RuntimeTier);
+        Assert.Equal(7865, health.Port);
+
+        WorkerGpuStatusResponse gpu = await client.GetGpuStatusAsync();
+        Assert.Single(gpu.Gpus);
+        Assert.Equal("Tesla P40", gpu.Gpus[0].Name);
+        Assert.Equal("fp32", gpu.Gpus[0].RecommendedPrecision);
+
+        Assert.Null(await client.GetBatchJobAsync("nonexistent-job"));
+    }
+}

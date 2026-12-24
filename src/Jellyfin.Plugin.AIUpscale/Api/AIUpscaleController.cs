@@ -1,7 +1,15 @@
 using System.Net.Mime;
-using System.Text.Json;
+using System.Security.Claims;
 using Jellyfin.Plugin.AIUpscale.Configuration;
+using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
+using Jellyfin.Plugin.AIUpscale.Jobs;
+using Jellyfin.Plugin.AIUpscale.Sessions;
+using Jellyfin.Plugin.AIUpscale.Web;
+using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -11,23 +19,39 @@ namespace Jellyfin.Plugin.AIUpscale.Api;
 
 /// <summary>
 /// REST API endpoints exposed by the AI Upscale plugin.
+/// All client requests authenticate with Jellyfin; clients never contact the Docker worker directly.
 /// </summary>
 [ApiController]
 [Route("AIUpscale")]
 [Produces(MediaTypeNames.Application.Json)]
 public class AIUpscaleController : ControllerBase
 {
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IWorkerClient _worker;
+    private readonly JobManager _jobManager;
+    private readonly RealtimeSessionManager _sessionManager;
+    private readonly ContentClassifier _classifier;
+    private readonly ModelRecommender _recommender;
+    private readonly ILibraryManager _libraryManager;
     private readonly ILogger<AIUpscaleController> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AIUpscaleController"/> class.
     /// </summary>
     public AIUpscaleController(
-        IHttpClientFactory httpClientFactory,
+        IWorkerClient worker,
+        JobManager jobManager,
+        RealtimeSessionManager sessionManager,
+        ContentClassifier classifier,
+        ModelRecommender recommender,
+        ILibraryManager libraryManager,
         ILogger<AIUpscaleController> logger)
     {
-        _httpClientFactory = httpClientFactory;
+        _worker = worker;
+        _jobManager = jobManager;
+        _sessionManager = sessionManager;
+        _classifier = classifier;
+        _recommender = recommender;
+        _libraryManager = libraryManager;
         _logger = logger;
     }
 
@@ -50,44 +74,529 @@ public class AIUpscaleController : ControllerBase
 
         try
         {
-            using HttpClient client = _httpClientFactory.CreateClient(PluginServiceRegistrator.WorkerHttpClientName);
-            client.Timeout = TimeSpan.FromSeconds(Math.Clamp(config.WorkerTimeoutSeconds, 3, 60));
-
-            Uri healthUri = new(new Uri(config.WorkerUrl.TrimEnd('/') + "/"), "health");
-            using HttpRequestMessage request = new(HttpMethod.Get, healthUri);
-            if (!string.IsNullOrWhiteSpace(config.WorkerApiKey))
-            {
-                request.Headers.Add("X-API-Key", config.WorkerApiKey);
-            }
-
-            using HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode)
-            {
-                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                using JsonDocument doc = JsonDocument.Parse(body);
-                status.WorkerReachable = true;
-                if (doc.RootElement.TryGetProperty("version", out JsonElement versionEl))
-                {
-                    status.WorkerVersion = versionEl.GetString();
-                }
-
-                if (doc.RootElement.TryGetProperty("runtime_tier", out JsonElement tierEl))
-                {
-                    status.WorkerTier = tierEl.GetString();
-                }
-            }
-            else
-            {
-                status.WorkerError = $"HTTP {(int)response.StatusCode}";
-            }
+            WorkerHealthResponse health = await _worker.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+            status.WorkerReachable = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase);
+            status.WorkerVersion = health.Version;
+            status.WorkerTier = health.RuntimeTier;
+            status.TensorRtVersion = health.TensorRtVersion;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or UriFormatException or JsonException)
+        catch (Exception ex)
         {
             _logger.LogDebug(ex, "Worker health check failed for {WorkerUrl}", config.WorkerUrl);
             status.WorkerError = ex.Message;
         }
 
         return Ok(status);
+    }
+
+    /// <summary>
+    /// Returns NVIDIA GPU capabilities, VRAM, utilization, and runtime tier mismatch warnings from the worker.
+    /// </summary>
+    [HttpGet("Gpu")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<WorkerGpuStatusResponse>> GetGpuStatus(
+        [FromQuery] bool probeEncoders = false,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return Ok(await _worker.GetGpuStatusAsync(probeEncoders, cancellationToken).ConfigureAwait(false));
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Lists catalog models, licenses, install status, and TensorRT engine readiness.
+    /// </summary>
+    [HttpGet("Models")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<WorkerModelStatus>>> GetModels(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return Ok(await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false));
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Downloads and SHA256-verifies a model on the worker (Admin only).
+    /// </summary>
+    [HttpPost("Models/{modelId}/Install")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<IActionResult> InstallModel([FromRoute] string modelId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _worker.InstallModelAsync(modelId, cancellationToken).ConfigureAwait(false);
+            return Ok(new { modelId, installed = true });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Deletes a downloaded model and its cached TensorRT engines (Admin only).
+    /// </summary>
+    [HttpDelete("Models/{modelId}")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<IActionResult> DeleteModel([FromRoute] string modelId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _worker.DeleteModelAsync(modelId, cancellationToken).ConfigureAwait(false);
+            return Ok(new { modelId, deleted = true });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Compiles and caches a TensorRT engine for an installed model (Admin only).
+    /// </summary>
+    [HttpPost("Models/{modelId}/Engine")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<IActionResult> BuildEngine(
+        [FromRoute] string modelId,
+        [FromQuery] int gpuIndex = 0,
+        [FromQuery] string precision = "auto",
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await _worker.BuildEngineAsync(modelId, gpuIndex, precision, cancellationToken).ConfigureAwait(false);
+            return Ok(new { modelId, engineReady = true });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Benchmarks a model on the active GPU to determine real-time capability (Admin only).
+    /// </summary>
+    [HttpPost("Models/{modelId}/Benchmark")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<WorkerBenchmarkResult>> BenchmarkModel(
+        [FromRoute] string modelId,
+        [FromQuery] string inputProfile = "720p",
+        [FromQuery] int gpuIndex = 0,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+            WorkerBenchmarkResult result = await _worker
+                .BenchmarkModelAsync(modelId, inputProfile, gpuIndex, config.Precision, cancellationToken)
+                .ConfigureAwait(false);
+            return Ok(result);
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Lists all persisted pre-upscaling jobs.
+    /// </summary>
+    [HttpGet("Jobs")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<List<UpscaleJob>> GetJobs() => Ok(_jobManager.GetJobs());
+
+    /// <summary>
+    /// Returns a single pre-upscaling job by ID.
+    /// </summary>
+    [HttpGet("Jobs/{jobId}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public ActionResult<UpscaleJob> GetJob([FromRoute] string jobId)
+    {
+        UpscaleJob? job = _jobManager.GetJob(jobId);
+        return job is null ? NotFound() : Ok(job);
+    }
+
+    /// <summary>
+    /// Enqueues a pre-upscaling job for a Jellyfin video item and immediately triggers dispatch.
+    /// </summary>
+    [HttpPost("Jobs")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UpscaleJob>> CreateJob(
+        [FromBody] EnqueueJobRequest request,
+        CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        BaseItem? item = _libraryManager.GetItemById(request.ItemId);
+        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        {
+            return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
+        }
+
+        if (string.IsNullOrWhiteSpace(request.ModelId) ||
+            string.Equals(request.ModelId, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            ModelRecommendationResult rec = await RecommendForItemAsync(
+                item,
+                UpscaleMode.PreUpscale,
+                allowVisualCheck: true,
+                cancellationToken).ConfigureAwait(false);
+            request.ModelId = rec.RecommendedModelId;
+        }
+
+        UpscaleJob job = _jobManager.EnqueueJob(item.Id, item.Name ?? item.Id.ToString("N"), item.Path, userId, request);
+
+        try
+        {
+            await _jobManager.ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+            job = _jobManager.GetJob(job.Id) ?? job;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Immediate dispatch after queueing job {JobId} failed; scheduled task will retry.", job.Id);
+        }
+
+        return Accepted(job);
+    }
+
+    /// <summary>
+    /// Pauses a running or queued pre-upscaling job at a chunk boundary.
+    /// </summary>
+    [HttpPost("Jobs/{jobId}/Pause")]
+    [Authorize]
+    public async Task<ActionResult<UpscaleJob>> PauseJob([FromRoute] string jobId, CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        UpscaleJob? job = await _jobManager.PauseJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+        return job is null ? NotFound() : Ok(job);
+    }
+
+    /// <summary>
+    /// Resumes a paused or interrupted pre-upscaling job from its last verified chunk.
+    /// </summary>
+    [HttpPost("Jobs/{jobId}/Resume")]
+    [Authorize]
+    public async Task<ActionResult<UpscaleJob>> ResumeJob([FromRoute] string jobId, CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        UpscaleJob? job = await _jobManager.ResumeJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+        return job is null ? NotFound() : Ok(job);
+    }
+
+    /// <summary>
+    /// Retries a failed pre-upscaling job.
+    /// </summary>
+    [HttpPost("Jobs/{jobId}/Retry")]
+    [Authorize]
+    public async Task<ActionResult<UpscaleJob>> RetryJob([FromRoute] string jobId, CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        UpscaleJob? job = _jobManager.RetryJob(jobId);
+        if (job is null)
+        {
+            return NotFound();
+        }
+
+        await _jobManager.ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+        return Ok(_jobManager.GetJob(jobId) ?? job);
+    }
+
+    /// <summary>
+    /// Cancels a pre-upscaling job and optionally deletes its cached chunks.
+    /// </summary>
+    [HttpDelete("Jobs/{jobId}")]
+    [Authorize]
+    public async Task<IActionResult> CancelJob(
+        [FromRoute] string jobId,
+        [FromQuery] bool deleteCache = false,
+        CancellationToken cancellationToken = default)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        bool found = await _jobManager.CancelJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
+        return found ? Ok(new { jobId, cancelled = true, deleteCache }) : NotFound();
+    }
+
+    /// <summary>
+    /// Analyzes item metadata (plus optional worker visual check for uncertain items)
+    /// and recommends the best upscaling model for either pre-upscaling or real-time playback.
+    /// </summary>
+    [HttpGet("Recommend/{itemId:guid}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<ModelRecommendationResult>> RecommendModel(
+        [FromRoute] Guid itemId,
+        [FromQuery] string mode = "preupscale",
+        [FromQuery] bool allowVisualCheck = true,
+        CancellationToken cancellationToken = default)
+    {
+        BaseItem? item = _libraryManager.GetItemById(itemId);
+        if (item is null)
+        {
+            return NotFound(new { error = $"Library item {itemId} not found." });
+        }
+
+        UpscaleMode parsedMode = string.Equals(mode, "realtime", StringComparison.OrdinalIgnoreCase)
+            ? UpscaleMode.Realtime
+            : UpscaleMode.PreUpscale;
+
+        ModelRecommendationResult result = await RecommendForItemAsync(
+            item,
+            parsedMode,
+            allowVisualCheck,
+            cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Starts a real-time AI upscaling HLS session tailored to the client's screen resolution.
+    /// </summary>
+    [HttpPost("Sessions")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    public async Task<ActionResult<RealtimeSessionRecord>> StartRealtimeSession(
+        [FromBody] StartRealtimeUpscaleRequest request,
+        CancellationToken cancellationToken)
+    {
+        BaseItem? item = _libraryManager.GetItemById(request.ItemId);
+        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        {
+            return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
+        }
+
+        (Guid userId, _) = GetCallerIdentity();
+        try
+        {
+            RealtimeSessionRecord session = await _sessionManager.StartSessionAsync(
+                item.Id,
+                item.Path,
+                userId,
+                ContentMetadataSnapshot.FromBaseItem(item),
+                ExtractSourceMetrics(item),
+                request,
+                cancellationToken).ConfigureAwait(false);
+            return Created(session.PlaylistUrl, session);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { error = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Lists active real-time AI upscaling sessions.
+    /// </summary>
+    [HttpGet("Sessions")]
+    [Authorize]
+    public ActionResult<IReadOnlyList<RealtimeSessionRecord>> GetRealtimeSessions()
+        => Ok(_sessionManager.GetActiveSessions());
+
+    /// <summary>
+    /// Seeks an active real-time AI upscaling session to a new timestamp.
+    /// </summary>
+    [HttpPost("Sessions/{sessionId}/Seek")]
+    [Authorize]
+    public async Task<ActionResult<RealtimeSessionRecord>> SeekRealtimeSession(
+        [FromRoute] string sessionId,
+        [FromBody] SeekRealtimeRequest request,
+        CancellationToken cancellationToken)
+    {
+        double posSeconds = request.PositionSeconds
+            ?? (request.PositionTicks.HasValue ? request.PositionTicks.Value / (double)TimeSpan.TicksPerSecond : 0.0);
+
+        RealtimeSessionRecord? updated = await _sessionManager
+            .SeekSessionAsync(sessionId, posSeconds, cancellationToken)
+            .ConfigureAwait(false);
+        return updated is null ? NotFound() : Ok(updated);
+    }
+
+    /// <summary>
+    /// Stops an active real-time AI upscaling session and frees worker GPU resources.
+    /// </summary>
+    [HttpDelete("Sessions/{sessionId}")]
+    [Authorize]
+    public async Task<IActionResult> StopRealtimeSession(
+        [FromRoute] string sessionId,
+        CancellationToken cancellationToken)
+    {
+        bool stopped = await _sessionManager.StopSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return stopped ? Ok(new { sessionId, stopped = true }) : NotFound();
+    }
+
+    /// <summary>
+    /// Proxies HLS playlists (.m3u8) and fMP4 media segments (init.mp4 / .m4s) from the Docker worker
+    /// so Jellyfin clients stay authenticated through Jellyfin and never connect directly to port 7865.
+    /// </summary>
+    [HttpGet("Stream/{sessionId}/{file}")]
+    [Authorize]
+    public async Task<IActionResult> ProxyRealtimeStream(
+        [FromRoute] string sessionId,
+        [FromRoute] string file,
+        CancellationToken cancellationToken)
+    {
+        WorkerStreamAsset? asset = await _sessionManager
+            .GetStreamAssetAsync(sessionId, file, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (asset is null)
+        {
+            return NotFound();
+        }
+
+        Response.Headers.CacheControl = file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
+            ? "no-store"
+            : "private, max-age=60";
+        return File(asset.Content, asset.ContentType);
+    }
+
+    /// <summary>
+    /// Serves embedded Web UI scripts and stylesheets (<c>aiupscale.js</c>, <c>aiupscale.css</c>)
+    /// injected via File Transformation or the JavaScript Injector plugin.
+    /// </summary>
+    [HttpGet("Web/{filename}")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetWebAsset([FromRoute] string filename)
+    {
+        (byte[] Content, string ContentType)? asset = WebAssetProvider.ReadEmbeddedAsset(filename);
+        if (asset is null)
+        {
+            return NotFound();
+        }
+
+        Response.Headers.CacheControl = "public, max-age=3600";
+        return File(asset.Value.Content, asset.Value.ContentType);
+    }
+
+    private async Task<ModelRecommendationResult> RecommendForItemAsync(
+        BaseItem item,
+        UpscaleMode mode,
+        bool allowVisualCheck,
+        CancellationToken cancellationToken)
+    {
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        ContentMetadataSnapshot snapshot = ContentMetadataSnapshot.FromBaseItem(item);
+        ContentClassificationResult classification = _classifier.Classify(snapshot);
+
+        if (classification.ContentClass == ContentClass.Uncertain &&
+            allowVisualCheck &&
+            !string.IsNullOrWhiteSpace(item.Path))
+        {
+            try
+            {
+                WorkerVisualClassificationResult visual = await _worker
+                    .ClassifyVisualAsync(item.Path, numSamples: 8, cancellationToken)
+                    .ConfigureAwait(false);
+                classification.UsedVisualCheck = true;
+                classification.VisualAnimationProbability = visual.AnimationProbability;
+                classification.Reasons.Add(visual.Reason);
+
+                if (string.Equals(visual.Classification, "animation", StringComparison.OrdinalIgnoreCase))
+                {
+                    classification.ContentClass = ContentClass.Animation;
+                }
+                else if (string.Equals(visual.Classification, "live_action", StringComparison.OrdinalIgnoreCase))
+                {
+                    classification.ContentClass = ContentClass.LiveAction;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Visual classification fallback skipped for item {ItemId}.", item.Id);
+            }
+        }
+
+        SourceVideoMetrics sourceMetrics = ExtractSourceMetrics(item);
+
+        List<WorkerModelStatus> models = [];
+        List<WorkerBenchmarkResult> benchmarks = [];
+        try
+        {
+            models = await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false);
+            benchmarks = await _worker.GetBenchmarksAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Worker unavailable while fetching models/benchmarks for recommendation.");
+        }
+
+        return _recommender.Recommend(classification, sourceMetrics, mode, models, benchmarks, config);
+    }
+
+    private static SourceVideoMetrics ExtractSourceMetrics(BaseItem item)
+    {
+        MediaStream? videoStream = item.GetMediaStreams()
+            .FirstOrDefault(s => s.Type == MediaStreamType.Video);
+        return new SourceVideoMetrics
+        {
+            Width = videoStream?.Width ?? item.Width,
+            Height = videoStream?.Height ?? item.Height,
+            Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
+            BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
+        };
+    }
+
+    private (Guid UserId, bool IsAdmin) GetCallerIdentity()
+    {
+        string? rawId = User.FindFirstValue("Jellyfin-UserId")
+            ?? User.FindFirstValue(ClaimTypes.NameIdentifier);
+        _ = Guid.TryParse(rawId, out Guid userId);
+        bool isAdmin = User.IsInRole("Administrator")
+            || string.Equals(User.FindFirstValue("Jellyfin-IsAdministrator"), "true", StringComparison.OrdinalIgnoreCase);
+        return (userId, isAdmin);
     }
 }
 
@@ -110,5 +619,17 @@ public sealed class PluginStatusDto
 
     public string? WorkerTier { get; set; }
 
+    public string? TensorRtVersion { get; set; }
+
     public string? WorkerError { get; set; }
+}
+
+/// <summary>
+/// Seek payload accepted by <c>POST /AIUpscale/Sessions/{sessionId}/Seek</c>.
+/// </summary>
+public sealed class SeekRealtimeRequest
+{
+    public double? PositionSeconds { get; set; }
+
+    public long? PositionTicks { get; set; }
 }

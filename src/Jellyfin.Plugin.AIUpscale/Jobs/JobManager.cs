@@ -1,0 +1,427 @@
+using Jellyfin.Plugin.AIUpscale.Configuration;
+using Jellyfin.Plugin.AIUpscale.Library;
+using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.AIUpscale.Jobs;
+
+/// <summary>
+/// Request parameters for enqueueing a pre-upscaling job.
+/// </summary>
+public sealed class EnqueueJobRequest
+{
+    public Guid ItemId { get; set; }
+
+    public string? ModelId { get; set; }
+
+    public string? Backend { get; set; }
+
+    public string? Precision { get; set; }
+
+    public int? TargetHeight { get; set; }
+
+    public int? TargetWidth { get; set; }
+
+    public string? Codec { get; set; }
+
+    public int? Cq { get; set; }
+
+    public string? Preset { get; set; }
+
+    public OutputMode? OutputMode { get; set; }
+
+    public string? OutputFolder { get; set; }
+
+    public string? NamingTemplate { get; set; }
+
+    public int? GpuIndex { get; set; }
+}
+
+/// <summary>
+/// Coordinates persistent pre-upscaling jobs between SQLite, the Dockerized worker, and Jellyfin library scans.
+/// </summary>
+public sealed class JobManager
+{
+    private readonly JobStore _store;
+    private readonly IWorkerClient _worker;
+    private readonly Func<PluginConfiguration> _configProvider;
+    private readonly Func<Guid, CancellationToken, Task> _refreshItemCallback;
+    private readonly ILogger<JobManager> _logger;
+    private readonly SemaphoreSlim _reconcileLock = new(1, 1);
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="JobManager"/> class for runtime DI.
+    /// </summary>
+    public JobManager(
+        JobStore store,
+        IWorkerClient worker,
+        ILibraryManager libraryManager,
+        ILogger<JobManager> logger)
+        : this(
+            store,
+            worker,
+            () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+            async (_, ct) =>
+            {
+                await libraryManager.ValidateMediaLibrary(new Progress<double>(), ct).ConfigureAwait(false);
+            },
+            logger)
+    {
+    }
+
+    internal JobManager(
+        JobStore store,
+        IWorkerClient worker,
+        Func<PluginConfiguration> configProvider,
+        Func<Guid, CancellationToken, Task> refreshItemCallback,
+        ILogger<JobManager> logger)
+    {
+        _store = store;
+        _worker = worker;
+        _configProvider = configProvider;
+        _refreshItemCallback = refreshItemCallback;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Checks whether a user is allowed to enqueue or manage pre-upscaling jobs.
+    /// </summary>
+    public bool CanUserPreUpscale(Guid userId, bool isAdministrator)
+    {
+        if (isAdministrator)
+        {
+            return true;
+        }
+
+        PluginConfiguration config = _configProvider();
+        if (!config.PreUpscaleAdminsOnly)
+        {
+            return true;
+        }
+
+        return config.AllowedUserIds.Contains(userId);
+    }
+
+    /// <summary>
+    /// Enqueues a new persistent pre-upscaling job for a Jellyfin media item.
+    /// </summary>
+    public UpscaleJob EnqueueJob(
+        Guid itemId,
+        string itemName,
+        string sourcePath,
+        Guid requestedByUserId,
+        EnqueueJobRequest request)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+
+        PluginConfiguration config = _configProvider();
+        int targetHeight = request.TargetHeight is > 0 ? request.TargetHeight.Value : config.DefaultTargetHeight;
+        string codec = string.IsNullOrWhiteSpace(request.Codec) ? config.DefaultCodec : request.Codec.Trim();
+        string modelId = ResolveModelId(request.ModelId, config);
+        int gpuIndex = request.GpuIndex ?? (config.GpuIndices.Length > 0 ? config.GpuIndices[0] : 0);
+
+        string outputPath = OutputPathResolver.Resolve(
+            sourcePath,
+            config,
+            targetHeight: targetHeight,
+            targetWidth: request.TargetWidth,
+            modelId: modelId,
+            codec: codec,
+            overrideMode: request.OutputMode,
+            overrideOutputFolder: request.OutputFolder,
+            overrideTemplate: request.NamingTemplate);
+
+        var job = new UpscaleJob
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            ItemId = itemId,
+            ItemName = string.IsNullOrWhiteSpace(itemName) ? Path.GetFileNameWithoutExtension(sourcePath) : itemName,
+            RequestedByUserId = requestedByUserId,
+            SourcePath = sourcePath,
+            OutputPath = outputPath,
+            ModelId = modelId,
+            Backend = string.IsNullOrWhiteSpace(request.Backend) ? "auto" : request.Backend.Trim(),
+            Precision = string.IsNullOrWhiteSpace(request.Precision) ? config.Precision : request.Precision.Trim(),
+            TargetHeight = targetHeight,
+            TargetWidth = request.TargetWidth,
+            Codec = codec,
+            Cq = request.Cq ?? config.DefaultCq,
+            Preset = string.IsNullOrWhiteSpace(request.Preset) ? "p4" : request.Preset.Trim(),
+            ChunkSeconds = Math.Clamp(config.ChunkSeconds, 5, 600),
+            GpuIndex = gpuIndex,
+            State = UpscaleJobState.Queued
+        };
+
+        _store.Upsert(job);
+        _logger.LogInformation(
+            "Queued AI Upscale job {JobId} for '{ItemName}' ({Source} -> {Output}, model={Model}, height={Height}p)",
+            job.Id,
+            job.ItemName,
+            job.SourcePath,
+            job.OutputPath,
+            job.ModelId,
+            job.TargetHeight);
+        return job;
+    }
+
+    public List<UpscaleJob> GetJobs() => _store.GetAll();
+
+    public UpscaleJob? GetJob(string jobId) => _store.GetById(jobId);
+
+    public async Task<UpscaleJob?> PauseJobAsync(string jobId, CancellationToken cancellationToken = default)
+    {
+        UpscaleJob? job = _store.GetById(jobId);
+        if (job is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            await _worker.PauseBatchJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Worker pause request failed for job {JobId}; marking paused locally.", jobId);
+        }
+
+        if (!job.IsTerminal)
+        {
+            job.State = UpscaleJobState.Paused;
+            _store.Upsert(job);
+        }
+
+        return job;
+    }
+
+    public async Task<UpscaleJob?> ResumeJobAsync(string jobId, CancellationToken cancellationToken = default)
+    {
+        UpscaleJob? job = _store.GetById(jobId);
+        if (job is null || job.IsTerminal)
+        {
+            return job;
+        }
+
+        job.State = UpscaleJobState.Queued;
+        job.Error = null;
+        _store.Upsert(job);
+
+        try
+        {
+            WorkerJobManifest? workerJob = await _worker.ResumeBatchJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+            if (workerJob is not null)
+            {
+                ApplyWorkerManifest(job, workerJob);
+                _store.Upsert(job);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Worker resume failed for {JobId}; queue task will re-dispatch it.", jobId);
+        }
+
+        return job;
+    }
+
+    public UpscaleJob? RetryJob(string jobId)
+    {
+        UpscaleJob? job = _store.GetById(jobId);
+        if (job is null)
+        {
+            return null;
+        }
+
+        job.State = UpscaleJobState.Queued;
+        job.Error = null;
+        job.CompletedAtUtc = null;
+        _store.Upsert(job);
+        return job;
+    }
+
+    public async Task<bool> CancelJobAsync(
+        string jobId,
+        bool deleteCache = false,
+        CancellationToken cancellationToken = default)
+    {
+        UpscaleJob? job = _store.GetById(jobId);
+        if (job is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            await _worker.CancelBatchJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Worker cancel request failed for {JobId}; cancelling locally.", jobId);
+        }
+
+        job.State = UpscaleJobState.Cancelled;
+        _store.Upsert(job);
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronizes job progress from the worker, refreshes Jellyfin libraries on completion,
+    /// and dispatches or re-submits unfinished jobs (crash/restart recovery) up to MaxConcurrentJobs.
+    /// </summary>
+    public async Task ReconcileAndDispatchAsync(CancellationToken cancellationToken = default)
+    {
+        await _reconcileLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!await _worker.IsHealthyAsync(cancellationToken).ConfigureAwait(false))
+            {
+                _logger.LogDebug("Skipping queue reconciliation: worker is unreachable.");
+                return;
+            }
+
+            List<WorkerJobManifest> workerJobs = await _worker.GetBatchJobsAsync(cancellationToken).ConfigureAwait(false);
+            Dictionary<string, WorkerJobManifest> workerMap = workerJobs.ToDictionary(j => j.JobId, StringComparer.Ordinal);
+            List<UpscaleJob> localJobs = _store.GetAll();
+
+            // 1. Sync state from worker -> SQLite and refresh Jellyfin library on newly completed items.
+            foreach (UpscaleJob job in localJobs)
+            {
+                if (workerMap.TryGetValue(job.Id, out WorkerJobManifest? remote))
+                {
+                    ApplyWorkerManifest(job, remote);
+                    if (job.State == UpscaleJobState.Completed && !job.LibraryRefreshed)
+                    {
+                        await TryRefreshLibraryAsync(job, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    _store.Upsert(job);
+                }
+                else if (job.IsActiveOnWorker)
+                {
+                    // Worker restarted or lost in-memory state; mark interrupted so dispatch re-submits it.
+                    job.State = UpscaleJobState.Interrupted;
+                    _store.Upsert(job);
+                }
+            }
+
+            // 2. Dispatch queued/interrupted jobs up to MaxConcurrentJobs.
+            PluginConfiguration config = _configProvider();
+            int maxConcurrent = Math.Max(1, config.MaxConcurrentJobs);
+            int currentlyActive = localJobs.Count(j => j.IsActiveOnWorker);
+
+            IEnumerable<UpscaleJob> dispatchCandidates = localJobs
+                .Where(j => j.State is UpscaleJobState.Interrupted or UpscaleJobState.Queued)
+                .OrderBy(j => j.State == UpscaleJobState.Interrupted ? 0 : 1)
+                .ThenBy(j => j.CreatedAtUtc);
+
+            foreach (UpscaleJob job in dispatchCandidates)
+            {
+                if (currentlyActive >= maxConcurrent)
+                {
+                    break;
+                }
+
+                try
+                {
+                    var createReq = new WorkerCreateJobRequest
+                    {
+                        JobId = job.Id,
+                        SourcePath = job.SourcePath,
+                        OutputPath = job.OutputPath,
+                        AutoStart = true,
+                        Settings = new WorkerJobSettings
+                        {
+                            ModelId = job.ModelId,
+                            Backend = job.Backend,
+                            Precision = job.Precision,
+                            TargetHeight = job.TargetHeight,
+                            TargetWidth = job.TargetWidth,
+                            Codec = job.Codec,
+                            Cq = job.Cq,
+                            Preset = job.Preset,
+                            ChunkSeconds = job.ChunkSeconds,
+                            AllowCpuFallback = config.AllowCpuEncodeFallback,
+                            GpuIndex = job.GpuIndex
+                        }
+                    };
+
+                    WorkerJobManifest submitted = await _worker
+                        .SubmitBatchJobAsync(createReq, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    ApplyWorkerManifest(job, submitted);
+                    if (job.State == UpscaleJobState.Queued)
+                    {
+                        job.State = UpscaleJobState.Processing;
+                    }
+
+                    _store.Upsert(job);
+                    currentlyActive++;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to dispatch upscale job {JobId} to worker.", job.Id);
+                    job.Error = ex.Message;
+                    _store.Upsert(job);
+                }
+            }
+        }
+        finally
+        {
+            _reconcileLock.Release();
+        }
+    }
+
+    private async Task TryRefreshLibraryAsync(UpscaleJob job, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _refreshItemCallback(job.ItemId, cancellationToken).ConfigureAwait(false);
+            job.LibraryRefreshed = true;
+            _logger.LogInformation(
+                "Refreshed Jellyfin library for item {ItemId} after completing job {JobId} ({Output})",
+                job.ItemId,
+                job.Id,
+                job.OutputPath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Library refresh failed for completed job {JobId}; will retry on next sync.", job.Id);
+        }
+    }
+
+    private static void ApplyWorkerManifest(UpscaleJob job, WorkerJobManifest remote)
+    {
+        job.State = UpscaleJob.ParseWorkerState(remote.State);
+        job.ProgressPercent = remote.ProgressPercent;
+        job.AvgFps = remote.AvgFps;
+        job.EtaSeconds = remote.EtaSeconds;
+        job.Error = remote.Error;
+        job.TotalChunks = remote.Chunks.Count;
+        job.CompletedChunks = remote.Chunks.Count(c =>
+            string.Equals(c.Status, "done", StringComparison.OrdinalIgnoreCase));
+
+        if (job.State == UpscaleJobState.Completed && !job.CompletedAtUtc.HasValue)
+        {
+            job.CompletedAtUtc = DateTime.UtcNow;
+        }
+    }
+
+    private static string ResolveModelId(string? requestedModelId, PluginConfiguration config)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedModelId) &&
+            !string.Equals(requestedModelId, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            return requestedModelId.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(config.LiveActionModelId) &&
+            !string.Equals(config.LiveActionModelId, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            return config.LiveActionModelId.Trim();
+        }
+
+        return "lanczos_2x";
+    }
+}

@@ -93,11 +93,15 @@ class PyTorchBackend(UpscaleBackend):
         if self._model is None:
             raise RuntimeError("PyTorchBackend.load_model must be called before inference.")
 
-        tensor = (
+        host_tensor = (
             torch.from_numpy(np.ascontiguousarray(frame_rgb))
             .permute(2, 0, 1)
             .unsqueeze(0)
-            .to(device=self._device, dtype=self._dtype, non_blocking=True)
+        )
+        if self._device.type == "cuda":
+            host_tensor = host_tensor.pin_memory()
+        tensor = (
+            host_tensor.to(device=self._device, dtype=self._dtype, non_blocking=True)
             .div_(255.0)
         )
         with torch.inference_mode():

@@ -1,0 +1,191 @@
+using Jellyfin.Plugin.AIUpscale.Configuration;
+using Jellyfin.Plugin.AIUpscale.Jobs;
+using Jellyfin.Plugin.AIUpscale.Worker;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Jellyfin.Plugin.AIUpscale.Tests;
+
+public class JobManagerTests : IDisposable
+{
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"aiupscale_jm_{Guid.NewGuid():N}");
+
+    private sealed class FakeWorkerClient : IWorkerClient
+    {
+        public bool Healthy { get; set; } = true;
+        public Dictionary<string, WorkerJobManifest> Jobs { get; } = [];
+        public List<WorkerCreateJobRequest> SubmittedRequests { get; } = [];
+
+        public Task<WorkerHealthResponse> GetHealthAsync(CancellationToken ct = default)
+            => Task.FromResult(new WorkerHealthResponse { Status = Healthy ? "ok" : "error", RuntimeTier = "modern", Port = 7865 });
+
+        public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(Healthy);
+
+        public Task<WorkerGpuStatusResponse> GetGpuStatusAsync(bool probeEncoders = false, CancellationToken ct = default)
+            => Task.FromResult(new WorkerGpuStatusResponse());
+
+        public Task<List<WorkerModelStatus>> GetModelsAsync(CancellationToken ct = default)
+            => Task.FromResult(new List<WorkerModelStatus>());
+
+        public Task InstallModelAsync(string modelId, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task DeleteModelAsync(string modelId, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task BuildEngineAsync(string modelId, int gpuIndex = 0, string precision = "auto", CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<WorkerBenchmarkResult> BenchmarkModelAsync(string modelId, string inputProfile = "720p", int gpuIndex = 0, string precision = "auto", CancellationToken ct = default)
+            => Task.FromResult(new WorkerBenchmarkResult { ModelId = modelId, Fps = 60 });
+
+        public Task<List<WorkerBenchmarkResult>> GetBenchmarksAsync(CancellationToken ct = default)
+            => Task.FromResult(new List<WorkerBenchmarkResult>());
+
+        public Task<WorkerJobManifest> SubmitBatchJobAsync(WorkerCreateJobRequest request, CancellationToken ct = default)
+        {
+            SubmittedRequests.Add(request);
+            var manifest = new WorkerJobManifest
+            {
+                JobId = request.JobId,
+                OutputPath = request.OutputPath,
+                State = "processing"
+            };
+            Jobs[request.JobId] = manifest;
+            return Task.FromResult(manifest);
+        }
+
+        public Task<List<WorkerJobManifest>> GetBatchJobsAsync(CancellationToken ct = default)
+            => Task.FromResult(Jobs.Values.ToList());
+
+        public Task<WorkerJobManifest?> GetBatchJobAsync(string jobId, CancellationToken ct = default)
+            => Task.FromResult(Jobs.GetValueOrDefault(jobId));
+
+        public Task<WorkerJobManifest?> PauseBatchJobAsync(string jobId, CancellationToken ct = default)
+        {
+            if (Jobs.TryGetValue(jobId, out WorkerJobManifest? j))
+            {
+                j.State = "paused";
+                return Task.FromResult<WorkerJobManifest?>(j);
+            }
+
+            return Task.FromResult<WorkerJobManifest?>(null);
+        }
+
+        public Task<WorkerJobManifest?> ResumeBatchJobAsync(string jobId, CancellationToken ct = default)
+        {
+            if (Jobs.TryGetValue(jobId, out WorkerJobManifest? j))
+            {
+                j.State = "processing";
+                return Task.FromResult<WorkerJobManifest?>(j);
+            }
+
+            return Task.FromResult<WorkerJobManifest?>(null);
+        }
+
+        public Task<bool> CancelBatchJobAsync(string jobId, bool deleteCache = false, CancellationToken ct = default)
+            => Task.FromResult(Jobs.Remove(jobId));
+
+        public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(string videoPath, int numSamples = 8, CancellationToken ct = default)
+            => Task.FromResult(new WorkerVisualClassificationResult { Classification = "uncertain", AnimationProbability = 0.5 });
+
+        public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(WorkerStartSessionRequest request, CancellationToken ct = default)
+            => Task.FromResult(new WorkerRealtimeSessionInfo { SessionId = "rt-1", ModelId = request.ModelId, OutputWidth = request.TargetWidth ?? 1920, OutputHeight = request.TargetHeight, State = "streaming" });
+
+        public Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(string sessionId, double positionSeconds, CancellationToken ct = default)
+            => Task.FromResult<WorkerRealtimeSessionInfo?>(new WorkerRealtimeSessionInfo { SessionId = sessionId, StartSeconds = positionSeconds, State = "streaming" });
+
+        public Task<bool> StopRealtimeSessionAsync(string sessionId, CancellationToken ct = default)
+            => Task.FromResult(true);
+
+        public Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(string sessionId, string filename, CancellationToken ct = default)
+            => Task.FromResult<WorkerStreamAsset?>(null);
+    }
+
+    [Fact]
+    public void Permissions_EnforceAdminsOnlyAndAllowList()
+    {
+        Guid allowedUser = Guid.NewGuid();
+        Guid deniedUser = Guid.NewGuid();
+        var config = new PluginConfiguration
+        {
+            PreUpscaleAdminsOnly = true,
+            AllowedUserIds = [allowedUser]
+        };
+
+        var store = new JobStore(Path.Combine(_tempDir, "perm.db"));
+        var manager = new JobManager(
+            store,
+            new FakeWorkerClient(),
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        Assert.True(manager.CanUserPreUpscale(deniedUser, isAdministrator: true));
+        Assert.True(manager.CanUserPreUpscale(allowedUser, isAdministrator: false));
+        Assert.False(manager.CanUserPreUpscale(deniedUser, isAdministrator: false));
+
+        config.PreUpscaleAdminsOnly = false;
+        Assert.True(manager.CanUserPreUpscale(deniedUser, isAdministrator: false));
+    }
+
+    [Fact]
+    public async Task Reconcile_DispatchesRespectingConcurrencyAndRefreshesLibraryOnCompletion()
+    {
+        string dbPath = Path.Combine(_tempDir, "reconcile.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 1 };
+        List<Guid> refreshedItems = [];
+
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (itemId, _) =>
+            {
+                refreshedItems.Add(itemId);
+                return Task.CompletedTask;
+            },
+            NullLogger<JobManager>.Instance);
+
+        Guid item1 = Guid.NewGuid();
+        Guid item2 = Guid.NewGuid();
+        UpscaleJob job1 = manager.EnqueueJob(item1, "Episode 1", "/media/ep1.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080 });
+        UpscaleJob job2 = manager.EnqueueJob(item2, "Episode 2", "/media/ep2.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080 });
+
+        await manager.ReconcileAndDispatchAsync();
+
+        // Only 1 job dispatched due to MaxConcurrentJobs = 1
+        Assert.Single(worker.SubmittedRequests);
+        Assert.Equal(job1.Id, worker.SubmittedRequests[0].JobId);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(job1.Id)!.State);
+        Assert.Equal(UpscaleJobState.Queued, manager.GetJob(job2.Id)!.State);
+
+        // Simulate job 1 completing on the worker
+        worker.Jobs[job1.Id].State = "completed";
+        worker.Jobs[job1.Id].ProgressPercent = 100.0;
+
+        await manager.ReconcileAndDispatchAsync();
+
+        Assert.Equal(UpscaleJobState.Completed, manager.GetJob(job1.Id)!.State);
+        Assert.True(manager.GetJob(job1.Id)!.LibraryRefreshed);
+        Assert.Contains(item1, refreshedItems);
+
+        // And job 2 is automatically dispatched now that slot freed up
+        Assert.Equal(2, worker.SubmittedRequests.Count);
+        Assert.Equal(job2.Id, worker.SubmittedRequests[1].JobId);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore locked SQLite handles on Windows temp cleanup
+        }
+    }
+}
