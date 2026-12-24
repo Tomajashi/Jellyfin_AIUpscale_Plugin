@@ -153,9 +153,11 @@ public class FileTransformationTests
                   "SupportsTranscoding": true,
                   "TranscodingUrl": null,
                   "MediaStreams": [
-                    { "Type": "Video", "Codec": "av1", "Width": 720, "Height": 480 },
-                    { "Type": "Audio", "Codec": "opus", "Language": "jpn" },
-                    { "Type": "Subtitle", "Codec": "ass", "Language": "eng", "IsExternal": false }
+                    { "Index": 0, "Type": "Video", "Codec": "av1", "Width": 720, "Height": 480 },
+                    { "Index": 1, "Type": "Audio", "Codec": "opus", "Language": "jpn" },
+                    { "Index": 2, "Type": "Subtitle", "Codec": "ass", "Language": "eng", "IsExternal": false, "DeliveryMethod": "Embed" },
+                    { "Index": 3, "Type": "Subtitle", "Codec": "subrip", "Language": "ger", "IsExternal": false, "DeliveryMethod": "Embed" },
+                    { "Index": 4, "Type": "Subtitle", "Codec": "pgssub", "Language": "jpn", "IsExternal": false, "DeliveryMethod": "Encode" }
                   ]
                 }
               ],
@@ -171,6 +173,8 @@ public class FileTransformationTests
             Codec = "h264_nvenc",
             OutputWidth = 1920,
             OutputHeight = 1080,
+            SubtitleStreamIndex = 2,
+            BurnedSubtitleStreamIndex = 4,
             StreamToken = "secretTok"
         };
 
@@ -186,12 +190,26 @@ public class FileTransformationTests
         Assert.True(ms["SupportsTranscoding"]!.GetValue<bool>());
         Assert.Equal("/AIUpscale/Stream/rt-abc/index.m3u8?st=secretTok", ms["TranscodingUrl"]!.GetValue<string>());
         Assert.Equal("hls", ms["TranscodingSubProtocol"]!.GetValue<string>());
+        Assert.Equal(2, ms["DefaultSubtitleStreamIndex"]!.GetValue<int>());
 
         JsonArray streams = ms["MediaStreams"]!.AsArray();
-        Assert.Equal(3, streams.Count);
+        Assert.Equal(5, streams.Count);
         Assert.Equal(1920, streams[0]!["Width"]!.GetValue<int>());
         Assert.Equal(1080, streams[0]!["Height"]!.GetValue<int>());
         Assert.Equal("h264", streams[0]!["Codec"]!.GetValue<string>());
-        Assert.Equal("Subtitle", streams[2]!["Type"]!.GetValue<string>());
+
+        // ASS subtitle rewritten to External time-shifted .ass delivery URL
+        Assert.Equal("External", streams[2]!["DeliveryMethod"]!.GetValue<string>());
+        Assert.True(streams[2]!["IsExternal"]!.GetValue<bool>());
+        Assert.Equal("/AIUpscale/Stream/rt-abc/Subtitles/2.ass?st=secretTok", streams[2]!["DeliveryUrl"]!.GetValue<string>());
+
+        // SRT/SubRip subtitle rewritten to External time-shifted .vtt delivery URL
+        Assert.Equal("External", streams[3]!["DeliveryMethod"]!.GetValue<string>());
+        Assert.Equal("/AIUpscale/Stream/rt-abc/Subtitles/3.vtt?st=secretTok", streams[3]!["DeliveryUrl"]!.GetValue<string>());
+
+        // Burned-in PGS bitmap subtitle marked Encode with no external URL
+        Assert.Equal("Encode", streams[4]!["DeliveryMethod"]!.GetValue<string>());
+        Assert.False(streams[4]!["IsExternal"]!.GetValue<bool>());
+        Assert.Null(streams[4]!["DeliveryUrl"]);
     }
 }

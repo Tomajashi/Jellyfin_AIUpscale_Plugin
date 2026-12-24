@@ -15,7 +15,10 @@ from aiupscale_worker.config import WorkerSettings
 from aiupscale_worker.main import create_app
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
-from aiupscale_worker.realtime.hls_session import RealtimeSessionRequest
+from aiupscale_worker.realtime.hls_session import (
+    RealtimeSessionRequest,
+    build_hls_encoder_command,
+)
 from aiupscale_worker.realtime.session_manager import (
     RealtimeSessionManager,
     SessionCapacityError,
@@ -165,3 +168,36 @@ def test_realtime_prioritizes_over_batch_enforces_cap_and_reaps_idle(tmp_path: P
         batch_mock.resume_after_realtime.assert_called_once()
     finally:
         mgr.shutdown()
+
+
+def test_hls_encoder_command_supports_selected_audio_track_and_bitmap_subtitle_burnin(
+    tmp_path: Path,
+) -> None:
+    cmd = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=90.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="h264_nvenc",
+        cq=22,
+        preset="p2",
+        audio_policy="copy",
+        source_audio_codecs=["opus", "aac"],
+        audio_stream_index=1,
+        burn_subtitle_index=0,
+        segment_seconds=2.0,
+        gpu=None,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+    )
+
+    assert "-filter_complex" in cmd
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "[1:s:0]scale=1920:1080:flags=lanczos[sub]" in fc
+    assert "[0:v:0][sub]overlay=shortest=1:eof_action=pass[vout]" in fc
+    assert "[vout]" in cmd
+    assert "1:a:1?" in cmd
+    # Selected audio track index 1 is aac -> copied cleanly
+    assert cmd[cmd.index("-c:a") + 1] == "copy"

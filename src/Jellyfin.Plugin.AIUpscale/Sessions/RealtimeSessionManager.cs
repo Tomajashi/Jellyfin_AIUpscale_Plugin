@@ -29,6 +29,16 @@ public sealed class StartRealtimeUpscaleRequest
     public string? Precision { get; set; }
 
     public string? AudioPolicy { get; set; }
+
+    public string? MediaSourceId { get; set; }
+
+    public int? AudioStreamOrdinal { get; set; }
+
+    public int? SubtitleStreamIndex { get; set; }
+
+    public int? BurnSubtitleOrdinal { get; set; }
+
+    public int? BurnedSubtitleStreamIndex { get; set; }
 }
 
 /// <summary>
@@ -75,6 +85,12 @@ public sealed class RealtimeSessionRecord
     public string Codec { get; init; } = "h264_nvenc";
 
     public string Precision { get; init; } = "auto";
+
+    public string? MediaSourceId { get; init; }
+
+    public int? SubtitleStreamIndex { get; init; }
+
+    public int? BurnedSubtitleStreamIndex { get; init; }
 
     public int OutputWidth { get; init; }
 
@@ -280,6 +296,32 @@ public sealed class RealtimeSessionManager
     }
 
     /// <summary>
+    /// Returns the external delivery format (<c>"ass"</c> or <c>"vtt"</c>) for text/styled subtitle codecs,
+    /// or <c>null</c> for bitmap image subtitle codecs (PGS/VobSub/DVB) that require burn-in.
+    /// </summary>
+    public static string? ResolveSubtitleDeliveryFormat(string? codec)
+    {
+        if (string.IsNullOrWhiteSpace(codec))
+        {
+            return null;
+        }
+
+        string c = codec.Trim().ToLowerInvariant();
+        if (c is "ass" or "ssa")
+        {
+            return "ass";
+        }
+
+        if (c is "subrip" or "srt" or "webvtt" or "vtt" or "mov_text" or "ttml" or "smi" or "sami"
+            or "text" or "subviewer" or "microdvd" or "jacosub" or "mpl2" or "utf8" or "tx3g")
+        {
+            return "vtt";
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Computes safe target bounds from client screen size without ever downscaling below source height.
     /// </summary>
     public static (int TargetWidth, int TargetHeight) ResolveTargetResolution(
@@ -408,6 +450,8 @@ public sealed class RealtimeSessionManager
                 Cq = Math.Clamp(config.DefaultCq + 2, 14, 34),
                 Preset = "p2",
                 AudioPolicy = string.IsNullOrWhiteSpace(request.AudioPolicy) ? "copy" : request.AudioPolicy,
+                AudioStreamIndex = request.AudioStreamOrdinal,
+                BurnSubtitleIndex = request.BurnSubtitleOrdinal,
                 GpuIndex = gpuIndex,
                 AllowCpuFallback = config.AllowCpuEncodeFallback
             };
@@ -425,6 +469,9 @@ public sealed class RealtimeSessionManager
                 ModelExplanation = explanation,
                 Codec = resolvedCodec,
                 Precision = resolvedPrecision,
+                MediaSourceId = request.MediaSourceId,
+                SubtitleStreamIndex = request.SubtitleStreamIndex,
+                BurnedSubtitleStreamIndex = request.BurnedSubtitleStreamIndex,
                 OutputWidth = info.OutputWidth,
                 OutputHeight = info.OutputHeight,
                 StartSeconds = info.StartSeconds,
