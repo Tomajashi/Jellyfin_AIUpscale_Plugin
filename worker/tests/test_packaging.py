@@ -1,0 +1,60 @@
+"""Packaging and distribution validation tests (Milestone 7)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_manifest_and_build_yaml_share_guid_and_target_abi() -> None:
+    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    build_cfg = yaml.safe_load((REPO_ROOT / "build.yaml").read_text(encoding="utf-8"))
+
+    assert isinstance(manifest, list) and len(manifest) == 1
+    entry = manifest[0]
+    assert entry["guid"] == build_cfg["guid"] == "e9d4f2a8-6b3c-4f91-9e5a-2c8d1f7b4a03"
+    assert build_cfg["targetAbi"] == "10.11.0.0"
+    assert build_cfg["framework"] == "net9.0"
+    assert entry["versions"][0]["targetAbi"] == "10.11.0.0"
+
+
+def test_docker_compose_and_dockerfiles_use_port_7865_within_1000_to_7999() -> None:
+    compose = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "docker-compose.example.yml").read_text(encoding="utf-8")
+    )
+    worker_svc = compose["services"]["aiupscale-worker"]
+    env_joined = "\n".join(worker_svc["environment"])
+    assert "7865" in env_joined
+    assert any("7865" in str(p) for p in worker_svc["ports"])
+
+    modern_df = (REPO_ROOT / "worker" / "docker" / "Dockerfile.modern").read_text(encoding="utf-8")
+    legacy_df = (REPO_ROOT / "worker" / "docker" / "Dockerfile.legacy").read_text(encoding="utf-8")
+
+    for df in (modern_df, legacy_df):
+        assert "AIUPSCALE_PORT=7865" in df
+        assert "EXPOSE 7865" in df
+        assert "HEALTHCHECK" in df
+
+    assert "python3.12" in modern_df
+    assert "python3.11" in legacy_df
+
+
+def test_requirements_pin_tensorrt_per_tier() -> None:
+    modern_req = (REPO_ROOT / "worker" / "requirements" / "modern.txt").read_text(encoding="utf-8")
+    legacy_req = (REPO_ROOT / "worker" / "requirements" / "legacy.txt").read_text(encoding="utf-8")
+
+    assert "tensorrt>=10." in modern_req
+    assert "cu128" in modern_req
+    assert "tensorrt==8.6.1.post1" in legacy_req
+    assert "cu126" in legacy_req
+
+
+def test_release_workflow_uses_checkout_v6_for_sha256_repo() -> None:
+    for wf in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
+        text = wf.read_text(encoding="utf-8")
+        assert "actions/checkout@v6" in text
+        assert "actions/checkout@v4" not in text

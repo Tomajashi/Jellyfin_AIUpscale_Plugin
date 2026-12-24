@@ -1,0 +1,124 @@
+name: Release Plugin & Docker Worker Images
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  plugin-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Determine release version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "assembly_version=${VERSION}.0" >> "$GITHUB_OUTPUT"
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Build and test plugin
+        run: |
+          dotnet restore Jellyfin.Plugin.AIUpscale.sln
+          dotnet build Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-restore -p:Version=${{ steps.ver.outputs.assembly_version }}
+          dotnet test Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-build
+
+      - name: Package plugin zip and compute MD5 checksum
+        id: pkg
+        shell: bash
+        run: |
+          mkdir -p dist/plugin
+          cp src/Jellyfin.Plugin.AIUpscale/bin/Release/net9.0/Jellyfin.Plugin.AIUpscale.dll dist/plugin/
+          cp build.yaml dist/plugin/meta.yaml
+          ZIP_NAME="Jellyfin.Plugin.AIUpscale_${{ steps.ver.outputs.assembly_version }}.zip"
+          (cd dist/plugin && zip -r "../${ZIP_NAME}" .)
+          MD5=$(md5sum "dist/${ZIP_NAME}" | awk '{print $1}')
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "md5=${MD5}" >> "$GITHUB_OUTPUT"
+          echo "Packaged ${ZIP_NAME} (MD5: ${MD5})"
+
+      - name: Update manifest.json with release checksum
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          p = Path("manifest.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          v = data[0]["versions"][0]
+          v["version"] = "${{ steps.ver.outputs.assembly_version }}"
+          v["sourceUrl"] = "https://github.com/${{ github.repository }}/releases/download/v${{ steps.ver.outputs.version }}/${{ steps.pkg.outputs.zip_name }}"
+          v["checksum"] = "${{ steps.pkg.outputs.md5 }}"
+          v["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jellyfin-plugin-package
+          path: |
+            dist/*.zip
+            manifest.json
+
+  worker-docker-images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: modern
+            dockerfile: worker/docker/Dockerfile.modern
+            tags: latest,modern
+          - tier: legacy
+            dockerfile: worker/docker/Dockerfile.legacy
+            tags: legacy
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push worker image (${{ matrix.tier }})
+        uses: docker/build-push-action@v6
+        with:
+          context: ./worker
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/aiupscale-worker:${{ matrix.tier }}
+            ghcr.io/${{ github.repository_owner }}/aiupscale-worker:${{ matrix.tier == 'modern' && 'latest' || 'legacy' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
