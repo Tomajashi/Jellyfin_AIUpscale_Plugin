@@ -136,7 +136,10 @@ public class RealtimeSessionTests
         Assert.Equal(2560, s1.OutputWidth);
         Assert.Equal(1440, s1.OutputHeight);
         Assert.Equal(30.0, s1.StartSeconds);
-        Assert.Equal($"/AIUpscale/Stream/{s1.SessionId}/index.m3u8", s1.PlaylistUrl);
+        Assert.False(string.IsNullOrWhiteSpace(s1.StreamToken));
+        Assert.Equal($"/AIUpscale/Stream/{s1.SessionId}/index.m3u8?st={Uri.EscapeDataString(s1.StreamToken)}", s1.PlaylistUrl);
+        Assert.True(mgr.ValidateStreamToken(s1.SessionId, s1.StreamToken));
+        Assert.False(mgr.ValidateStreamToken(s1.SessionId, "wrong-token"));
 
         // Session cap = 1 blocks concurrent second session
         await Assert.ThrowsAsync<InvalidOperationException>(() => mgr.StartSessionAsync(
@@ -151,10 +154,106 @@ public class RealtimeSessionTests
         Assert.Null(await mgr.GetStreamAssetAsync(s1.SessionId, "../secret.txt"));
         Assert.NotNull(await mgr.GetStreamAssetAsync(s1.SessionId, "index.m3u8"));
 
-        // Stop releases session slot
+        // Stop releases session slot and invalidates stream token
         Assert.True(await mgr.StopSessionAsync(s1.SessionId));
+        Assert.False(mgr.ValidateStreamToken(s1.SessionId, s1.StreamToken));
         Assert.Contains(s1.SessionId, worker.Stopped);
         Assert.Empty(mgr.GetActiveSessions());
+    }
+
+    [Fact]
+    public void RewriteHlsPlaylistWithToken_AppendsTokenToInitMapAndSegmentsIdempotently()
+    {
+        const string playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:2.000,
+            seg_00000.m4s
+            #EXTINF:2.000,
+            seg_00001.m4s
+            """;
+
+        string rewritten = RealtimeSessionManager.RewriteHlsPlaylistWithToken(playlist, "tok123");
+        Assert.Contains("URI=\"init.mp4?st=tok123\"", rewritten);
+        Assert.Contains("\nseg_00000.m4s?st=tok123", rewritten);
+        Assert.Contains("\nseg_00001.m4s?st=tok123", rewritten);
+
+        // Second pass must not duplicate ?st=
+        Assert.Equal(rewritten, RealtimeSessionManager.RewriteHlsPlaylistWithToken(rewritten, "tok123"));
+    }
+
+    [Fact]
+    public async Task PendingPlaybackOptions_AndCodecPrecisionOverrides_PropagateToWorkerAndMediaSource()
+    {
+        var worker = new StubRealtimeWorker();
+        var config = new PluginConfiguration { RealtimeEnabled = true, DefaultTargetHeight = 1080, RealtimeCodec = "h264_nvenc" };
+        var mgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid userId = Guid.NewGuid();
+        Guid itemId = Guid.NewGuid();
+        mgr.RememberOriginalMediaSource(userId, itemId, "orig-source-123");
+        mgr.RememberOriginalMediaSource(userId, itemId, $"{UpscaleMediaSourceProvider.MediaSourceIdPrefix}{itemId:N}"); // ignored
+        Assert.Equal("orig-source-123", mgr.GetOriginalMediaSource(userId, itemId));
+
+        var pending = new PendingRealtimePlaybackOptions
+        {
+            UserId = userId,
+            ItemId = itemId,
+            TargetWidth = 3840,
+            TargetHeight = 2160,
+            ModelId = "2x_liveaction_span",
+            Codec = "hevc_nvenc",
+            Precision = "fp16",
+            PositionTicks = TimeSpan.FromSeconds(120).Ticks
+        };
+        mgr.SetPendingPlaybackOptions(pending);
+        Assert.NotNull(mgr.PeekPendingPlaybackOptions(itemId));
+
+        var movie = new Movie { Id = itemId, Name = "4K Test" };
+        MediaSourceInfo ms = UpscaleMediaSourceProvider.BuildSyntheticMediaSource(
+            movie,
+            [new MediaStream { Type = MediaStreamType.Video, Width = 1280, Height = 720 }],
+            config,
+            mgr.PeekPendingPlaybackOptions(itemId));
+        Assert.True(ms.SupportsDirectPlay);
+        Assert.Equal("AI Upscale (Real-time 2160p)", ms.Name);
+        MediaStream video = Assert.Single(ms.MediaStreams, s => s.Type == MediaStreamType.Video);
+        Assert.Equal("hevc", video.Codec);
+        Assert.Equal(2160, video.Height);
+
+        PendingRealtimePlaybackOptions? consumed = mgr.ConsumePendingPlaybackOptions(itemId);
+        Assert.NotNull(consumed);
+        Assert.Null(mgr.PeekPendingPlaybackOptions(itemId));
+
+        RealtimeSessionRecord rec = await mgr.StartSessionAsync(
+            itemId,
+            "/media/movie.mkv",
+            userId,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                TargetWidth = consumed!.TargetWidth,
+                TargetHeight = consumed.TargetHeight,
+                ModelId = consumed.ModelId,
+                Codec = consumed.Codec,
+                Precision = consumed.Precision,
+                PositionTicks = consumed.PositionTicks
+            });
+
+        Assert.Equal("hevc_nvenc", rec.Codec);
+        Assert.Equal("fp16", rec.Precision);
+        Assert.Single(worker.Started);
+        Assert.Equal("hevc_nvenc", worker.Started[0].Codec);
+        Assert.Equal("fp16", worker.Started[0].Precision);
     }
 
     [Fact]

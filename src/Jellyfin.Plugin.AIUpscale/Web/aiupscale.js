@@ -1,9 +1,10 @@
-/* Jellyfin AI Upscale Web Client Integration
+/* Jellyfin AI Upscale Web & Jellyfin Media Player (JMP) Client Integration
  * Features:
- *  1. One-click "AI" toggle button in the video player OSD (real-time HLS upscaling matched to fullscreen resolution)
+ *  1. Playback OSD "AI Upscale" button & Real-Time Options popover (resolution, model, codec, precision, enable/disable)
+ *     working natively on both Jellyfin Media Player (mpv) and Jellyfin Web (bundled hls.js) via server session switching
  *  2. "AI Upscale…" button & recommendation modal on item detail pages (pre-upscaling to selectable versions)
- *  3. Live pre-upscale queue drawer with Pause / Resume / Cancel controls
- *  4. "AI" badges on pre-upscaled and real-time versions
+ *  3. Live pre-upscale queue drawer
+ *  4. "[AI]" badges on pre-upscaled and real-time versions
  */
 (function () {
   'use strict';
@@ -14,13 +15,47 @@
   window.__AIUpscaleInitialized = true;
 
   const state = {
-    activeSession: null, // { sessionId, itemId, originalSrc, modelId, outputWidth, outputHeight, hlsInstance }
+    playbackState: null, // latest GET AIUpscale/Playback/Current payload
+    fallbackSession: null, // used only when switching via direct HTML5 <video> fallback
+    popoverOpen: false,
     queueExpanded: false,
     queuePollTimer: null,
+    playbackPollTimer: null,
+    lastOptions: {
+      res: 'auto',
+      modelId: 'auto',
+      codec: '',
+      precision: 'auto',
+    },
   };
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
   function getApiClient() {
     return window.ApiClient || null;
+  }
+
+  function getDeviceId() {
+    const api = getApiClient();
+    if (api && typeof api.deviceId === 'function') {
+      return api.deviceId() || '';
+    }
+    return '';
+  }
+
+  function isJellyfinMediaPlayer() {
+    return Boolean(
+      window.NativeShell ||
+      window.jmpInfo ||
+      /JellyfinMediaPlayer|Jellyfin Desktop/i.test(navigator.userAgent || '')
+    );
   }
 
   function buildAuthHeaders() {
@@ -58,7 +93,7 @@
     return resp.json();
   }
 
-  function showToast(message, durationMs = 4000) {
+  function showToast(message, durationMs = 4500) {
     const existing = document.querySelector('.aiu-toast');
     if (existing) existing.remove();
     const el = document.createElement('div');
@@ -82,49 +117,88 @@
     return match ? match[1] : null;
   }
 
-  function detectCurrentPlayingItemId() {
-    const pm = window.playbackManager;
-    if (pm && typeof pm.currentItem === 'function') {
-      const item = pm.currentItem();
-      if (item && item.Id) return item.Id;
-    }
-    return extractItemIdFromUrl();
+  function extractItemIdFromVideoSrc() {
+    const videoEl = document.querySelector('video');
+    const src = videoEl ? (videoEl.currentSrc || videoEl.src || '') : '';
+    const m = src.match(/\/videos\/([a-f0-9-]{32,36})\//i);
+    return m ? m[1] : null;
   }
 
-  function attachHlsStream(videoEl, playlistUrl, startTimeOffsetSec) {
-    const api = getApiClient();
-    const token = api && typeof api.accessToken === 'function' ? api.accessToken() : '';
-    const authedUrl = token
-      ? `${playlistUrl}${playlistUrl.includes('?') ? '&' : '?'}api_key=${encodeURIComponent(token)}`
-      : playlistUrl;
-
-    if (window.Hls && window.Hls.isSupported()) {
-      const hls = new window.Hls({
-        xhrSetup: (xhr) => {
-          if (token) xhr.setRequestHeader('Authorization', `MediaBrowser Token="${token}"`);
-        },
-      });
-      hls.loadSource(authedUrl);
-      hls.attachMedia(videoEl);
-      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-        videoEl.play().catch(() => {});
-      });
-      return hls;
+  function getLivePositionTicks(serverTicks) {
+    const videoEl = document.querySelector('video');
+    if (videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0 && !state.fallbackSession) {
+      return Math.floor(videoEl.currentTime * 10000000);
     }
-
-    // Native HLS (Safari / Jellyfin Media Player / WebKit)
-    videoEl.src = authedUrl;
-    if (startTimeOffsetSec > 0 && Number.isFinite(startTimeOffsetSec)) {
-      videoEl.currentTime = 0;
-    }
-    videoEl.play().catch(() => {});
-    return null;
+    return serverTicks || 0;
   }
 
-  async function stopActiveRealtimeSession(restoreVideo = true) {
-    const active = state.activeSession;
+  async function fetchCurrentPlaybackState() {
+    if (!getApiClient()) return null;
+    try {
+      const deviceId = getDeviceId();
+      const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+      const info = await apiJson(`AIUpscale/Playback/Current${qs}`);
+      state.playbackState = info;
+      updateOsdButtonState();
+      return info;
+    } catch (_) {
+      return state.playbackState;
+    }
+  }
+
+  function resolveTargetBounds(resChoice) {
+    const screenRes = getClientFullscreenResolution();
+    if (!resChoice || resChoice === 'auto') {
+      return { width: screenRes.width, height: screenRes.height };
+    }
+    const h = parseInt(resChoice, 10) || 1080;
+    const w = Math.round((h * 16) / 9);
+    return { width: w, height: h };
+  }
+
+  function isRealtimeActiveNow() {
+    return Boolean(
+      state.fallbackSession ||
+      (state.playbackState && state.playbackState.IsAiUpscaleActive)
+    );
+  }
+
+  function updateOsdButtonState() {
+    const btn = document.querySelector('#aiupscale-osd-toggle');
+    if (!btn) return;
+    const labelEl = btn.querySelector('.aiu-osd-label');
+
+    const rt = state.playbackState && state.playbackState.ActiveRealtimeSession;
+    const fb = state.fallbackSession;
+    const active = isRealtimeActiveNow();
+
+    if (active) {
+      const height = (rt && rt.OutputHeight) || (fb && fb.outputHeight) || null;
+      const model = (rt && rt.ModelId) || (fb && fb.modelId) || 'AI';
+      btn.classList.add('aiu-active');
+      btn.title = `Real-Time AI Upscale Active (${model}${height ? ` → ${height}p` : ''}) — click for options`;
+      if (labelEl) {
+        labelEl.textContent = height ? `AI ${height}p` : 'AI On';
+      }
+    } else {
+      btn.classList.remove('aiu-active');
+      btn.title = 'Real-Time NVIDIA AI Upscaling Options';
+      if (labelEl) {
+        labelEl.textContent = 'AI Upscale';
+      }
+    }
+  }
+
+  function closeRealtimePopover() {
+    const existing = document.querySelector('#aiupscale-rt-popover');
+    if (existing) existing.remove();
+    state.popoverOpen = false;
+  }
+
+  async function stopFallbackHtml5Session(restoreVideo) {
+    const active = state.fallbackSession;
     if (!active) return;
-    state.activeSession = null;
+    state.fallbackSession = null;
 
     if (active.hlsInstance) {
       try {
@@ -151,108 +225,397 @@
         method: 'DELETE',
       });
     } catch (_) {}
-
     updateOsdButtonState();
   }
 
-  async function toggleRealtimeUpscale(btn) {
-    if (btn.classList.contains('aiu-busy')) return;
-
-    if (state.activeSession) {
-      btn.classList.add('aiu-busy');
-      await stopActiveRealtimeSession(true);
-      btn.classList.remove('aiu-busy');
-      showToast('AI Upscale disabled — restored original stream.');
-      return;
-    }
-
-    const itemId = detectCurrentPlayingItemId();
+  async function startFallbackHtml5Session(itemId, options, positionTicks) {
     const videoEl = document.querySelector('video');
-    if (!itemId || !videoEl) {
-      showToast('AI Upscale: unable to identify active playback item.');
-      return;
+    if (!videoEl) {
+      throw new Error('Active player session not found. Try picking "AI Upscale (Real-time)" from Jellyfin Versions.');
     }
 
-    const screenRes = getClientFullscreenResolution();
-    const currentSec = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
-    const positionTicks = Math.floor(currentSec * 10000000);
+    const session = await apiJson('AIUpscale/Sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        ItemId: itemId,
+        PositionTicks: positionTicks,
+        TargetWidth: options.targetWidth,
+        TargetHeight: options.targetHeight,
+        ModelId: options.modelId,
+        Codec: options.codec || undefined,
+        Precision: options.precision || undefined,
+      }),
+    });
 
-    btn.classList.add('aiu-busy');
-    showToast(`Starting real-time AI Upscale (${screenRes.width}x${screenRes.height})…`);
+    const originalSrc = videoEl.currentSrc || videoEl.src;
+    const playlistUrl = apiUrl(session.PlaylistUrl || `AIUpscale/Stream/${session.SessionId}/index.m3u8`);
+
+    let hlsInstance = null;
+    if (window.Hls && window.Hls.isSupported()) {
+      hlsInstance = new window.Hls();
+      hlsInstance.loadSource(playlistUrl);
+      hlsInstance.attachMedia(videoEl);
+      hlsInstance.on(window.Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(() => {}));
+    } else {
+      videoEl.src = playlistUrl;
+      videoEl.play().catch(() => {});
+    }
+
+    state.fallbackSession = {
+      sessionId: session.SessionId,
+      itemId,
+      originalSrc,
+      startSeconds: session.StartSeconds || 0,
+      modelId: session.ModelId,
+      outputWidth: session.OutputWidth,
+      outputHeight: session.OutputHeight,
+      hlsInstance,
+    };
+    updateOsdButtonState();
+    return session;
+  }
+
+  async function applyRealtimeOptions(itemId, resChoice, modelId, codec, precision) {
+    const btn = document.querySelector('#aiupscale-osd-toggle');
+    if (btn) btn.classList.add('aiu-busy');
+
+    state.lastOptions = { res: resChoice, modelId, codec, precision };
+    const bounds = resolveTargetBounds(resChoice);
+    const serverTicks = state.playbackState ? state.playbackState.PositionTicks : 0;
+    const positionTicks = getLivePositionTicks(serverTicks);
+    const deviceId = getDeviceId();
+
+    showToast(`Switching to Real-Time AI Upscale (${bounds.height}p)…`, 4500);
 
     try {
-      const session = await apiJson('AIUpscale/Sessions', {
+      const res = await apiJson('AIUpscale/Playback/Switch', {
         method: 'POST',
         body: JSON.stringify({
+          DeviceId: deviceId || undefined,
           ItemId: itemId,
           PositionTicks: positionTicks,
-          TargetWidth: screenRes.width,
-          TargetHeight: screenRes.height,
-          ModelId: 'auto',
+          TargetWidth: bounds.width,
+          TargetHeight: bounds.height,
+          ModelId: modelId || 'auto',
+          Codec: codec || undefined,
+          Precision: precision || 'auto',
         }),
       });
 
-      const originalSrc = videoEl.currentSrc || videoEl.src;
-      const playlistUrl = apiUrl(session.PlaylistUrl || `AIUpscale/Stream/${session.SessionId}/index.m3u8`);
-      const hlsInstance = attachHlsStream(videoEl, playlistUrl, currentSec);
-
-      state.activeSession = {
-        sessionId: session.SessionId,
-        itemId,
-        originalSrc,
-        startSeconds: session.StartSeconds || currentSec,
-        modelId: session.ModelId,
-        outputWidth: session.OutputWidth,
-        outputHeight: session.OutputHeight,
-        hlsInstance,
-      };
-
-      showToast(
-        `AI Upscale active: ${session.ModelId} → ${session.OutputWidth}x${session.OutputHeight}`,
-        5000
-      );
+      if (res && res.SwitchedViaSession) {
+        closeRealtimePopover();
+        showToast(
+          `AI Upscale active on ${res.Client || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'player')} (${bounds.height}p, ${res.ModelId || 'auto'}).`,
+          5000
+        );
+        setTimeout(() => fetchCurrentPlaybackState(), 1500);
+      } else {
+        // Fallback for direct HTML5 playback if server session could not receive PlayNow.
+        const direct = await startFallbackHtml5Session(
+          itemId,
+          {
+            targetWidth: bounds.width,
+            targetHeight: bounds.height,
+            modelId: modelId || 'auto',
+            codec,
+            precision,
+          },
+          positionTicks
+        );
+        closeRealtimePopover();
+        showToast(
+          `AI Upscale active: ${direct.ModelId} → ${direct.OutputWidth}x${direct.OutputHeight}`,
+          5000
+        );
+      }
     } catch (err) {
-      showToast(`AI Upscale failed: ${err.message}`, 6000);
+      showToast(`Real-time AI Upscale failed: ${err.message}`, 6000);
     } finally {
-      btn.classList.remove('aiu-busy');
+      if (btn) btn.classList.remove('aiu-busy');
       updateOsdButtonState();
     }
   }
 
-  function updateOsdButtonState() {
+  async function disableRealtimeUpscale(itemId) {
     const btn = document.querySelector('#aiupscale-osd-toggle');
-    if (!btn) return;
-    if (state.activeSession) {
-      btn.classList.add('aiu-active');
-      btn.title = `AI Upscale Active (${state.activeSession.modelId} → ${state.activeSession.outputHeight}p) — click to disable`;
-      btn.textContent = `AI ${state.activeSession.outputHeight}p`;
-    } else {
-      btn.classList.remove('aiu-active');
-      btn.title = 'Activate Real-Time NVIDIA AI Upscaling';
-      btn.textContent = 'AI Upscale';
+    if (btn) btn.classList.add('aiu-busy');
+
+    try {
+      if (state.fallbackSession) {
+        await stopFallbackHtml5Session(true);
+      } else {
+        const serverTicks = state.playbackState ? state.playbackState.PositionTicks : 0;
+        const positionTicks = getLivePositionTicks(serverTicks);
+        await apiJson('AIUpscale/Playback/Restore', {
+          method: 'POST',
+          body: JSON.stringify({
+            DeviceId: getDeviceId() || undefined,
+            ItemId: itemId,
+            PositionTicks: positionTicks,
+          }),
+        });
+        setTimeout(() => fetchCurrentPlaybackState(), 1200);
+      }
+      closeRealtimePopover();
+      showToast('AI Upscale disabled — restored original stream.', 4000);
+    } catch (err) {
+      showToast(`Failed to restore original stream: ${err.message}`, 6000);
+    } finally {
+      if (btn) btn.classList.remove('aiu-busy');
+      updateOsdButtonState();
     }
   }
 
+  async function openRealtimeOptionsPopover() {
+    if (state.popoverOpen) {
+      closeRealtimePopover();
+      return;
+    }
+
+    state.popoverOpen = true;
+    const screenRes = getClientFullscreenResolution();
+
+    const pop = document.createElement('div');
+    pop.id = 'aiupscale-rt-popover';
+    pop.className = 'aiu-rt-popover';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Real-Time AI Upscaling Options');
+    pop.innerHTML = `
+      <div class="aiu-rt-header">
+        <div class="aiu-rt-title-wrap">
+          <h4 class="aiu-rt-title">Real-Time AI Upscale</h4>
+          <span class="aiu-rt-pill" id="aiu-rt-state-pill">Checking…</span>
+          <span class="aiu-rt-pill is-client" id="aiu-rt-client-pill" style="display:none;"></span>
+        </div>
+        <button type="button" class="aiu-btn" id="aiu-rt-close" style="padding:4px 9px;">✕</button>
+      </div>
+      <div class="aiu-rt-body">
+        <div class="aiu-rt-meta">
+          <span id="aiu-rt-item-name">Detecting playing media…</span>
+          <span id="aiu-rt-source-res"></span>
+        </div>
+        <div class="aiu-rt-status-box" id="aiu-rt-rec-box">Analyzing metadata &amp; GPU real-time benchmarks…</div>
+        <div class="aiu-grid-2">
+          <div class="aiu-field">
+            <label for="aiu-rt-res">Target Resolution</label>
+            <select id="aiu-rt-res">
+              <option value="auto">Auto (Display: ${screenRes.width}×${screenRes.height})</option>
+              <option value="720">720p (HD)</option>
+              <option value="1080">1080p (Full HD)</option>
+              <option value="1440">1440p (QHD)</option>
+              <option value="2160">4K UHD (2160p)</option>
+            </select>
+          </div>
+          <div class="aiu-field">
+            <label for="aiu-rt-precision">Precision</label>
+            <select id="aiu-rt-precision">
+              <option value="auto">Auto (Recommended)</option>
+              <option value="fp16">FP16 (Tensor Cores)</option>
+              <option value="fp32">FP32 (Pascal / Exact)</option>
+            </select>
+          </div>
+        </div>
+        <div class="aiu-field">
+          <label for="aiu-rt-model">Real-Time AI Model</label>
+          <select id="aiu-rt-model">
+            <option value="auto">Auto (Recommended)</option>
+          </select>
+        </div>
+        <div class="aiu-field">
+          <label for="aiu-rt-codec">Stream Encoder</label>
+          <select id="aiu-rt-codec">
+            <option value="">Server Default</option>
+            <option value="h264_nvenc">H.264 NVENC (broadest support)</option>
+            <option value="hevc_nvenc">HEVC NVENC (high quality · ideal for JMP)</option>
+            <option value="av1_nvenc">AV1 NVENC (RTX 40/50 · Ada+)</option>
+          </select>
+        </div>
+      </div>
+      <div class="aiu-rt-footer">
+        <button type="button" class="aiu-btn aiu-btn-danger" id="aiu-rt-disable" style="display:none;">Disable (Original)</button>
+        <button type="button" class="aiu-btn aiu-btn-primary" id="aiu-rt-apply" disabled>Enable Real-Time Upscale</button>
+      </div>`;
+
+    // Prevent clicks/keys inside the popover from toggling Jellyfin playback or closing the OSD.
+    ['click', 'mousedown', 'pointerdown', 'touchstart'].forEach((ev) => {
+      pop.addEventListener(ev, (e) => e.stopPropagation());
+    });
+    pop.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') closeRealtimePopover();
+    });
+
+    document.body.appendChild(pop);
+    pop.querySelector('#aiu-rt-close').addEventListener('click', closeRealtimePopover);
+
+    // Restore last chosen preferences in the dropdowns.
+    pop.querySelector('#aiu-rt-res').value = state.lastOptions.res || 'auto';
+    pop.querySelector('#aiu-rt-codec').value = state.lastOptions.codec || '';
+    pop.querySelector('#aiu-rt-precision').value = state.lastOptions.precision || 'auto';
+
+    // Load live playback session + models + real-time recommendation.
+    const playback = await fetchCurrentPlaybackState();
+    const itemId =
+      (playback && playback.HasActivePlayback && playback.ItemId) ||
+      extractItemIdFromVideoSrc() ||
+      extractItemIdFromUrl();
+
+    const statePill = pop.querySelector('#aiu-rt-state-pill');
+    const clientPill = pop.querySelector('#aiu-rt-client-pill');
+    const itemNameEl = pop.querySelector('#aiu-rt-item-name');
+    const sourceResEl = pop.querySelector('#aiu-rt-source-res');
+    const recBox = pop.querySelector('#aiu-rt-rec-box');
+    const modelSelect = pop.querySelector('#aiu-rt-model');
+    const applyBtn = pop.querySelector('#aiu-rt-apply');
+    const disableBtn = pop.querySelector('#aiu-rt-disable');
+
+    const active = isRealtimeActiveNow();
+    if (statePill) {
+      statePill.textContent = active ? 'Active' : 'Off';
+      statePill.classList.toggle('is-active', active);
+    }
+
+    const clientName = (playback && playback.Client) || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'Jellyfin Web');
+    if (clientPill && clientName) {
+      clientPill.textContent = clientName;
+      clientPill.style.display = 'inline-flex';
+    }
+
+    if (!itemId) {
+      itemNameEl.textContent = 'No active playback detected';
+      recBox.textContent = 'Start playing a video to enable real-time NVIDIA AI upscaling.';
+      return;
+    }
+
+    itemNameEl.textContent = (playback && playback.ItemName) || 'Active Video';
+    if (playback && playback.SourceWidth > 0 && playback.SourceHeight > 0) {
+      sourceResEl.textContent = `Source: ${playback.SourceWidth}×${playback.SourceHeight}`;
+    }
+
+    if (active) {
+      const rt = (playback && playback.ActiveRealtimeSession) || state.fallbackSession;
+      applyBtn.textContent = 'Apply Options';
+      disableBtn.style.display = 'inline-block';
+      recBox.classList.add('is-active');
+      if (rt) {
+        const w = rt.OutputWidth || rt.outputWidth;
+        const h = rt.OutputHeight || rt.outputHeight;
+        const m = rt.ModelId || rt.modelId;
+        const c = rt.Codec ? ` · ${rt.Codec}` : '';
+        recBox.innerHTML = `<strong>Active Stream:</strong> ${escapeHtml(m)} → ${escapeHtml(w)}×${escapeHtml(h)}${escapeHtml(c)}`;
+        if (h && ['720', '1080', '1440', '2160'].includes(String(h))) {
+          pop.querySelector('#aiu-rt-res').value = String(h);
+        }
+        if (rt.Codec) {
+          pop.querySelector('#aiu-rt-codec').value = rt.Codec;
+        }
+        if (rt.Precision) {
+          pop.querySelector('#aiu-rt-precision').value = rt.Precision;
+        }
+      }
+    }
+
+    applyBtn.disabled = false;
+
+    try {
+      const [rec, models] = await Promise.all([
+        apiJson(`AIUpscale/Recommend/${encodeURIComponent(itemId)}?mode=realtime`).catch(() => null),
+        apiJson('AIUpscale/Models').catch(() => []),
+      ]);
+
+      if (rec && !active) {
+        recBox.innerHTML = `<strong>Recommended:</strong> ${escapeHtml(rec.Explanation || rec.RecommendedModelName)}`;
+      }
+
+      const sortedModels = (models || []).slice().sort((a, b) => {
+        const score = (x) =>
+          (x.engine_ready ? 40 : 0) +
+          (x.installed || (x.spec && x.spec.builtin) ? 20 : 0) +
+          (x.spec && x.spec.speed_tier === 'realtime' ? 10 : 0);
+        return score(b) - score(a);
+      });
+
+      sortedModels.forEach((m) => {
+        if (!m.spec) return;
+        const opt = document.createElement('option');
+        opt.value = m.spec.id;
+        const tags = [];
+        if (m.spec.speed_tier === 'realtime') tags.push('Real-time');
+        if (m.engine_ready) tags.push('TRT Ready');
+        else if (!m.installed && !m.spec.builtin) tags.push('Not Installed');
+        if (rec && m.spec.id === rec.RecommendedModelId) tags.push('★ Recommended');
+        const suffix = tags.length ? ` [${tags.join(' · ')}]` : '';
+        opt.textContent = `${m.spec.name} (${m.spec.scale}x)${suffix}`;
+        if (!m.installed && !m.spec.builtin) {
+          opt.disabled = true;
+        }
+        modelSelect.appendChild(opt);
+      });
+
+      const activeModel =
+        (playback && playback.ActiveRealtimeSession && playback.ActiveRealtimeSession.ModelId) ||
+        state.lastOptions.modelId ||
+        'auto';
+      if (Array.from(modelSelect.options).some((o) => o.value === activeModel && !o.disabled)) {
+        modelSelect.value = activeModel;
+      }
+    } catch (err) {
+      if (!active) {
+        recBox.textContent = `Could not fetch model catalog: ${err.message}`;
+      }
+    }
+
+    applyBtn.addEventListener('click', () => {
+      applyRealtimeOptions(
+        itemId,
+        pop.querySelector('#aiu-rt-res').value,
+        modelSelect.value,
+        pop.querySelector('#aiu-rt-codec').value,
+        pop.querySelector('#aiu-rt-precision').value
+      );
+    });
+
+    disableBtn.addEventListener('click', () => disableRealtimeUpscale(itemId));
+  }
+
   function injectOsdToggleButton() {
-    if (document.querySelector('#aiupscale-osd-toggle')) return;
     const osdBar =
+      document.querySelector('.videoOsdBottom .buttons.focuscontainer-x') ||
       document.querySelector('.videoOsdBottom .buttons') ||
       document.querySelector('.osdControls .buttons');
-    if (!osdBar) return;
+
+    if (!osdBar) {
+      // If playback ended and OSD left the DOM, close any open popover cleanly.
+      if (state.popoverOpen && !document.querySelector('#videoOsdPage')) {
+        closeRealtimePopover();
+      }
+      return;
+    }
+
+    if (document.querySelector('#aiupscale-osd-toggle')) return;
 
     const btn = document.createElement('button');
     btn.id = 'aiupscale-osd-toggle';
     btn.type = 'button';
-    btn.className = 'aiu-osd-btn';
-    btn.textContent = 'AI Upscale';
-    btn.title = 'Activate Real-Time NVIDIA AI Upscaling';
+    btn.className = 'aiu-osd-btn autoSize';
+    btn.innerHTML = '<span class="aiu-osd-dot"></span><span class="aiu-osd-label">AI Upscale</span>';
+    btn.title = 'Real-Time NVIDIA AI Upscaling Options';
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      toggleRealtimeUpscale(btn);
+      openRealtimeOptionsPopover();
     });
-    osdBar.appendChild(btn);
+
+    // Place cleanly right before Jellyfin's Settings gear button when present.
+    const settingsBtn = osdBar.querySelector('.btnVideoOsdSettings');
+    if (settingsBtn && settingsBtn.parentElement === osdBar) {
+      osdBar.insertBefore(btn, settingsBtn);
+    } else {
+      osdBar.appendChild(btn);
+    }
+
     updateOsdButtonState();
+    fetchCurrentPlaybackState();
   }
 
   async function openPreUpscaleModal(itemId) {
@@ -332,12 +695,13 @@
         apiJson('AIUpscale/Models').catch(() => []),
       ]);
 
-      recBox.innerHTML = `<strong>Recommendation:</strong> ${rec.Explanation || rec.RecommendedModelName}`;
+      recBox.innerHTML = `<strong>Recommendation:</strong> ${escapeHtml(rec.Explanation || rec.RecommendedModelName)}`;
 
       (models || []).forEach((m) => {
+        if (!m.spec) return;
         const opt = document.createElement('option');
         opt.value = m.spec.id;
-        const suffix = m.installed ? '' : ' [Not Installed]';
+        const suffix = m.installed || m.spec.builtin ? '' : ' [Not Installed]';
         opt.textContent = `${m.spec.name} (${m.spec.content_type}, ${m.spec.scale}x)${suffix}`;
         if (m.spec.id === rec.RecommendedModelId) {
           opt.textContent += ' ★ Recommended';
@@ -413,7 +777,7 @@
         const badge = document.createElement('span');
         badge.className = 'aiu-badge-pill';
         badge.textContent = 'AI Versions Available';
-        sel.parentElement && sel.parentElement.appendChild(badge);
+        if (sel.parentElement) sel.parentElement.appendChild(badge);
       }
     });
   }
@@ -448,11 +812,11 @@
           .map(
             (j) => `
           <div>
-            <div><strong>${j.ItemName}</strong> (${j.TargetHeight}p)</div>
+            <div><strong>${escapeHtml(j.ItemName)}</strong> (${escapeHtml(j.TargetHeight)}p)</div>
             <div class="aiu-progress-track">
               <div class="aiu-progress-fill" style="width:${Math.min(100, j.ProgressPercent || 0)}%"></div>
             </div>
-            <div>${j.State} · ${(j.ProgressPercent || 0).toFixed(1)}% (${j.CompletedChunks}/${j.TotalChunks} chunks)</div>
+            <div>${escapeHtml(j.State)} · ${(j.ProgressPercent || 0).toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)</div>
           </div>`
           )
           .join('')}</div>`
@@ -477,15 +841,29 @@
     decorateAiVersionBadges();
   }
 
+  document.addEventListener('click', (e) => {
+    if (!state.popoverOpen) return;
+    const pop = document.querySelector('#aiupscale-rt-popover');
+    const toggle = document.querySelector('#aiupscale-osd-toggle');
+    if (pop && !pop.contains(e.target) && (!toggle || !toggle.contains(e.target))) {
+      closeRealtimePopover();
+    }
+  });
+
   const observer = new MutationObserver(() => scanDom());
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
   window.addEventListener('beforeunload', () => {
-    if (state.activeSession) {
-      stopActiveRealtimeSession(false);
+    if (state.fallbackSession) {
+      stopFallbackHtml5Session(false);
     }
   });
 
   state.queuePollTimer = window.setInterval(refreshQueueDrawer, 8000);
+  state.playbackPollTimer = window.setInterval(() => {
+    if (document.querySelector('#aiupscale-osd-toggle')) {
+      fetchCurrentPlaybackState();
+    }
+  }, 5000);
   scanDom();
 })();

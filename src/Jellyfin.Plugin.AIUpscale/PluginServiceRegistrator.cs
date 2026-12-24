@@ -9,6 +9,7 @@ using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Plugins;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Jellyfin.Plugin.AIUpscale;
@@ -28,6 +29,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         serviceCollection.AddHttpClient(WorkerHttpClientName);
+        serviceCollection.AddHttpContextAccessor();
         serviceCollection.AddSingleton<IWorkerClient, WorkerClient>();
         serviceCollection.AddSingleton<ContentClassifier>();
         serviceCollection.AddSingleton<ModelRecommender>();
@@ -41,6 +43,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         });
         serviceCollection.AddSingleton<JobManager>();
         serviceCollection.AddSingleton<IMediaSourceProvider, UpscaleMediaSourceProvider>();
+        serviceCollection.AddTransient<IStartupFilter, WebClientInjectionStartupFilter>();
         serviceCollection.AddHostedService<FileTransformationRegistration>();
     }
 }

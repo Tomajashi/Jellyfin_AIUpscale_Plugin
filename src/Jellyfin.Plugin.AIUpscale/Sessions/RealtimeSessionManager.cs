@@ -1,4 +1,7 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Worker;
@@ -21,7 +24,37 @@ public sealed class StartRealtimeUpscaleRequest
 
     public string? ModelId { get; set; }
 
+    public string? Codec { get; set; }
+
+    public string? Precision { get; set; }
+
     public string? AudioPolicy { get; set; }
+}
+
+/// <summary>
+/// User-selected real-time upscaling options staged right before switching playback on Web or JMP.
+/// </summary>
+public sealed class PendingRealtimePlaybackOptions
+{
+    public Guid UserId { get; init; }
+
+    public Guid ItemId { get; init; }
+
+    public long PositionTicks { get; init; }
+
+    public int? TargetWidth { get; init; }
+
+    public int? TargetHeight { get; init; }
+
+    public string? ModelId { get; init; }
+
+    public string? Codec { get; init; }
+
+    public string? Precision { get; init; }
+
+    public string? PublicBaseUrl { get; init; }
+
+    public DateTime ExpiresAtUtc { get; init; } = DateTime.UtcNow.AddMinutes(2);
 }
 
 /// <summary>
@@ -39,13 +72,21 @@ public sealed class RealtimeSessionRecord
 
     public string ModelExplanation { get; init; } = string.Empty;
 
+    public string Codec { get; init; } = "h264_nvenc";
+
+    public string Precision { get; init; } = "auto";
+
     public int OutputWidth { get; init; }
 
     public int OutputHeight { get; init; }
 
     public double StartSeconds { get; set; }
 
-    public string PlaylistUrl => $"/AIUpscale/Stream/{SessionId}/index.m3u8";
+    public string StreamToken { get; init; } = string.Empty;
+
+    public string PlaylistUrl => string.IsNullOrEmpty(StreamToken)
+        ? $"/AIUpscale/Stream/{SessionId}/index.m3u8"
+        : $"/AIUpscale/Stream/{SessionId}/index.m3u8?st={Uri.EscapeDataString(StreamToken)}";
 
     public DateTime StartedAtUtc { get; init; } = DateTime.UtcNow;
 
@@ -54,16 +95,23 @@ public sealed class RealtimeSessionRecord
 
 /// <summary>
 /// Manages active real-time AI upscaling sessions, enforcing session limits,
-/// selecting real-time-capable models, and proxying HLS stream assets from the Docker worker.
+/// selecting real-time-capable models, managing pending client switch options for Web &amp; JMP,
+/// and proxying authenticated HLS stream assets from the Docker worker.
 /// </summary>
 public sealed class RealtimeSessionManager
 {
+    private static readonly Regex ExtXMapUriRegex = new(
+        @"URI=""([^""]+)""",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private readonly IWorkerClient _worker;
     private readonly ContentClassifier _classifier;
     private readonly ModelRecommender _recommender;
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly ILogger<RealtimeSessionManager> _logger;
     private readonly ConcurrentDictionary<string, RealtimeSessionRecord> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, PendingRealtimePlaybackOptions> _pendingOptions = new();
+    private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), string> _originalMediaSources = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public RealtimeSessionManager(
@@ -98,6 +146,132 @@ public sealed class RealtimeSessionManager
 
     public RealtimeSessionRecord? GetSession(string sessionId)
         => _sessions.TryGetValue(sessionId, out RealtimeSessionRecord? rec) ? rec : null;
+
+    public RealtimeSessionRecord? GetActiveSessionForItem(Guid itemId, Guid? userId = null)
+    {
+        return _sessions.Values
+            .Where(s => s.ItemId == itemId && (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value || s.UserId == Guid.Empty))
+            .OrderByDescending(s => s.StartedAtUtc)
+            .FirstOrDefault();
+    }
+
+    public void SetPendingPlaybackOptions(PendingRealtimePlaybackOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _pendingOptions[options.ItemId] = options;
+    }
+
+    public PendingRealtimePlaybackOptions? PeekPendingPlaybackOptions(Guid itemId)
+    {
+        if (_pendingOptions.TryGetValue(itemId, out PendingRealtimePlaybackOptions? opts))
+        {
+            if (opts.ExpiresAtUtc > DateTime.UtcNow)
+            {
+                return opts;
+            }
+
+            _pendingOptions.TryRemove(itemId, out _);
+        }
+
+        return null;
+    }
+
+    public PendingRealtimePlaybackOptions? ConsumePendingPlaybackOptions(Guid itemId)
+    {
+        if (_pendingOptions.TryRemove(itemId, out PendingRealtimePlaybackOptions? opts) &&
+            opts.ExpiresAtUtc > DateTime.UtcNow)
+        {
+            return opts;
+        }
+
+        return null;
+    }
+
+    public void RememberOriginalMediaSource(Guid userId, Guid itemId, string? mediaSourceId)
+    {
+        if (string.IsNullOrWhiteSpace(mediaSourceId) ||
+            mediaSourceId.StartsWith(MediaSources.UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _originalMediaSources[(userId, itemId)] = mediaSourceId;
+    }
+
+    public string? GetOriginalMediaSource(Guid userId, Guid itemId)
+        => _originalMediaSources.TryGetValue((userId, itemId), out string? id) ? id : null;
+
+    /// <summary>
+    /// Validates a per-session opaque stream token in constant time so native players (such as mpv in JMP)
+    /// can fetch HLS playlists and fMP4 segments through Jellyfin without exposing long-lived API keys.
+    /// </summary>
+    public bool ValidateStreamToken(string sessionId, string? providedToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(providedToken))
+        {
+            return false;
+        }
+
+        if (!_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? record) ||
+            string.IsNullOrEmpty(record.StreamToken))
+        {
+            return false;
+        }
+
+        byte[] expected = Encoding.UTF8.GetBytes(record.StreamToken);
+        byte[] actual = Encoding.UTF8.GetBytes(providedToken);
+        return expected.Length == actual.Length &&
+            CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+
+    /// <summary>
+    /// Appends <c>?st={streamToken}</c> to <c>#EXT-X-MAP</c> init URIs and segment lines in an HLS playlist
+    /// so external/native players (e.g. JMP mpv) authenticate every segment request cleanly.
+    /// </summary>
+    public static string RewriteHlsPlaylistWithToken(string playlistContent, string streamToken)
+    {
+        if (string.IsNullOrEmpty(playlistContent) || string.IsNullOrEmpty(streamToken))
+        {
+            return playlistContent;
+        }
+
+        string querySuffix = $"st={Uri.EscapeDataString(streamToken)}";
+        string[] lines = playlistContent.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            if (line.StartsWith("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase))
+            {
+                lines[i] = ExtXMapUriRegex.Replace(line, m =>
+                {
+                    string uri = m.Groups[1].Value;
+                    if (uri.Contains("st=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return m.Value;
+                    }
+
+                    string sep = uri.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+                    return $"URI=\"{uri}{sep}{querySuffix}\"";
+                });
+            }
+            else if (!line.StartsWith('#'))
+            {
+                if (!line.Contains("st=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string sep = line.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+                    lines[i] = $"{line}{sep}{querySuffix}";
+                }
+            }
+        }
+
+        return string.Join('\n', lines);
+    }
 
     /// <summary>
     /// Computes safe target bounds from client screen size without ever downscaling below source height.
@@ -208,16 +382,23 @@ public sealed class RealtimeSessionManager
                 ? config.RealtimeGpuIndex
                 : (config.GpuIndices.Length > 0 ? config.GpuIndices[0] : 0);
 
+            string resolvedCodec = !string.IsNullOrWhiteSpace(request.Codec)
+                ? request.Codec.Trim()
+                : (string.IsNullOrWhiteSpace(config.RealtimeCodec) ? "h264_nvenc" : config.RealtimeCodec);
+            string resolvedPrecision = !string.IsNullOrWhiteSpace(request.Precision)
+                ? request.Precision.Trim()
+                : config.Precision;
+
             var workerReq = new WorkerStartSessionRequest
             {
                 SourcePath = sourcePath,
                 ModelId = modelId,
                 Backend = "auto",
-                Precision = config.Precision,
+                Precision = resolvedPrecision,
                 TargetHeight = targetH,
                 TargetWidth = targetW,
                 StartSeconds = startSec,
-                Codec = string.IsNullOrWhiteSpace(config.RealtimeCodec) ? "h264_nvenc" : config.RealtimeCodec,
+                Codec = resolvedCodec,
                 Cq = Math.Clamp(config.DefaultCq + 2, 14, 34),
                 Preset = "p2",
                 AudioPolicy = string.IsNullOrWhiteSpace(request.AudioPolicy) ? "copy" : request.AudioPolicy,
@@ -236,25 +417,51 @@ public sealed class RealtimeSessionManager
                 UserId = userId,
                 ModelId = info.ModelId,
                 ModelExplanation = explanation,
+                Codec = resolvedCodec,
+                Precision = resolvedPrecision,
                 OutputWidth = info.OutputWidth,
                 OutputHeight = info.OutputHeight,
-                StartSeconds = info.StartSeconds
+                StartSeconds = info.StartSeconds,
+                StreamToken = GenerateStreamToken()
             };
 
             _sessions[record.SessionId] = record;
             _logger.LogInformation(
-                "Started real-time AI upscale session {SessionId} for item {ItemId} ({W}x{H}, model={Model})",
+                "Started real-time AI upscale session {SessionId} for item {ItemId} ({W}x{H}, model={Model}, codec={Codec})",
                 record.SessionId,
                 itemId,
                 record.OutputWidth,
                 record.OutputHeight,
-                record.ModelId);
+                record.ModelId,
+                record.Codec);
             return record;
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    public async Task<int> StopSessionsForItemAsync(
+        Guid itemId,
+        Guid? userId = null,
+        CancellationToken cancellationToken = default)
+    {
+        List<string> matchingIds = _sessions.Values
+            .Where(s => s.ItemId == itemId && (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value || s.UserId == Guid.Empty))
+            .Select(s => s.SessionId)
+            .ToList();
+
+        int stopped = 0;
+        foreach (string sid in matchingIds)
+        {
+            if (await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false))
+            {
+                stopped++;
+            }
+        }
+
+        return stopped;
     }
 
     public async Task<RealtimeSessionRecord?> SeekSessionAsync(
@@ -312,13 +519,39 @@ public sealed class RealtimeSessionManager
             return null;
         }
 
-        if (_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? record))
+        RealtimeSessionRecord? record = null;
+        if (_sessions.TryGetValue(sessionId, out record))
         {
             record.LastAccessUtc = DateTime.UtcNow;
         }
 
-        return await _worker
+        WorkerStreamAsset? asset = await _worker
             .GetRealtimeStreamAssetAsync(sessionId, filename, cancellationToken)
             .ConfigureAwait(false);
+
+        if (asset is not null &&
+            record is not null &&
+            !string.IsNullOrEmpty(record.StreamToken) &&
+            filename.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
+        {
+            string rawPlaylist = Encoding.UTF8.GetString(asset.Content);
+            string rewritten = RewriteHlsPlaylistWithToken(rawPlaylist, record.StreamToken);
+            return new WorkerStreamAsset
+            {
+                Content = Encoding.UTF8.GetBytes(rewritten),
+                ContentType = asset.ContentType
+            };
+        }
+
+        return asset;
+    }
+
+    private static string GenerateStreamToken()
+    {
+        byte[] bytes = RandomNumberGenerator.GetBytes(24);
+        return Convert.ToBase64String(bytes)
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
     }
 }
