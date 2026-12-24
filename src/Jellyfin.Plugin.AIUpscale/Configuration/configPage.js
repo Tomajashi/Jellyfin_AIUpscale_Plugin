@@ -24,6 +24,7 @@ export default function (view) {
       view.querySelector('#DefaultCodec').value = config.DefaultCodec || 'hevc_nvenc';
       view.querySelector('#DefaultCq').value = config.DefaultCq || 20;
       view.querySelector('#Precision').value = config.Precision || 'auto';
+      view.querySelector('#RealtimeGpuIndex').value = config.RealtimeGpuIndex ?? -1;
       view.querySelector('#AllowCpuEncodeFallback').checked = config.AllowCpuEncodeFallback !== false;
       view.querySelector('#OutputMode').value = config.OutputMode || 'AlongsideAsVersion';
       view.querySelector('#OutputFolder').value = config.OutputFolder || '';
@@ -241,6 +242,8 @@ export default function (view) {
       config.DefaultCodec = view.querySelector('#DefaultCodec').value;
       config.DefaultCq = parseInt(view.querySelector('#DefaultCq').value, 10) || 20;
       config.Precision = view.querySelector('#Precision').value;
+      const rtGpu = parseInt(view.querySelector('#RealtimeGpuIndex').value, 10);
+      config.RealtimeGpuIndex = Number.isNaN(rtGpu) ? -1 : rtGpu;
       config.AllowCpuEncodeFallback = view.querySelector('#AllowCpuEncodeFallback').checked;
       config.OutputMode = view.querySelector('#OutputMode').value;
       config.OutputFolder = view.querySelector('#OutputFolder').value.trim();

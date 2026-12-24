@@ -9,6 +9,7 @@ import json
 import platform
 import secrets
 import shutil
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,8 @@ from aiupscale_worker.gpu.benchmark import (
 )
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.gpu.nvml_monitor import detect_gpus
+from aiupscale_worker.gpu.scheduler import MultiGpuScheduler
+from aiupscale_worker.logging_config import configure_logging
 from aiupscale_worker.models.downloader import ChecksumMismatchError, download_model
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
@@ -93,16 +96,11 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     """Build and configure the FastAPI worker application."""
     resolved = settings or get_settings()
 
-    app = FastAPI(
-        title="Jellyfin AI Upscale Worker",
-        version=__version__,
-        description="Dockerized NVIDIA GPU TensorRT/PyTorch upscaling worker.",
-    )
-    app.state.settings = resolved
     registry = ModelRegistry(resolved.data_dir)
     engine_cache = EngineCache(resolved.data_dir)
     benchmark_store = BenchmarkStore(resolved.data_dir / "benchmarks.json")
     event_bus = EventBus()
+    gpu_scheduler = MultiGpuScheduler(realtime_gpu_index=resolved.realtime_gpu_index)
     batch_manager = BatchJobManager(
         cache_dir=resolved.cache_dir,
         registry=registry,
@@ -121,10 +119,26 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         ffmpeg_path=resolved.ffmpeg_path,
         ffprobe_path=resolved.ffprobe_path,
     )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            session_manager.shutdown()
+
+    app = FastAPI(
+        title="Jellyfin AI Upscale Worker",
+        version=__version__,
+        description="Dockerized NVIDIA GPU TensorRT/PyTorch upscaling worker.",
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved
     app.state.registry = registry
     app.state.engine_cache = engine_cache
     app.state.benchmark_store = benchmark_store
     app.state.event_bus = event_bus
+    app.state.gpu_scheduler = gpu_scheduler
     app.state.batch_manager = batch_manager
     app.state.session_manager = session_manager
 
@@ -157,6 +171,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             "tensorrt_version": get_tensorrt_version(),
             "gpus": [g.model_dump() for g in gpus],
             "warnings": warnings,
+            "scheduler": gpu_scheduler.snapshot(),
         }
 
     @app.get("/models", dependencies=[Depends(verify_api_key)])
@@ -498,6 +513,7 @@ def cli(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     settings = get_settings()
+    configure_logging(level=settings.log_level, json_format=(settings.log_format == "json"))
 
     if args.command in (None, "serve"):
         host = getattr(args, "host", None) or settings.host

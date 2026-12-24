@@ -264,11 +264,14 @@ class TensorRTBackend(UpscaleBackend):
         in_h, in_w = frame_rgb.shape[:2]
         out_h, out_w = in_h * self._scale, in_w * self._scale
 
-        input_tensor = (
+        host_tensor = (
             torch.from_numpy(np.ascontiguousarray(frame_rgb))
             .permute(2, 0, 1)
             .unsqueeze(0)
-            .to(device=device, dtype=torch.float32, non_blocking=True)
+            .pin_memory()
+        )
+        input_tensor = (
+            host_tensor.to(device=device, dtype=torch.float32, non_blocking=True)
             .div_(255.0)
             .contiguous()
         )
