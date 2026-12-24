@@ -1,0 +1,294 @@
+using System.Text.Json.Serialization;
+
+namespace Jellyfin.Plugin.AIUpscale.Worker;
+
+public sealed class WorkerHealthResponse
+{
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = string.Empty;
+
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = string.Empty;
+
+    [JsonPropertyName("runtime_tier")]
+    public string RuntimeTier { get; set; } = string.Empty;
+
+    [JsonPropertyName("port")]
+    public int Port { get; set; }
+
+    [JsonPropertyName("python")]
+    public string Python { get; set; } = string.Empty;
+
+    [JsonPropertyName("tensorrt_version")]
+    public string? TensorRtVersion { get; set; }
+
+    [JsonPropertyName("ffmpeg_available")]
+    public bool FfmpegAvailable { get; set; }
+
+    [JsonPropertyName("ffprobe_available")]
+    public bool FfprobeAvailable { get; set; }
+}
+
+public sealed class WorkerGpuCapabilities
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("uuid")]
+    public string Uuid { get; set; } = string.Empty;
+
+    [JsonPropertyName("compute_major")]
+    public int ComputeMajor { get; set; }
+
+    [JsonPropertyName("compute_minor")]
+    public int ComputeMinor { get; set; }
+
+    [JsonPropertyName("architecture")]
+    public string Architecture { get; set; } = string.Empty;
+
+    [JsonPropertyName("required_runtime_tier")]
+    public string RequiredRuntimeTier { get; set; } = string.Empty;
+
+    [JsonPropertyName("tier_compatible")]
+    public bool TierCompatible { get; set; }
+
+    [JsonPropertyName("tier_warning")]
+    public string? TierWarning { get; set; }
+
+    [JsonPropertyName("total_vram_mb")]
+    public int TotalVramMb { get; set; }
+
+    [JsonPropertyName("free_vram_mb")]
+    public int FreeVramMb { get; set; }
+
+    [JsonPropertyName("recommended_precision")]
+    public string RecommendedPrecision { get; set; } = "fp16";
+
+    [JsonPropertyName("nvenc_codecs")]
+    public List<string> NvencCodecs { get; set; } = [];
+
+    [JsonPropertyName("nvenc_session_limit")]
+    public int? NvencSessionLimit { get; set; }
+
+    [JsonPropertyName("utilization_gpu")]
+    public int UtilizationGpu { get; set; }
+
+    [JsonPropertyName("temperature_c")]
+    public int? TemperatureC { get; set; }
+}
+
+public sealed class WorkerGpuStatusResponse
+{
+    [JsonPropertyName("runtime_tier")]
+    public string RuntimeTier { get; set; } = string.Empty;
+
+    [JsonPropertyName("tensorrt_version")]
+    public string? TensorRtVersion { get; set; }
+
+    [JsonPropertyName("gpus")]
+    public List<WorkerGpuCapabilities> Gpus { get; set; } = [];
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = [];
+}
+
+public sealed class WorkerModelSpec
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("architecture")]
+    public string Architecture { get; set; } = string.Empty;
+
+    [JsonPropertyName("scale")]
+    public int Scale { get; set; } = 2;
+
+    [JsonPropertyName("content_type")]
+    public string ContentType { get; set; } = "general";
+
+    [JsonPropertyName("speed_tier")]
+    public string SpeedTier { get; set; } = "quality";
+
+    [JsonPropertyName("degradation_tags")]
+    public List<string> DegradationTags { get; set; } = [];
+
+    [JsonPropertyName("license")]
+    public string License { get; set; } = string.Empty;
+
+    [JsonPropertyName("non_commercial")]
+    public bool NonCommercial { get; set; }
+
+    [JsonPropertyName("builtin")]
+    public bool Builtin { get; set; }
+
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = string.Empty;
+}
+
+public sealed class WorkerModelStatus
+{
+    [JsonPropertyName("spec")]
+    public WorkerModelSpec Spec { get; set; } = new();
+
+    [JsonPropertyName("installed")]
+    public bool Installed { get; set; }
+
+    [JsonPropertyName("local_path")]
+    public string? LocalPath { get; set; }
+
+    [JsonPropertyName("engine_ready")]
+    public bool EngineReady { get; set; }
+
+    [JsonPropertyName("engine_path")]
+    public string? EnginePath { get; set; }
+}
+
+public sealed class WorkerModelListResponse
+{
+    [JsonPropertyName("models")]
+    public List<WorkerModelStatus> Models { get; set; } = [];
+}
+
+public sealed class WorkerBenchmarkResult
+{
+    [JsonPropertyName("model_id")]
+    public string ModelId { get; set; } = string.Empty;
+
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = string.Empty;
+
+    [JsonPropertyName("precision")]
+    public string Precision { get; set; } = string.Empty;
+
+    [JsonPropertyName("gpu_uuid")]
+    public string GpuUuid { get; set; } = string.Empty;
+
+    [JsonPropertyName("gpu_name")]
+    public string GpuName { get; set; } = string.Empty;
+
+    [JsonPropertyName("input_label")]
+    public string InputLabel { get; set; } = string.Empty;
+
+    [JsonPropertyName("fps")]
+    public double Fps { get; set; }
+
+    [JsonPropertyName("ms_per_frame")]
+    public double MsPerFrame { get; set; }
+
+    [JsonPropertyName("realtime_24fps")]
+    public bool Realtime24Fps { get; set; }
+
+    [JsonPropertyName("realtime_30fps")]
+    public bool Realtime30Fps { get; set; }
+
+    [JsonPropertyName("realtime_60fps")]
+    public bool Realtime60Fps { get; set; }
+}
+
+public sealed class WorkerBenchmarkListResponse
+{
+    [JsonPropertyName("benchmarks")]
+    public List<WorkerBenchmarkResult> Benchmarks { get; set; } = [];
+}
+
+public sealed class WorkerJobSettings
+{
+    [JsonPropertyName("model_id")]
+    public string ModelId { get; set; } = "lanczos_2x";
+
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = "auto";
+
+    [JsonPropertyName("precision")]
+    public string Precision { get; set; } = "auto";
+
+    [JsonPropertyName("target_height")]
+    public int TargetHeight { get; set; } = 1080;
+
+    [JsonPropertyName("target_width")]
+    public int? TargetWidth { get; set; }
+
+    [JsonPropertyName("codec")]
+    public string Codec { get; set; } = "hevc_nvenc";
+
+    [JsonPropertyName("cq")]
+    public int Cq { get; set; } = 20;
+
+    [JsonPropertyName("preset")]
+    public string Preset { get; set; } = "p4";
+
+    [JsonPropertyName("chunk_seconds")]
+    public int ChunkSeconds { get; set; } = 45;
+
+    [JsonPropertyName("allow_cpu_fallback")]
+    public bool AllowCpuFallback { get; set; } = true;
+
+    [JsonPropertyName("gpu_index")]
+    public int GpuIndex { get; set; }
+}
+
+public sealed class WorkerCreateJobRequest
+{
+    [JsonPropertyName("job_id")]
+    public string JobId { get; set; } = string.Empty;
+
+    [JsonPropertyName("source_path")]
+    public string SourcePath { get; set; } = string.Empty;
+
+    [JsonPropertyName("output_path")]
+    public string OutputPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("settings")]
+    public WorkerJobSettings Settings { get; set; } = new();
+
+    [JsonPropertyName("auto_start")]
+    public bool AutoStart { get; set; } = true;
+}
+
+public sealed class WorkerChunkSpec
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = "pending";
+}
+
+public sealed class WorkerJobManifest
+{
+    [JsonPropertyName("job_id")]
+    public string JobId { get; set; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = "queued";
+
+    [JsonPropertyName("output_path")]
+    public string OutputPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("progress_percent")]
+    public double ProgressPercent { get; set; }
+
+    [JsonPropertyName("avg_fps")]
+    public double AvgFps { get; set; }
+
+    [JsonPropertyName("eta_seconds")]
+    public double? EtaSeconds { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    [JsonPropertyName("chunks")]
+    public List<WorkerChunkSpec> Chunks { get; set; } = [];
+}
+
+public sealed class WorkerJobListResponse
+{
+    [JsonPropertyName("jobs")]
+    public List<WorkerJobManifest> Jobs { get; set; } = [];
+}
