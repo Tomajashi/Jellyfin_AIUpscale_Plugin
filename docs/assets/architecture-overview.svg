@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="Jellyfin AI Upscale Architecture Diagram (AI-generated diagram)">
+  <defs>
+    <linearGradient id="archBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="500" rx="16" fill="url(#archBg)" stroke="#334155" stroke-width="1.5"/>
+
+  <text x="34" y="42" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="800">System Architecture — Jellyfin 12.4 Plugin &amp; Docker NVIDIA GPU Worker</text>
+  <rect x="1020" y="20" width="152" height="24" rx="12" fill="#1e293b" stroke="#475569"/>
+  <text x="1096" y="36" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="600" text-anchor="middle">AI-generated diagram</text>
+
+  <!-- Column 1: Jellyfin Clients -->
+  <rect x="34" y="76" width="246" height="310" rx="12" fill="#131c31" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="157" y="106" fill="#93c5fd" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" text-anchor="middle">Jellyfin Clients</text>
+
+  <rect x="52" y="126" width="210" height="104" rx="8" fill="#1e293b" stroke="#60a5fa"/>
+  <text x="157" y="150" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="13.5" font-weight="700" text-anchor="middle">Web / Jellyfin Media Player</text>
+  <text x="157" y="172" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" text-anchor="middle">One-click OSD "AI Upscale"</text>
+  <text x="157" y="191" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" text-anchor="middle">"AI Upscale..." item modal</text>
+  <text x="157" y="210" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" text-anchor="middle">Live Queue &amp; AI badges</text>
+
+  <rect x="52" y="248" width="210" height="114" rx="8" fill="#1e293b" stroke="#475569"/>
+  <text x="157" y="274" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="13.5" font-weight="700" text-anchor="middle">Android / TV / All Clients</text>
+  <text x="157" y="296" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="12" text-anchor="middle">Native Version Picker:</text>
+  <text x="157" y="317" fill="#a5b4fc" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="middle">- AI Upscale (Real-time)</text>
+  <text x="157" y="338" fill="#86efac" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="600" text-anchor="middle">- Original vs. AI 1080p/4K</text>
+
+  <!-- Column 2: Jellyfin 12.4 Server + Plugin -->
+  <rect x="336" y="76" width="330" height="310" rx="12" fill="#191632" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="501" y="106" fill="#c4b5fd" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" text-anchor="middle">Jellyfin 12.4 Server (.NET 10 Plugin)</text>
+
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="12.5">
+    <rect x="356" y="124" width="290" height="44" rx="7" fill="#231f42" stroke="#7c3aed"/>
+    <text x="501" y="144" fill="#f8fafc" font-weight="700" text-anchor="middle">REST API &amp; HLS Stream Proxy</text>
+    <text x="501" y="160" fill="#cbd5e1" font-size="11.5" text-anchor="middle">/AIUpscale/* (MediaBrowser Token Auth)</text>
+
+    <rect x="356" y="180" width="290" height="44" rx="7" fill="#231f42" stroke="#6d28d9"/>
+    <text x="501" y="200" fill="#f8fafc" font-weight="700" text-anchor="middle">Content Classifier &amp; Recommender</text>
+    <text x="501" y="216" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Genres, AniDB/MAL, Studios, Bitrate, FPS</text>
+
+    <rect x="356" y="236" width="290" height="44" rx="7" fill="#231f42" stroke="#6d28d9"/>
+    <text x="501" y="256" fill="#f8fafc" font-weight="700" text-anchor="middle">SQLite JobStore &amp; Queue Tasks</text>
+    <text x="501" y="272" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Auto-resume on restart &amp; Library refresh</text>
+
+    <rect x="356" y="292" width="290" height="74" rx="7" fill="#231f42" stroke="#6d28d9"/>
+    <text x="501" y="314" fill="#f8fafc" font-weight="700" text-anchor="middle">IMediaSourceProvider + Web Injector</text>
+    <text x="501" y="334" fill="#cbd5e1" font-size="11.5" text-anchor="middle">External subtitle passthrough</text>
+    <text x="501" y="352" fill="#cbd5e1" font-size="11.5" text-anchor="middle">File Transformation / JS Injector hook</text>
+  </g>
+
+  <!-- Column 3: Docker NVIDIA GPU Worker -->
+  <rect x="756" y="76" width="410" height="310" rx="12" fill="#10231b" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="961" y="106" fill="#86efac" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700" text-anchor="middle">Docker: aiupscale-worker (NVIDIA GPU)</text>
+
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="12.5">
+    <rect x="776" y="124" width="370" height="46" rx="7" fill="#163024" stroke="#22c55e"/>
+    <text x="961" y="144" fill="#f8fafc" font-weight="700" text-anchor="middle">FastAPI + WebSocket Server (Port 7865)</text>
+    <text x="961" y="160" fill="#bbf7d0" font-size="11.5" text-anchor="middle">X-API-Key Auth · Configurable 1000-7999</text>
+
+    <rect x="776" y="182" width="178" height="74" rx="7" fill="#163024" stroke="#16a34a"/>
+    <text x="865" y="204" fill="#f8fafc" font-weight="700" text-anchor="middle">Real-Time HLS</text>
+    <text x="865" y="224" fill="#cbd5e1" font-size="11.5" text-anchor="middle">fMP4 + Seek + Reaper</text>
+    <text x="865" y="242" fill="#86efac" font-size="11.5" text-anchor="middle">Priority over batch</text>
+
+    <rect x="968" y="182" width="178" height="74" rx="7" fill="#163024" stroke="#16a34a"/>
+    <text x="1057" y="204" fill="#f8fafc" font-weight="700" text-anchor="middle">Batch Chunk Runner</text>
+    <text x="1057" y="224" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Keyframe chunks</text>
+    <text x="1057" y="242" fill="#86efac" font-size="11.5" text-anchor="middle">fsync manifest + mux</text>
+
+    <rect x="776" y="268" width="370" height="98" rx="7" fill="#0f241b" stroke="#4ade80"/>
+    <text x="961" y="290" fill="#f8fafc" font-weight="700" text-anchor="middle">TensorRT 10.x (:latest) &amp; 8.6 (:legacy) + PyTorch</text>
+    <text x="961" y="311" fill="#cbd5e1" font-size="11.5" text-anchor="middle">Spandrel loader · ONNX -> Cached TRT Engines · Tiling</text>
+    <text x="961" y="330" fill="#cbd5e1" font-size="11.5" text-anchor="middle">FFmpeg NVDEC -> GPU Infer -> NVENC (CPU fallback on H100)</text>
+    <text x="961" y="350" fill="#86efac" font-size="11.5" text-anchor="middle">Multi-GPU VRAM &amp; NVENC Session Scheduler</text>
+  </g>
+
+  <!-- Shared Volumes Bottom Bar -->
+  <rect x="336" y="416" width="830" height="60" rx="10" fill="#172033" stroke="#64748b" stroke-width="1.3"/>
+  <text x="530" y="443" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="13.5" font-weight="700" text-anchor="middle">Shared Volume: /media (Identical Paths)</text>
+  <text x="530" y="462" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" text-anchor="middle">Original video + Movie - AI 1080p.mkv versions</text>
+  <line x1="752" y1="426" x2="752" y2="466" stroke="#475569" stroke-width="1"/>
+  <text x="960" y="443" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="13.5" font-weight="700" text-anchor="middle">Persistent Volumes: /aiupscale-cache &amp; /data</text>
+  <text x="960" y="462" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" text-anchor="middle">Crash-safe chunk manifests · Models · TRT Engines</text>
+
+  <!-- Connecting Arrows -->
+  <line x1="280" y1="215" x2="332" y2="215" stroke="#60a5fa" stroke-width="2.5" marker-end="url(#arrowBlue)" marker-start="url(#arrowBlue)"/>
+  <line x1="668" y1="215" x2="752" y2="215" stroke="#4ade80" stroke-width="2.8" marker-end="url(#arrowGreen)" marker-start="url(#arrowGreen)"/>
+  <rect x="676" y="182" width="68" height="24" rx="6" fill="#052e16" stroke="#22c55e"/>
+  <text x="710" y="198" fill="#86efac" font-family="Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle">:7865</text>
+
+  <line x1="501" y1="386" x2="501" y2="412" stroke="#c084fc" stroke-width="2" marker-end="url(#arrowPurple)"/>
+  <line x1="961" y1="386" x2="961" y2="412" stroke="#4ade80" stroke-width="2" marker-end="url(#arrowGreen)"/>
+</svg>
