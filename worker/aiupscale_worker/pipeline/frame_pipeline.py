@@ -15,12 +15,14 @@ import numpy as np
 from aiupscale_worker.backends.base import UpscaleBackend
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.pipeline.decoder import (
+    DeinterlaceMode,
     VideoMetadata,
+    adjust_fps_for_deinterlace,
     iter_decoded_frames_with_nvdec_fallback,
     probe_video,
     resolve_color_metadata,
 )
-from aiupscale_worker.pipeline.encoder import FrameEncoder, build_encoder_command
+from aiupscale_worker.pipeline.encoder import BitDepthMode, FrameEncoder, build_encoder_command
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
 
 ProgressCallback = Callable[[int, int | None, float], None]
@@ -67,6 +69,8 @@ def run_video_pipeline(
     cancel_event: threading.Event | None = None,
     on_progress: ProgressCallback | None = None,
     extra_output_args: list[str] | None = None,
+    deinterlace: DeinterlaceMode = "auto",
+    bit_depth: BitDepthMode = "auto",
 ) -> PipelineResult:
     """Decode, upscale, resize, and encode a video or time-bounded segment."""
     meta = metadata or probe_video(input_path, ffprobe_path=ffprobe_path)
@@ -80,12 +84,13 @@ def run_video_pipeline(
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     color_space, color_primaries, color_transfer = resolve_color_metadata(meta)
+    effective_fps_rational = adjust_fps_for_deinterlace(meta.fps_rational, deinterlace == "ivtc")
 
     enc_cmd = build_encoder_command(
         out_path,
         width=out_w,
         height=out_h,
-        fps_rational=meta.fps_rational,
+        fps_rational=effective_fps_rational,
         codec=codec,
         cq=cq,
         preset=preset,
@@ -96,6 +101,9 @@ def run_video_pipeline(
         color_space=color_space,
         color_primaries=color_primaries,
         color_transfer=color_transfer,
+        bit_depth=bit_depth,
+        source_bit_depth=meta.bit_depth,
+        hdr10=meta.hdr10,
     )
 
     decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(2, queue_size))
@@ -135,6 +143,9 @@ def run_video_pipeline(
                 color_space=color_space,
                 is_vfr=meta.is_vfr,
                 fps_rational=meta.fps_rational,
+                deinterlace=deinterlace,
+                is_interlaced=meta.is_interlaced,
+                high_bit_depth=meta.bit_depth >= 10,
                 stop_event=stop_flag,
             ):
                 if stop_flag.is_set():

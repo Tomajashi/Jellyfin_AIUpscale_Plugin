@@ -120,6 +120,11 @@ class WorkerSettings(BaseSettings):
         le=3600.0,
         description="Prune .m4s segments older than N seconds behind playback (0 disables).",
     )
+    min_free_gb: float = Field(
+        default=20.0,
+        ge=0.0,
+        description="Minimum free disk space in GB required on cache_dir and output folder.",
+    )
 
     @field_validator("port")
     @classmethod

@@ -29,6 +29,8 @@ public sealed class StartRealtimeUpscaleRequest
 
     public string? Precision { get; set; }
 
+    public string? Deinterlace { get; set; }
+
     public string? AudioPolicy { get; set; }
 
     public string? MediaSourceId { get; set; }
@@ -449,6 +451,9 @@ public sealed class RealtimeSessionManager
             string resolvedPrecision = !string.IsNullOrWhiteSpace(request.Precision)
                 ? request.Precision.Trim()
                 : config.Precision;
+            string resolvedDeinterlace = !string.IsNullOrWhiteSpace(request.Deinterlace)
+                ? request.Deinterlace.Trim()
+                : (string.IsNullOrWhiteSpace(config.DeinterlaceMode) ? "auto" : config.DeinterlaceMode.Trim());
 
             var workerReq = new WorkerStartSessionRequest
             {
@@ -466,7 +471,8 @@ public sealed class RealtimeSessionManager
                 AudioStreamIndex = request.AudioStreamOrdinal,
                 BurnSubtitleIndex = request.BurnSubtitleOrdinal,
                 GpuIndex = gpuIndex,
-                AllowCpuFallback = config.AllowCpuEncodeFallback
+                AllowCpuFallback = config.AllowCpuEncodeFallback,
+                Deinterlace = resolvedDeinterlace
             };
 
             WorkerRealtimeSessionInfo info = await _worker

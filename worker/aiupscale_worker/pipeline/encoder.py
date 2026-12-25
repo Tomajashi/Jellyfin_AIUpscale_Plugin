@@ -10,7 +10,10 @@ from typing import Literal
 import numpy as np
 
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
-from aiupscale_worker.pipeline.decoder import swscale_matrix_name
+from aiupscale_worker.pipeline.decoder import Hdr10Metadata, swscale_matrix_name
+
+BitDepthMode = Literal["auto", "8", "10"]
+_TEN_BIT_CODECS: frozenset[str] = frozenset({"hevc_nvenc", "libx265", "av1_nvenc", "libsvtav1"})
 
 AllowedCodec = Literal[
     "h264_nvenc",
@@ -110,6 +113,9 @@ def build_encoder_command(
     color_space: str | None = None,
     color_primaries: str | None = None,
     color_transfer: str | None = None,
+    bit_depth: BitDepthMode = "auto",
+    source_bit_depth: int = 8,
+    hdr10: Hdr10Metadata | None = None,
 ) -> list[str]:
     """Build FFmpeg command accepting raw RGB24 frames on stdin and writing video."""
     resolved_codec, is_nvenc = resolve_encoder_codec(
@@ -124,6 +130,15 @@ def build_encoder_command(
             f"Allowed presets: {', '.join(sorted(ALLOWED_PRESETS))}."
         )
     preset = normalized_preset
+
+    want_10bit = bit_depth == "10" or (
+        bit_depth == "auto" and (source_bit_depth >= 10 or hdr10 is not None)
+    )
+    use_10bit = want_10bit and resolved_codec in _TEN_BIT_CODECS
+    if hdr10 is not None:
+        color_space = color_space or "bt2020nc"
+        color_primaries = color_primaries or "bt2020"
+        color_transfer = color_transfer or "smpte2084"
 
     cmd = [
         ffmpeg_path,
@@ -147,7 +162,12 @@ def build_encoder_command(
     if matrix is not None:
         cmd.extend(["-vf", f"scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"])
 
-    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", "yuv420p"])
+    out_pix_fmt = (
+        ("p010le" if is_nvenc else "yuv420p10le") if use_10bit else "yuv420p"
+    )
+    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", out_pix_fmt])
+    if use_10bit and resolved_codec in ("hevc_nvenc", "libx265"):
+        cmd.extend(["-profile:v", "main10"])
     if color_space:
         cmd.extend(["-colorspace", color_space])
     if color_primaries:
@@ -171,6 +191,13 @@ def build_encoder_command(
             "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"
         ) else "medium"
         cmd.extend(["-preset", cpu_preset, "-crf", str(cq)])
+        if resolved_codec == "libx265" and hdr10 is not None:
+            x265_parts = ["hdr-opt=1", "repeat-headers=1"]
+            if hdr10.mastering_display:
+                x265_parts.append(f"master-display={hdr10.mastering_display}")
+            if hdr10.max_cll is not None and hdr10.max_fall is not None:
+                x265_parts.append(f"max-cll={hdr10.max_cll},{hdr10.max_fall}")
+            cmd.extend(["-x265-params", ":".join(x265_parts)])
     elif resolved_codec == "libsvtav1":
         cmd.extend(["-crf", str(cq), "-preset", "6"])
 

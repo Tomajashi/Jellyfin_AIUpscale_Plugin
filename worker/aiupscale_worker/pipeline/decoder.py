@@ -8,11 +8,15 @@ import subprocess
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+DeinterlaceMode = Literal["auto", "off", "bwdif", "ivtc"]
+_INTERLACED_FIELD_ORDERS: frozenset[str] = frozenset({"tt", "bb", "tb", "bt"})
 
 _VALID_COLOR_SPACES: frozenset[str] = frozenset(
     {"bt709", "smpte170m", "bt470bg", "bt2020nc", "bt2020c", "fcc", "smpte240m"}
@@ -76,6 +80,96 @@ def resolve_color_metadata(meta: VideoMetadata) -> tuple[str, str, str]:
     return cs, cp, trc
 
 
+class Hdr10Metadata(BaseModel):
+    """HDR10 static mastering display and content light level metadata from ffprobe."""
+
+    mastering_display: str | None = None
+    max_cll: int | None = None
+    max_fall: int | None = None
+
+
+def _ratio_to_int(raw: object, scale: int) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        if "/" in text:
+            num_s, den_s = text.split("/", maxsplit=1)
+            den = float(den_s)
+            if den == 0:
+                return None
+            return int(round((float(num_s) / den) * scale))
+        return int(round(float(text) * scale))
+    except ValueError:
+        return None
+
+
+def _extract_hdr10_metadata(side_data_list: list[dict[str, object]]) -> Hdr10Metadata | None:
+    mastering: str | None = None
+    max_cll: int | None = None
+    max_fall: int | None = None
+
+    for item in side_data_list:
+        sd_type = str(item.get("side_data_type") or "").lower()
+        if "mastering display" in sd_type:
+            gx = _ratio_to_int(item.get("green_x"), 50000)
+            gy = _ratio_to_int(item.get("green_y"), 50000)
+            bx = _ratio_to_int(item.get("blue_x"), 50000)
+            by = _ratio_to_int(item.get("blue_y"), 50000)
+            rx = _ratio_to_int(item.get("red_x"), 50000)
+            ry = _ratio_to_int(item.get("red_y"), 50000)
+            wx = _ratio_to_int(item.get("white_point_x"), 50000)
+            wy = _ratio_to_int(item.get("white_point_y"), 50000)
+            lmax = _ratio_to_int(item.get("max_luminance"), 10000)
+            lmin = _ratio_to_int(item.get("min_luminance"), 10000)
+            vals = (gx, gy, bx, by, rx, ry, wx, wy, lmax, lmin)
+            if all(v is not None for v in vals):
+                mastering = (
+                    f"G({gx},{gy})B({bx},{by})R({rx},{ry})WP({wx},{wy})L({lmax},{lmin})"
+                )
+        elif "content light level" in sd_type:
+            raw_cll = item.get("max_content")
+            raw_fall = item.get("max_average")
+            if raw_cll is not None and str(raw_cll).isdigit():
+                max_cll = int(str(raw_cll))
+            if raw_fall is not None and str(raw_fall).isdigit():
+                max_fall = int(str(raw_fall))
+
+    if mastering is None and max_cll is None and max_fall is None:
+        return None
+    return Hdr10Metadata(mastering_display=mastering, max_cll=max_cll, max_fall=max_fall)
+
+
+def resolve_deinterlace_filter(
+    mode: DeinterlaceMode,
+    *,
+    is_interlaced: bool,
+    use_hwaccel_cuda: bool = False,
+) -> tuple[str | None, bool, bool]:
+    """Return (vf_filter, is_ivtc, uses_cuda_filter) for the requested deinterlace mode."""
+    if mode == "off":
+        return None, False, False
+    if mode == "ivtc":
+        return "fieldmatch,bwdif=deint=interlaced,decimate", True, False
+    if mode == "bwdif" or (mode == "auto" and is_interlaced):
+        if use_hwaccel_cuda:
+            return "yadif_cuda=mode=send_frame,hwdownload,format=nv12", False, True
+        return "bwdif=mode=send_frame", False, False
+    return None, False, False
+
+
+def adjust_fps_for_deinterlace(fps_rational: str, is_ivtc: bool) -> str:
+    """Adjust output frame rate rational when inverse telecine (IVTC 3:2 pulldown) is applied."""
+    if not is_ivtc:
+        return fps_rational
+    fps = _parse_fps_rational(fps_rational)
+    if 28.0 <= fps <= 31.0:
+        return "24000/1001"
+    return fps_rational
+
+
 class VideoMetadata(BaseModel):
     """Probed media stream details returned by ffprobe."""
 
@@ -89,10 +183,14 @@ class VideoMetadata(BaseModel):
     video_codec: str = ""
     pix_fmt: str = ""
     bitrate_bps: int = 0
+    bit_depth: int = 8
+    field_order: str | None = None
+    is_interlaced: bool = False
     color_space: str | None = None
     color_primaries: str | None = None
     color_transfer: str | None = None
     color_range: str | None = None
+    hdr10: Hdr10Metadata | None = None
     is_vfr: bool = False
     audio_codecs: list[str] = Field(default_factory=list)
     audio_channels: list[int] = Field(default_factory=list)
@@ -168,6 +266,24 @@ def probe_video(video_path: Path | str, ffprobe_path: str = "ffprobe") -> VideoM
     raw_range = str(vstream.get("color_range") or "").strip().lower()
     color_range = raw_range if raw_range in ("tv", "pc") else None
 
+    raw_field_order = str(vstream.get("field_order") or "").strip().lower()
+    field_order = raw_field_order if raw_field_order and raw_field_order != "unknown" else None
+    is_interlaced = field_order in _INTERLACED_FIELD_ORDERS
+
+    pix_fmt = str(vstream.get("pix_fmt", ""))
+    raw_bits = str(vstream.get("bits_per_raw_sample") or "")
+    if raw_bits.isdigit() and int(raw_bits) >= 10:
+        bit_depth = int(raw_bits)
+    elif "12" in pix_fmt or "p012" in pix_fmt:
+        bit_depth = 12
+    elif "10" in pix_fmt or "p010" in pix_fmt:
+        bit_depth = 10
+    else:
+        bit_depth = 8
+
+    side_data = vstream.get("side_data_list")
+    hdr10 = _extract_hdr10_metadata(side_data) if isinstance(side_data, list) else None
+
     return VideoMetadata(
         path=str(video_path),
         width=int(vstream["width"]),
@@ -177,12 +293,16 @@ def probe_video(video_path: Path | str, ffprobe_path: str = "ffprobe") -> VideoM
         frame_count=frame_count,
         duration_seconds=duration,
         video_codec=str(vstream.get("codec_name", "")),
-        pix_fmt=str(vstream.get("pix_fmt", "")),
+        pix_fmt=pix_fmt,
         bitrate_bps=int(bitrate_raw) if str(bitrate_raw).isdigit() else 0,
+        bit_depth=bit_depth,
+        field_order=field_order,
+        is_interlaced=is_interlaced,
         color_space=color_space,
         color_primaries=color_primaries,
         color_transfer=color_transfer,
         color_range=color_range,
+        hdr10=hdr10,
         is_vfr=is_vfr,
         audio_codecs=audio_codecs,
         audio_channels=audio_channels,
@@ -224,11 +344,22 @@ def build_decoder_command(
     color_space: str | None = None,
     is_vfr: bool = False,
     fps_rational: str | None = None,
+    deinterlace: DeinterlaceMode = "auto",
+    is_interlaced: bool = False,
+    high_bit_depth: bool = False,
 ) -> list[str]:
-    """Build FFmpeg command streaming raw RGB24 frames to stdout."""
+    """Build FFmpeg command streaming raw RGB24 (or RGB48LE) frames to stdout."""
+    deint_filter, is_ivtc, uses_cuda_filter = resolve_deinterlace_filter(
+        deinterlace,
+        is_interlaced=is_interlaced,
+        use_hwaccel_cuda=use_hwaccel_cuda,
+    )
+
     cmd = [ffmpeg_path, "-hide_banner", "-loglevel", "error"]
     if use_hwaccel_cuda:
         cmd.extend(["-hwaccel", "cuda", "-hwaccel_device", str(gpu_index)])
+        if uses_cuda_filter:
+            cmd.extend(["-hwaccel_output_format", "cuda"])
     if start_seconds is not None and start_seconds > 0:
         cmd.extend(["-ss", f"{start_seconds:.6f}"])
     cmd.extend(["-i", str(video_path)])
@@ -237,21 +368,29 @@ def build_decoder_command(
     if max_frames is not None and max_frames > 0:
         cmd.extend(["-frames:v", str(max_frames)])
 
+    vf_parts: list[str] = []
+    if deint_filter is not None:
+        vf_parts.append(deint_filter)
     matrix = swscale_matrix_name(color_space)
     if matrix is not None:
-        cmd.extend(["-vf", f"scale=in_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"])
+        vf_parts.append(f"scale=in_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int")
+    if vf_parts:
+        cmd.extend(["-vf", ",".join(vf_parts)])
 
     cmd.extend(["-an", "-sn", "-dn"])
-    if is_vfr and fps_rational:
+    if is_ivtc and fps_rational:
+        cmd.extend(["-fps_mode", "cfr", "-r", adjust_fps_for_deinterlace(fps_rational, True)])
+    elif is_vfr and fps_rational:
         cmd.extend(["-fps_mode", "cfr", "-r", fps_rational])
     else:
         cmd.extend(["-fps_mode", "passthrough"])
-    cmd.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+    pix_fmt = "rgb48le" if high_bit_depth else "rgb24"
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
     return cmd
 
 
 class FrameDecoder:
-    """Context-managed FFmpeg subprocess yielding RGB24 frames as HxWx3 uint8 arrays."""
+    """Context-managed FFmpeg subprocess yielding RGB24 (or RGB48LE) frames as HxWx3 arrays."""
 
     def __init__(
         self,
@@ -268,6 +407,9 @@ class FrameDecoder:
         color_space: str | None = None,
         is_vfr: bool = False,
         fps_rational: str | None = None,
+        deinterlace: DeinterlaceMode = "auto",
+        is_interlaced: bool = False,
+        high_bit_depth: bool = False,
     ) -> None:
         self._cmd = build_decoder_command(
             video_path,
@@ -280,10 +422,14 @@ class FrameDecoder:
             color_space=color_space,
             is_vfr=is_vfr,
             fps_rational=fps_rational,
+            deinterlace=deinterlace,
+            is_interlaced=is_interlaced,
+            high_bit_depth=high_bit_depth,
         )
         self._width = width
         self._height = height
-        self._frame_bytes = width * height * 3
+        self._high_bit_depth = high_bit_depth
+        self._frame_bytes = width * height * (6 if high_bit_depth else 3)
         self._proc: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> FrameDecoder:
@@ -303,7 +449,15 @@ class FrameDecoder:
             raw = stream.read(self._frame_bytes)
             if not raw or len(raw) < self._frame_bytes:
                 break
-            yield np.frombuffer(raw, dtype=np.uint8).reshape((self._height, self._width, 3)).copy()
+            if self._high_bit_depth:
+                frame16 = np.frombuffer(raw, dtype="<u2").reshape((self._height, self._width, 3))
+                yield (frame16 >> 8).astype(np.uint8, copy=True)
+            else:
+                yield (
+                    np.frombuffer(raw, dtype=np.uint8)
+                    .reshape((self._height, self._width, 3))
+                    .copy()
+                )
 
     def terminate(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -343,6 +497,9 @@ def iter_decoded_frames_with_nvdec_fallback(
     color_space: str | None = None,
     is_vfr: bool = False,
     fps_rational: str | None = None,
+    deinterlace: DeinterlaceMode = "auto",
+    is_interlaced: bool = False,
+    high_bit_depth: bool = False,
     stop_event: threading.Event | None = None,
 ) -> Iterator[np.ndarray]:
     """Decode RGB24 frames, retrying with software decode if NVDEC fails before frame 1."""
@@ -363,6 +520,9 @@ def iter_decoded_frames_with_nvdec_fallback(
                 color_space=color_space,
                 is_vfr=is_vfr,
                 fps_rational=fps_rational,
+                deinterlace=deinterlace,
+                is_interlaced=is_interlaced,
+                high_bit_depth=high_bit_depth,
             ) as dec:
                 for frame in dec.frames():
                     if stop_event is not None and stop_event.is_set():

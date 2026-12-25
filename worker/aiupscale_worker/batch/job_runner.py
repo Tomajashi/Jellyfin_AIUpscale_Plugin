@@ -55,6 +55,30 @@ def validate_job_id(job_id: str) -> str:
     return job_id
 
 
+def check_disk_space(paths: list[Path], min_free_gb: float) -> tuple[bool, str | None]:
+    """Verify every existing ancestor path has at least min_free_gb of free space."""
+    if min_free_gb <= 0:
+        return True, None
+    min_bytes = int(min_free_gb * (1024**3))
+    checked: set[Path] = set()
+    for path in paths:
+        probe = path
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        if not probe.exists() or probe in checked:
+            continue
+        checked.add(probe)
+        usage = shutil.disk_usage(probe)
+        if usage.free < min_bytes:
+            free_gb = usage.free / (1024**3)
+            return (
+                False,
+                f"Low disk space on '{probe}': {free_gb:.1f} GB free "
+                f"(minimum {min_free_gb:.1f} GB required). Job paused safely.",
+            )
+    return True, None
+
+
 class EventBus:
     """Thread-safe pub/sub fan-out for WebSocket /events subscribers."""
 
@@ -108,6 +132,7 @@ class BatchJobManager:
         event_bus: EventBus | None = None,
         on_chunk_start: ChunkHook | None = None,
         gpu_scheduler: MultiGpuScheduler | None = None,
+        min_free_gb: float = 0.0,
     ) -> None:
         self._cache_dir = cache_dir
         self._registry = registry
@@ -119,6 +144,7 @@ class BatchJobManager:
         self._event_bus = event_bus or EventBus()
         self._on_chunk_start = on_chunk_start
         self._gpu_scheduler = gpu_scheduler
+        self._min_free_gb = max(0.0, min_free_gb)
 
         self._lock = threading.RLock()
         self._manifests: dict[str, JobManifest] = {}
@@ -440,6 +466,19 @@ class BatchJobManager:
         if cancel_flag.is_set():
             return manifest
 
+        # Disk-space circuit breaker before starting a job
+        ok_space, space_warning = check_disk_space(
+            [self._cache_dir, Path(manifest.output_path).parent],
+            self._min_free_gb,
+        )
+        if not ok_space:
+            manifest.state = "paused"
+            manifest.error = space_warning
+            save_manifest_atomic(manifest, mpath)
+            self._emit("disk_space_low", manifest, warning=space_warning)
+            self._emit("job_paused", manifest)
+            return manifest
+
         cleanup_orphan_parts(jdir)
 
         # Validate source file hasn't changed since manifest was created
@@ -533,6 +572,18 @@ class BatchJobManager:
                 if chunk.status == "done" and final_chunk_path.is_file():
                     continue
 
+                ok_space, space_warning = check_disk_space(
+                    [self._cache_dir, Path(manifest.output_path).parent],
+                    self._min_free_gb,
+                )
+                if not ok_space:
+                    manifest.state = "paused"
+                    manifest.error = space_warning
+                    save_manifest_atomic(manifest, mpath)
+                    self._emit("disk_space_low", manifest, warning=space_warning)
+                    self._emit("job_paused", manifest)
+                    return manifest
+
                 assert backend is not None
                 result = self._process_chunk_with_retries(
                     manifest,
@@ -572,7 +623,12 @@ class BatchJobManager:
         save_manifest_atomic(manifest, mpath)
         self._emit("job_muxing", manifest)
 
-        finalize_upscaled_video(manifest, jdir, ffmpeg_path=self._ffmpeg_path)
+        finalize_upscaled_video(
+            manifest,
+            jdir,
+            ffmpeg_path=self._ffmpeg_path,
+            ffprobe_path=self._ffprobe_path,
+        )
 
         manifest.state = "completed"
         manifest.progress_percent = 100.0
@@ -649,6 +705,8 @@ class BatchJobManager:
                     duration_seconds=chunk.duration_seconds if chunk.duration_seconds > 0 else None,
                     cancel_event=chunk_cancel,
                     extra_output_args=["-f", "matroska"],
+                    deinterlace=manifest.settings.deinterlace,
+                    bit_depth=manifest.settings.bit_depth,
                 )
                 chunk_cancel.set()
 

@@ -36,6 +36,16 @@ public sealed class EnqueueJobRequest
     public OutputMode? OutputMode { get; set; }
 
     public int? GpuIndex { get; set; }
+
+    public string? Deinterlace { get; set; }
+
+    public string? BitDepth { get; set; }
+
+    /// <summary>
+    /// When <c>true</c> (default for manual user "Run Now" enqueues), the job dispatches immediately
+    /// even outside <see cref="BatchScheduleWindow"/>. Automated library watch rules set this to <c>false</c>.
+    /// </summary>
+    public bool? BypassScheduleWindow { get; set; }
 }
 
 /// <summary>
@@ -51,6 +61,7 @@ public sealed class JobManager
     private readonly IWorkerClient _worker;
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly Func<Guid, CancellationToken, Task> _refreshItemCallback;
+    private readonly Func<DateTime> _localNowProvider;
     private readonly ILogger<JobManager> _logger;
     private readonly SemaphoreSlim _reconcileLock = new(1, 1);
 
@@ -68,7 +79,8 @@ public sealed class JobManager
             worker,
             () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
             (itemId, ct) => RefreshItemOrParentAsync(libraryManager, fileSystem, itemId, ct),
-            logger)
+            logger,
+            null)
     {
     }
 
@@ -77,12 +89,14 @@ public sealed class JobManager
         IWorkerClient worker,
         Func<PluginConfiguration> configProvider,
         Func<Guid, CancellationToken, Task> refreshItemCallback,
-        ILogger<JobManager> logger)
+        ILogger<JobManager> logger,
+        Func<DateTime>? localNowProvider = null)
     {
         _store = store;
         _worker = worker;
         _configProvider = configProvider;
         _refreshItemCallback = refreshItemCallback;
+        _localNowProvider = localNowProvider ?? (() => DateTime.Now);
         _logger = logger;
     }
 
@@ -128,6 +142,13 @@ public sealed class JobManager
         string codec = string.IsNullOrWhiteSpace(request.Codec) ? config.DefaultCodec : request.Codec.Trim();
         string modelId = ResolveModelId(request.ModelId, config);
         int gpuIndex = request.GpuIndex ?? (config.GpuIndices.Length > 0 ? config.GpuIndices[0] : 0);
+        OutputMode effectiveOutputMode = request.OutputMode ?? config.OutputMode;
+        string deinterlace = string.IsNullOrWhiteSpace(request.Deinterlace)
+            ? (string.IsNullOrWhiteSpace(config.DeinterlaceMode) ? "auto" : config.DeinterlaceMode.Trim())
+            : request.Deinterlace.Trim();
+        string bitDepth = string.IsNullOrWhiteSpace(request.BitDepth)
+            ? (string.IsNullOrWhiteSpace(config.OutputBitDepth) ? "auto" : config.OutputBitDepth.Trim())
+            : request.BitDepth.Trim();
 
         string outputPath = OutputPathResolver.Resolve(
             sourcePath,
@@ -136,7 +157,7 @@ public sealed class JobManager
             targetWidth: request.TargetWidth,
             modelId: modelId,
             codec: codec,
-            overrideMode: request.OutputMode);
+            overrideMode: effectiveOutputMode);
 
         var job = new UpscaleJob
         {
@@ -156,6 +177,10 @@ public sealed class JobManager
             Preset = string.IsNullOrWhiteSpace(request.Preset) ? "p4" : request.Preset.Trim(),
             ChunkSeconds = Math.Clamp(config.ChunkSeconds, 5, 600),
             GpuIndex = gpuIndex,
+            Deinterlace = deinterlace,
+            BitDepth = bitDepth,
+            ReplaceOriginal = effectiveOutputMode == OutputMode.ReplaceOriginalWithTrash,
+            BypassScheduleWindow = request.BypassScheduleWindow ?? true,
             State = UpscaleJobState.Queued
         };
 
@@ -428,13 +453,16 @@ public sealed class JobManager
                 }
             }
 
-            // 2. Dispatch queued/interrupted jobs up to MaxConcurrentJobs.
+            // 2. Dispatch queued/interrupted jobs up to MaxConcurrentJobs, honoring BatchScheduleWindow
+            //    for automated/scheduled jobs while allowing manual "Run Now" (BypassScheduleWindow) overrides.
             PluginConfiguration config = _configProvider();
+            bool withinScheduleWindow = config.BatchScheduleWindow.IsWithinWindow(_localNowProvider());
             int maxConcurrent = Math.Max(1, config.MaxConcurrentJobs);
             int currentlyActive = localJobs.Count(j => j.IsActiveOnWorker);
 
             IEnumerable<UpscaleJob> dispatchCandidates = localJobs
                 .Where(j => j.State is UpscaleJobState.Interrupted or UpscaleJobState.Queued)
+                .Where(j => withinScheduleWindow || j.BypassScheduleWindow)
                 .OrderBy(j => j.State == UpscaleJobState.Interrupted ? 0 : 1)
                 .ThenBy(j => j.CreatedAtUtc);
 
@@ -465,7 +493,14 @@ public sealed class JobManager
                             Preset = job.Preset,
                             ChunkSeconds = job.ChunkSeconds,
                             AllowCpuFallback = config.AllowCpuEncodeFallback,
-                            GpuIndex = job.GpuIndex
+                            GpuIndex = job.GpuIndex,
+                            Deinterlace = string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace,
+                            BitDepth = string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth,
+                            ReplaceOriginal = job.ReplaceOriginal,
+                            TrashFolderName = string.IsNullOrWhiteSpace(config.TrashFolderName)
+                                ? ".aiupscale-trash"
+                                : config.TrashFolderName.Trim(),
+                            TrashRetentionDays = Math.Max(0, config.TrashRetentionDays)
                         }
                     };
 

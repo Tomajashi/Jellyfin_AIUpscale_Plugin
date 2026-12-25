@@ -249,3 +249,199 @@ def test_color_metadata_and_vfr_cfr_flags_in_decoder_and_encoder_commands(tmp_pa
     assert enc_cmd[enc_cmd.index("-colorspace") + 1] == "bt709"
     assert enc_cmd[enc_cmd.index("-color_primaries") + 1] == "bt709"
     assert enc_cmd[enc_cmd.index("-color_trc") + 1] == "bt709"
+
+
+def test_deinterlace_and_ivtc_filter_selection_and_fps_adjustment() -> None:
+    from aiupscale_worker.pipeline.decoder import (
+        adjust_fps_for_deinterlace,
+        build_decoder_command,
+        resolve_deinterlace_filter,
+    )
+
+    assert resolve_deinterlace_filter("auto", is_interlaced=False) == (None, False, False)
+    assert resolve_deinterlace_filter("off", is_interlaced=True) == (None, False, False)
+
+    sw_vf, sw_ivtc, sw_cuda = resolve_deinterlace_filter(
+        "auto", is_interlaced=True, use_hwaccel_cuda=False
+    )
+    assert sw_vf == "bwdif=mode=send_frame"
+    assert sw_ivtc is False and sw_cuda is False
+
+    hw_vf, hw_ivtc, hw_cuda = resolve_deinterlace_filter(
+        "auto", is_interlaced=True, use_hwaccel_cuda=True
+    )
+    assert hw_vf is not None and "yadif_cuda" in hw_vf
+    assert hw_ivtc is False and hw_cuda is True
+
+    ivtc_vf, is_ivtc, ivtc_cuda = resolve_deinterlace_filter(
+        "ivtc", is_interlaced=True, use_hwaccel_cuda=True
+    )
+    assert ivtc_vf is not None and "fieldmatch" in ivtc_vf and "decimate" in ivtc_vf
+    assert is_ivtc is True and ivtc_cuda is False
+
+    assert adjust_fps_for_deinterlace("30000/1001", is_ivtc=True) == "24000/1001"
+    assert adjust_fps_for_deinterlace("30000/1001", is_ivtc=False) == "30000/1001"
+
+    cmd = build_decoder_command("dvd_480i.mkv", deinterlace="ivtc", is_interlaced=True)
+    vf_arg = cmd[cmd.index("-vf") + 1]
+    assert "fieldmatch" in vf_arg and "decimate" in vf_arg
+
+
+def test_ten_bit_encoding_and_hdr10_metadata_passthrough(tmp_path: Path) -> None:
+    from aiupscale_worker.pipeline.decoder import (
+        _extract_hdr10_metadata,
+        build_decoder_command,
+    )
+    from aiupscale_worker.pipeline.encoder import build_encoder_command
+
+    hdr10 = _extract_hdr10_metadata(
+        [
+            {
+                "side_data_type": "Mastering display metadata",
+                "red_x": "34000/50000",
+                "red_y": "16000/50000",
+                "green_x": "13250/50000",
+                "green_y": "34500/50000",
+                "blue_x": "7500/50000",
+                "blue_y": "3000/50000",
+                "white_point_x": "15635/50000",
+                "white_point_y": "16450/50000",
+                "min_luminance": "50/10000",
+                "max_luminance": "10000000/10000",
+            },
+            {
+                "side_data_type": "Content light level metadata",
+                "max_content": 1000,
+                "max_average": 400,
+            },
+        ]
+    )
+    assert hdr10 is not None
+    assert hdr10.max_cll == 1000
+    assert hdr10.max_fall == 400
+    assert hdr10.mastering_display is not None
+
+    dec_cmd = build_decoder_command("hdr10.mkv", high_bit_depth=True)
+    assert dec_cmd[dec_cmd.index("-pix_fmt") + 1] == "rgb48le"
+
+    enc_x265 = build_encoder_command(
+        tmp_path / "out_10bit.mkv",
+        width=3840,
+        height=2160,
+        fps_rational="24000/1001",
+        codec="libx265",
+        bit_depth="auto",
+        source_bit_depth=10,
+        color_space="bt2020nc",
+        color_primaries="bt2020",
+        color_transfer="smpte2084",
+        hdr10=hdr10,
+    )
+    out_pix_idx = len(enc_x265) - 1 - enc_x265[::-1].index("-pix_fmt")
+    assert enc_x265[out_pix_idx + 1] == "yuv420p10le"
+    assert enc_x265[enc_x265.index("-profile:v") + 1] == "main10"
+    x265_params = enc_x265[enc_x265.index("-x265-params") + 1]
+    assert "hdr-opt=1" in x265_params
+    assert "max-cll=1000,400" in x265_params
+    assert "master-display=" in x265_params
+
+    from aiupscale_worker.gpu.capabilities import build_gpu_capabilities
+
+    rtx4090 = build_gpu_capabilities(
+        index=0,
+        name="NVIDIA GeForce RTX 4090",
+        uuid="GPU-4090",
+        compute_major=8,
+        compute_minor=9,
+        total_vram_mb=24576,
+        free_vram_mb=22000,
+        runtime_tier="modern",
+    )
+    enc_nvenc = build_encoder_command(
+        tmp_path / "out_nvenc_10bit.mkv",
+        width=3840,
+        height=2160,
+        fps_rational="24000/1001",
+        codec="hevc_nvenc",
+        gpu=rtx4090,
+        bit_depth="10",
+        source_bit_depth=8,
+    )
+    nvenc_pix_idx = len(enc_nvenc) - 1 - enc_nvenc[::-1].index("-pix_fmt")
+    assert enc_nvenc[nvenc_pix_idx + 1] == "p010le"
+    assert enc_nvenc[enc_nvenc.index("-profile:v") + 1] == "main10"
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for preview endpoint test",
+)
+def test_preview_endpoint_returns_before_after_and_enforces_allowed_roots(tmp_path: Path) -> None:
+    import base64
+
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+
+    src = allowed_dir / "clip.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=24:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src),
+        ],
+        check=True,
+    )
+
+    settings = WorkerSettings(
+        api_key="preview-secret-key-0123456789",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[allowed_dir],
+        runtime_tier="cpu-dev",
+    )
+    client = TestClient(create_app(settings))
+    headers = {"X-API-Key": "preview-secret-key-0123456789"}
+
+    resp = client.post(
+        "/preview",
+        headers=headers,
+        json={
+            "source_path": str(src),
+            "model_id": "lanczos_2x",
+            "timestamp_seconds": 0.2,
+            "target_height": 360,
+            "image_format": "png",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["source_width"] == 320
+    assert body["source_height"] == 180
+    assert body["output_width"] == 640
+    assert body["output_height"] == 360
+    assert body["mime_type"] == "image/png"
+    assert base64.b64decode(body["original_base64"]).startswith(b"\x89PNG")
+    assert base64.b64decode(body["upscaled_base64"]).startswith(b"\x89PNG")
+
+    forbidden = client.post(
+        "/preview",
+        headers=headers,
+        json={
+            "source_path": str(outside_dir / "secret.mkv"),
+            "model_id": "lanczos_2x",
+        },
+    )
+    assert forbidden.status_code == 403

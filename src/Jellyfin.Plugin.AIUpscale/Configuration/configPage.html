@@ -535,6 +535,95 @@
         color: rgba(255, 255, 255, 0.7);
       }
 
+      /* Dashboard JSON config editor & interactive preview comparator */
+      #AIUpscaleConfigPage .aiu-json-textarea {
+        width: 100%;
+        min-height: 92px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.84em;
+        background: rgba(0, 0, 0, 0.38);
+        color: #e2e8f0;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 6px;
+        padding: 8px 10px;
+        box-sizing: border-box;
+        resize: vertical;
+      }
+      #AIUpscaleConfigPage .aiu-preview-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        background: rgba(2, 6, 23, 0.8);
+        backdrop-filter: blur(6px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+      }
+      #AIUpscaleConfigPage .aiu-preview-dialog {
+        width: 100%;
+        max-width: 820px;
+        max-height: 92vh;
+        overflow-y: auto;
+        background: #141824;
+        color: #f1f5f9;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 12px;
+        padding: 18px 20px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+      }
+      #AIUpscaleConfigPage .aiu-wipe-stage {
+        position: relative;
+        width: 100%;
+        overflow: hidden;
+        border-radius: 8px;
+        background: #000;
+        user-select: none;
+        margin-top: 10px;
+      }
+      #AIUpscaleConfigPage .aiu-wipe-img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      #AIUpscaleConfigPage .aiu-wipe-overlay {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        clip-path: inset(0 0 0 50%);
+      }
+      #AIUpscaleConfigPage .aiu-wipe-divider {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 2px;
+        background: #00a4dc;
+        box-shadow: 0 0 8px rgba(0, 164, 220, 0.9);
+        pointer-events: none;
+      }
+      #AIUpscaleConfigPage .aiu-wipe-badge {
+        position: absolute;
+        top: 10px;
+        padding: 3px 8px;
+        border-radius: 4px;
+        font-size: 0.78em;
+        font-weight: 700;
+        background: rgba(0, 0, 0, 0.75);
+        color: #fff;
+        pointer-events: none;
+      }
+      #AIUpscaleConfigPage .aiu-wipe-badge.is-left { left: 10px; }
+      #AIUpscaleConfigPage .aiu-wipe-badge.is-right { right: 10px; background: rgba(0, 164, 220, 0.85); }
+      #AIUpscaleConfigPage .aiu-wipe-slider {
+        width: 100%;
+        margin-top: 8px;
+        accent-color: #00a4dc;
+        cursor: ew-resize;
+      }
+
       @media (max-width: 1024px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -594,6 +683,9 @@
               <div class="aiu-stat-sub" id="StatQueueSub">No active jobs</div>
             </div>
           </div>
+
+          <!-- Low Disk Space Circuit-Breaker Warning Banner -->
+          <div class="aiu-warn" id="DiskSpaceWarningBanner" style="display:none;" role="alert"></div>
 
           <!-- Sub-Category Navigation Tabs -->
           <div class="aiu-tabs" role="tablist" aria-label="AI Upscale Settings Categories">
@@ -676,6 +768,37 @@
                   </div>
                 </div>
               </div>
+            </div>
+
+            <div class="aiu-section" style="margin-top: 16px;">
+              <div class="aiu-section-header">
+                <h3 class="aiu-section-title">Multi-Worker GPU Pool (Optional)</h3>
+                <button id="RefreshWorkersBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                  <span>Probe Worker Pool</span>
+                </button>
+              </div>
+              <div class="fieldDescription" style="margin-bottom: 10px;">
+                Configure multiple GPU worker nodes for real-time lowest-latency routing and batch load balancing. Leave as <code>[]</code> to use the primary Worker URL above.
+              </div>
+              <div class="aiu-table-wrap" style="margin-bottom: 12px;">
+                <table class="aiu-table">
+                  <thead>
+                    <tr>
+                      <th>Node</th>
+                      <th>URL</th>
+                      <th>Status</th>
+                      <th>Latency</th>
+                      <th>Roles</th>
+                      <th>Free Cache</th>
+                    </tr>
+                  </thead>
+                  <tbody id="WorkerPoolTableBody">
+                    <tr><td colspan="6" class="aiu-empty">Click "Probe Worker Pool" to check pool nodes.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <label class="inputLabel inputLabelUnfocused" for="WorkersJson">Worker Pool JSON Array (<code>Name</code>, <code>Url</code>, <code>ApiKey</code>, <code>Priority</code>, <code>AllowRealtime</code>, <code>AllowBatch</code>, <code>Enabled</code>)</label>
+              <textarea id="WorkersJson" class="aiu-json-textarea" spellcheck="false" placeholder="[]"></textarea>
             </div>
           </div>
 
@@ -850,6 +973,23 @@
                   <input id="DefaultCq" name="DefaultCq" type="number" is="emby-input" min="10" max="38" />
                   <div class="fieldDescription">Lower values produce higher quality and larger files (recommended: 18–22).</div>
                 </div>
+                <div class="selectContainer">
+                  <label class="selectLabel" for="DeinterlaceMode">Deinterlacing &amp; IVTC Pre-Filter</label>
+                  <select id="DeinterlaceMode" name="DeinterlaceMode" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="auto">Auto (detect interlaced DVD / broadcast)</option>
+                    <option value="off">Off</option>
+                    <option value="bwdif">BWDIF / YADIF CUDA</option>
+                    <option value="ivtc">IVTC (29.97i → 23.976p)</option>
+                  </select>
+                </div>
+                <div class="selectContainer">
+                  <label class="selectLabel" for="OutputBitDepth">Output Bit Depth &amp; HDR10 Passthrough</label>
+                  <select id="OutputBitDepth" name="OutputBitDepth" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="auto">Auto (10-bit Main10 + HDR10 for 10-bit/HDR sources)</option>
+                    <option value="8">8-bit</option>
+                    <option value="10">10-bit (Main10)</option>
+                  </select>
+                </div>
               </div>
             </div>
           </div>
@@ -866,11 +1006,21 @@
                   <select id="OutputMode" name="OutputMode" is="emby-select" class="emby-select-withcolor emby-select">
                     <option value="AlongsideAsVersion">Next to original as selectable Jellyfin version (Recommended)</option>
                     <option value="SeparateFolder">Separate output folder / library</option>
+                    <option value="ReplaceOriginalWithTrash">Replace original safely (archive original to trash folder)</option>
                   </select>
                 </div>
                 <div class="inputContainer" id="OutputFolderContainer">
                   <label class="inputLabel inputLabelUnfocused" for="OutputFolder">Separate Output Folder (when SeparateFolder is selected)</label>
                   <input id="OutputFolder" name="OutputFolder" type="text" is="emby-input" placeholder="/media/upscaled" />
+                </div>
+                <div class="inputContainer" id="TrashSettingsContainer">
+                  <label class="inputLabel inputLabelUnfocused" for="TrashFolderName">Trash Subfolder Name (for ReplaceOriginalWithTrash)</label>
+                  <input id="TrashFolderName" name="TrashFolderName" type="text" is="emby-input" placeholder=".aiupscale-trash" />
+                  <div class="fieldDescription">Verified originals are moved here and automatically purged after the retention period below.</div>
+                </div>
+                <div class="inputContainer">
+                  <label class="inputLabel inputLabelUnfocused" for="TrashRetentionDays">Trash Retention (days)</label>
+                  <input id="TrashRetentionDays" name="TrashRetentionDays" type="number" is="emby-input" min="0" max="365" />
                 </div>
                 <div class="inputContainer">
                   <label class="inputLabel inputLabelUnfocused" for="NamingTemplate">Output Naming Template</label>
@@ -902,6 +1052,41 @@
                     <span>Restrict pre-upscaling jobs to administrators (and allow-listed users)</span>
                   </label>
                 </div>
+              </div>
+            </div>
+
+            <div class="aiu-grid-2" style="margin-top: 16px;">
+              <div class="aiu-section">
+                <div class="aiu-section-header">
+                  <h3 class="aiu-section-title">Off-Peak Processing Window</h3>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label class="emby-checkbox-label">
+                    <input id="BatchScheduleEnabled" name="BatchScheduleEnabled" type="checkbox" is="emby-checkbox" />
+                    <span>Restrict automated watch-rule batch jobs to off-peak server hours</span>
+                  </label>
+                  <div class="fieldDescription checkboxFieldDescription">Manual "Queue Pre-Upscale" requests bypass this window immediately ("Run Now").</div>
+                </div>
+                <div class="aiu-grid-2">
+                  <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="BatchScheduleStartHour">Window Start Hour (0–23)</label>
+                    <input id="BatchScheduleStartHour" name="BatchScheduleStartHour" type="number" is="emby-input" min="0" max="23" />
+                  </div>
+                  <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="BatchScheduleEndHour">Window End Hour (0–23)</label>
+                    <input id="BatchScheduleEndHour" name="BatchScheduleEndHour" type="number" is="emby-input" min="0" max="23" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="aiu-section">
+                <div class="aiu-section-header">
+                  <h3 class="aiu-section-title">Automated Library Watch Rules</h3>
+                </div>
+                <div class="fieldDescription" style="margin-bottom: 8px;">
+                  Automatically queue newly added low-resolution videos in matching libraries (JSON array with <code>LibraryName</code>, <code>Enabled</code>, <code>MaxSourceHeight</code>, <code>TargetHeight</code>, <code>ModelId</code>). Use <code>"*"</code> for all libraries.
+                </div>
+                <textarea id="LibraryWatchRulesJson" class="aiu-json-textarea" spellcheck="false" placeholder="[]"></textarea>
               </div>
             </div>
           </div>
@@ -1125,6 +1310,38 @@
             </button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- Interactive Before/After Preview Modal (Scanner) -->
+    <div id="ScannerPreviewModal" class="aiu-preview-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-label="Before and After Frame Preview">
+      <div class="aiu-preview-dialog">
+        <div class="aiu-section-header" style="margin-bottom: 10px;">
+          <h3 class="aiu-section-title" id="ScannerPreviewTitle">Frame Preview</h3>
+          <button id="ScannerPreviewCloseBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+            <span>Close</span>
+          </button>
+        </div>
+        <div class="aiu-bulk-bar">
+          <div class="inputContainer" style="flex: 0 0 140px; margin-bottom: 0;">
+            <label class="inputLabel inputLabelUnfocused" for="ScannerPreviewTs">Timestamp (sec)</label>
+            <input id="ScannerPreviewTs" type="number" is="emby-input" min="0" step="5" value="30" />
+          </div>
+          <button id="ScannerPreviewRunBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm">
+            <span>Render Frame</span>
+          </button>
+          <span class="fieldDescription" id="ScannerPreviewMeta" style="flex: 1;"></span>
+        </div>
+        <div id="ScannerPreviewStageWrap" style="display:none;">
+          <div class="aiu-wipe-stage">
+            <img id="ScannerPreviewOrig" class="aiu-wipe-img" alt="Original frame" />
+            <img id="ScannerPreviewUp" class="aiu-wipe-overlay" alt="Upscaled frame" />
+            <div id="ScannerPreviewDivider" class="aiu-wipe-divider"></div>
+            <span class="aiu-wipe-badge is-left">Original</span>
+            <span class="aiu-wipe-badge is-right">AI Upscaled</span>
+          </div>
+          <input id="ScannerPreviewSlider" class="aiu-wipe-slider" type="range" min="0" max="100" value="50" aria-label="Before and after split slider" />
+        </div>
       </div>
     </div>
   </div>

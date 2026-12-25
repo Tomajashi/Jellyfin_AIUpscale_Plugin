@@ -9,7 +9,9 @@ public static class OutputPathResolver
 {
     /// <summary>
     /// Computes the destination file path for an upscaled version of <paramref name="sourcePath"/>.
-    /// Guarantees the returned path never overwrites <paramref name="sourcePath"/>.
+    /// Guarantees the returned path never directly overwrites <paramref name="sourcePath"/>;
+    /// when <see cref="OutputMode.ReplaceOriginalWithTrash"/> is selected, this returns a sibling
+    /// staging path and the worker performs parity verification, trash archival, and atomic replacement.
     /// </summary>
     public static string Resolve(
         string sourcePath,

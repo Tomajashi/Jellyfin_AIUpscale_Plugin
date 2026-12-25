@@ -166,6 +166,12 @@ public sealed class BulkEnqueueRequest
     public int? Cq { get; set; }
 
     public OutputMode? OutputMode { get; set; }
+
+    public string? Deinterlace { get; set; }
+
+    public string? BitDepth { get; set; }
+
+    public bool? BypassScheduleWindow { get; set; }
 }
 
 /// <summary>

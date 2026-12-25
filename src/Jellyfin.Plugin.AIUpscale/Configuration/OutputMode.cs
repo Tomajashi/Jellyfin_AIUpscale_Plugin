@@ -13,5 +13,11 @@ public enum OutputMode
     /// <summary>
     /// Save into a separate configured directory or library, leaving source media directories untouched.
     /// </summary>
-    SeparateFolder = 1
+    SeparateFolder = 1,
+
+    /// <summary>
+    /// Verify output parity, move the original into a configurable trash folder with automatic expiry,
+    /// and atomically place the upscaled file in its location.
+    /// </summary>
+    ReplaceOriginalWithTrash = 2
 }

@@ -26,6 +26,7 @@
       modelId: 'auto',
       codec: '',
       precision: 'auto',
+      deinterlace: 'auto',
     },
   };
 
@@ -289,7 +290,7 @@
     updateOsdButtonState();
   }
 
-  async function applyRealtimeOptions(itemId, resChoice, modelId, codec, precision) {
+  async function applyRealtimeOptions(itemId, resChoice, modelId, codec, precision, deinterlace) {
     const btn = document.querySelector('#aiupscale-osd-toggle');
     const applyBtn = document.querySelector('#aiu-rt-apply');
     const recBox = document.querySelector('#aiu-rt-rec-box');
@@ -301,7 +302,7 @@
       applyBtn.textContent = 'Starting AI stream…';
     }
 
-    state.lastOptions = { res: resChoice, modelId, codec, precision };
+    state.lastOptions = { res: resChoice, modelId, codec, precision, deinterlace: deinterlace || 'auto' };
     const bounds = resolveTargetBounds(resChoice);
     const freshPlayback = await fetchCurrentPlaybackState();
     const activeNow = isRealtimeActiveNow();
@@ -325,6 +326,7 @@
           ModelId: modelId || 'auto',
           Codec: codec || undefined,
           Precision: precision || 'auto',
+          Deinterlace: deinterlace || 'auto',
         }),
       });
 
@@ -472,14 +474,25 @@
             <option value="auto">Auto (Recommended)</option>
           </select>
         </div>
-        <div class="aiu-field">
-          <label for="aiu-rt-codec">Stream Encoder</label>
-          <select id="aiu-rt-codec">
-            <option value="">Server Default</option>
-            <option value="h264_nvenc">H.264 NVENC (broadest support)</option>
-            <option value="hevc_nvenc">HEVC NVENC (high quality · ideal for JMP)</option>
-            <option value="av1_nvenc">AV1 NVENC (RTX 40/50 · Ada+)</option>
-          </select>
+        <div class="aiu-grid-2">
+          <div class="aiu-field">
+            <label for="aiu-rt-codec">Stream Encoder</label>
+            <select id="aiu-rt-codec">
+              <option value="">Server Default</option>
+              <option value="h264_nvenc">H.264 NVENC (broadest support)</option>
+              <option value="hevc_nvenc">HEVC NVENC (high quality · ideal for JMP)</option>
+              <option value="av1_nvenc">AV1 NVENC (RTX 40/50 · Ada+)</option>
+            </select>
+          </div>
+          <div class="aiu-field">
+            <label for="aiu-rt-deinterlace">Deinterlace</label>
+            <select id="aiu-rt-deinterlace">
+              <option value="auto">Auto (DVD / Broadcast)</option>
+              <option value="off">Off</option>
+              <option value="bwdif">BWDIF / YADIF CUDA</option>
+              <option value="ivtc">IVTC (29.97 → 23.976)</option>
+            </select>
+          </div>
         </div>
       </div>
       <div class="aiu-rt-footer">
@@ -503,6 +516,7 @@
     pop.querySelector('#aiu-rt-res').value = state.lastOptions.res || 'auto';
     pop.querySelector('#aiu-rt-codec').value = state.lastOptions.codec || '';
     pop.querySelector('#aiu-rt-precision').value = state.lastOptions.precision || 'auto';
+    pop.querySelector('#aiu-rt-deinterlace').value = state.lastOptions.deinterlace || 'auto';
 
     // Load live playback session + models + real-time recommendation.
     const playback = await fetchCurrentPlaybackState();
@@ -622,7 +636,8 @@
         pop.querySelector('#aiu-rt-res').value,
         modelSelect.value,
         pop.querySelector('#aiu-rt-codec').value,
-        pop.querySelector('#aiu-rt-precision').value
+        pop.querySelector('#aiu-rt-precision').value,
+        pop.querySelector('#aiu-rt-deinterlace').value
       );
     });
 
@@ -718,7 +733,47 @@
               <select id="aiu-output-mode">
                 <option value="0">Next to original (selectable Version)</option>
                 <option value="1">Separate output folder</option>
+                <option value="2">Replace original (archive old to trash)</option>
               </select>
+            </div>
+          </div>
+          <div class="aiu-grid-2">
+            <div class="aiu-field">
+              <label for="aiu-deinterlace">Deinterlace / IVTC Pre-Filter</label>
+              <select id="aiu-deinterlace">
+                <option value="auto">Auto (detect interlaced DVD/broadcast)</option>
+                <option value="off">Off</option>
+                <option value="bwdif">BWDIF / YADIF CUDA</option>
+                <option value="ivtc">IVTC (29.97i → 23.976p)</option>
+              </select>
+            </div>
+            <div class="aiu-field">
+              <label for="aiu-bitdepth">Output Bit Depth / HDR10</label>
+              <select id="aiu-bitdepth">
+                <option value="auto">Auto (preserve 10-bit / HDR10)</option>
+                <option value="8">8-bit</option>
+                <option value="10">10-bit (Main10)</option>
+              </select>
+            </div>
+          </div>
+          <div class="aiu-preview-panel">
+            <div class="aiu-preview-controls">
+              <div class="aiu-field" style="flex:0 0 130px;">
+                <label for="aiu-preview-ts">Timestamp (sec)</label>
+                <input id="aiu-preview-ts" type="number" min="0" step="5" value="30" />
+              </div>
+              <button type="button" class="aiu-btn" id="aiu-preview-btn">Preview Before / After</button>
+              <span class="aiu-preview-meta" id="aiu-preview-meta">Compare original vs AI frame before queueing</span>
+            </div>
+            <div id="aiu-preview-stage-wrap" style="display:none;">
+              <div class="aiu-wipe-stage">
+                <img id="aiu-preview-orig" class="aiu-wipe-img" alt="Original frame" />
+                <img id="aiu-preview-up" class="aiu-wipe-overlay" alt="Upscaled frame" />
+                <div id="aiu-preview-divider" class="aiu-wipe-divider"></div>
+                <span class="aiu-wipe-badge is-left">Original</span>
+                <span class="aiu-wipe-badge is-right">AI Upscaled</span>
+              </div>
+              <input id="aiu-preview-slider" class="aiu-wipe-slider" type="range" min="0" max="100" value="50" aria-label="Before and after split slider" />
             </div>
           </div>
         </div>
@@ -739,6 +794,51 @@
 
     const recBox = backdrop.querySelector('#aiu-rec-box');
     const modelSelect = backdrop.querySelector('#aiu-model');
+    const previewBtn = backdrop.querySelector('#aiu-preview-btn');
+    const previewMeta = backdrop.querySelector('#aiu-preview-meta');
+    const previewWrap = backdrop.querySelector('#aiu-preview-stage-wrap');
+    const previewOrig = backdrop.querySelector('#aiu-preview-orig');
+    const previewUp = backdrop.querySelector('#aiu-preview-up');
+    const previewDivider = backdrop.querySelector('#aiu-preview-divider');
+    const previewSlider = backdrop.querySelector('#aiu-preview-slider');
+
+    const updateWipe = (pct) => {
+      const clamped = Math.max(0, Math.min(100, Number(pct)));
+      previewUp.style.clipPath = `inset(0 0 0 ${clamped}%)`;
+      previewDivider.style.left = `${clamped}%`;
+    };
+    previewSlider.addEventListener('input', (e) => updateWipe(e.target.value));
+
+    previewBtn.addEventListener('click', async () => {
+      previewBtn.disabled = true;
+      previewBtn.textContent = 'Rendering preview…';
+      previewMeta.textContent = 'Running single-frame inference on worker…';
+      try {
+        const res = await apiJson('AIUpscale/Preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            ItemId: itemId,
+            ModelId: modelSelect.value || 'auto',
+            TimestampSeconds: Math.max(0, parseFloat(backdrop.querySelector('#aiu-preview-ts').value) || 30),
+            TargetHeight: parseInt(backdrop.querySelector('#aiu-res').value, 10) || 1080,
+            Deinterlace: backdrop.querySelector('#aiu-deinterlace').value || 'auto',
+            Format: 'png',
+          }),
+        });
+        const mime = res.mime_type || 'image/png';
+        previewOrig.src = `data:${mime};base64,${res.original_base64}`;
+        previewUp.src = `data:${mime};base64,${res.upscaled_base64}`;
+        previewWrap.style.display = 'block';
+        previewSlider.value = '50';
+        updateWipe(50);
+        previewMeta.textContent = `${res.model_id} · ${res.source_width}×${res.source_height} → ${res.output_width}×${res.output_height} (${res.inference_ms} ms)`;
+      } catch (err) {
+        previewMeta.textContent = `Preview failed: ${err.message}`;
+      } finally {
+        previewBtn.disabled = false;
+        previewBtn.textContent = 'Preview Before / After';
+      }
+    });
 
     try {
       const [rec, models] = await Promise.all([
@@ -771,6 +871,9 @@
         ModelId: modelSelect.value || 'auto',
         Cq: parseInt(backdrop.querySelector('#aiu-cq').value, 10) || 20,
         OutputMode: parseInt(backdrop.querySelector('#aiu-output-mode').value, 10) || 0,
+        Deinterlace: backdrop.querySelector('#aiu-deinterlace').value || 'auto',
+        BitDepth: backdrop.querySelector('#aiu-bitdepth').value || 'auto',
+        BypassScheduleWindow: true,
       };
       try {
         await apiJson('AIUpscale/Jobs', {

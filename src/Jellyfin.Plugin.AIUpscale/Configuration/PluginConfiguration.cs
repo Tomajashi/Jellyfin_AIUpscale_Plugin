@@ -131,4 +131,114 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Gets or sets user IDs explicitly permitted to start pre-upscale jobs when <see cref="PreUpscaleAdminsOnly"/> is true.
     /// </summary>
     public Guid[] AllowedUserIds { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the default deinterlacing mode ("auto", "off", "bwdif", or "ivtc").
+    /// </summary>
+    public string DeinterlaceMode { get; set; } = "auto";
+
+    /// <summary>
+    /// Gets or sets the target encoding bit depth ("auto", "8", or "10" for Main10/HDR10).
+    /// </summary>
+    public string OutputBitDepth { get; set; } = "auto";
+
+    /// <summary>
+    /// Gets or sets the subfolder name used to hold replaced originals when <see cref="OutputMode.ReplaceOriginalWithTrash"/> is active.
+    /// </summary>
+    public string TrashFolderName { get; set; } = ".aiupscale-trash";
+
+    /// <summary>
+    /// Gets or sets how many days replaced originals are retained in the trash folder before automatic deletion.
+    /// </summary>
+    public int TrashRetentionDays { get; set; } = 7;
+
+    /// <summary>
+    /// Gets or sets the optional off-peak maintenance window for automated batch pre-upscaling.
+    /// </summary>
+    public BatchScheduleWindow BatchScheduleWindow { get; set; } = new();
+
+    /// <summary>
+    /// Gets or sets automated per-library watch rules that enqueue newly added low-resolution items.
+    /// </summary>
+    public List<LibraryWatchRule> LibraryWatchRules { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets optional multi-worker GPU pool entries (when empty, <see cref="WorkerUrl"/> is used).
+    /// </summary>
+    public List<WorkerNodeConfig> Workers { get; set; } = [];
+}
+
+/// <summary>
+/// Optional off-peak maintenance window (local server hours 0..23) constraining automated batch jobs.
+/// </summary>
+public sealed class BatchScheduleWindow
+{
+    public bool Enabled { get; set; }
+
+    public int StartHour { get; set; } = 1;
+
+    public int EndHour { get; set; } = 7;
+
+    /// <summary>
+    /// Returns <c>true</c> if scheduling is disabled or <paramref name="localTime"/> falls inside [StartHour, EndHour).
+    /// </summary>
+    public bool IsWithinWindow(DateTime localTime)
+    {
+        if (!Enabled)
+        {
+            return true;
+        }
+
+        int start = Math.Clamp(StartHour, 0, 23);
+        int end = Math.Clamp(EndHour, 0, 23);
+        if (start == end)
+        {
+            return true;
+        }
+
+        int hour = localTime.Hour;
+        return start < end
+            ? (hour >= start && hour < end)
+            : (hour >= start || hour < end);
+    }
+}
+
+/// <summary>
+/// Automated rule matching newly added videos in a specific Jellyfin library.
+/// </summary>
+public sealed class LibraryWatchRule
+{
+    public string LibraryName { get; set; } = string.Empty;
+
+    public bool Enabled { get; set; } = true;
+
+    public int MaxSourceHeight { get; set; } = 720;
+
+    public int TargetHeight { get; set; } = 1080;
+
+    public string ModelId { get; set; } = "auto";
+
+    public string? Codec { get; set; }
+
+    public OutputMode? OutputMode { get; set; }
+}
+
+/// <summary>
+/// Configuration for a single GPU worker node in a multi-worker pool.
+/// </summary>
+public sealed class WorkerNodeConfig
+{
+    public string Name { get; set; } = "Primary Worker";
+
+    public string Url { get; set; } = $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}";
+
+    public string ApiKey { get; set; } = string.Empty;
+
+    public int Priority { get; set; }
+
+    public bool AllowRealtime { get; set; } = true;
+
+    public bool AllowBatch { get; set; } = true;
+
+    public bool Enabled { get; set; } = true;
 }

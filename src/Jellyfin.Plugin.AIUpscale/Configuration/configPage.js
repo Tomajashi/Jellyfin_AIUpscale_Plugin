@@ -12,6 +12,7 @@ export default function (view) {
   let lastScanResult = null;
   const selectedScanIds = new Set();
   let searchDebounceTimer = null;
+  let activePreviewItem = null;
 
   function escapeHtml(value) {
     return String(value ?? '')
@@ -102,6 +103,10 @@ export default function (view) {
     const container = view.querySelector('#OutputFolderContainer');
     if (container) {
       container.style.opacity = mode === 'SeparateFolder' ? '1' : '0.6';
+    }
+    const trashContainer = view.querySelector('#TrashSettingsContainer');
+    if (trashContainer) {
+      trashContainer.style.opacity = mode === 'ReplaceOriginalWithTrash' ? '1' : '0.6';
     }
   }
 
@@ -242,6 +247,8 @@ export default function (view) {
       view.querySelector('#DefaultTargetHeight').value = config.DefaultTargetHeight || 1080;
       view.querySelector('#DefaultCodec').value = config.DefaultCodec || 'hevc_nvenc';
       view.querySelector('#DefaultCq').value = config.DefaultCq || 20;
+      view.querySelector('#DeinterlaceMode').value = config.DeinterlaceMode || 'auto';
+      view.querySelector('#OutputBitDepth').value = config.OutputBitDepth || 'auto';
       view.querySelector('#Precision').value = config.Precision || 'auto';
       view.querySelector('#RealtimeGpuIndex').value = config.RealtimeGpuIndex ?? -1;
       const gpuIndicesInput = view.querySelector('#GpuIndices');
@@ -252,11 +259,27 @@ export default function (view) {
       view.querySelector('#AllowCpuEncodeFallback').checked = config.AllowCpuEncodeFallback !== false;
       view.querySelector('#OutputMode').value = config.OutputMode || 'AlongsideAsVersion';
       view.querySelector('#OutputFolder').value = config.OutputFolder || '';
+      view.querySelector('#TrashFolderName').value = config.TrashFolderName || '.aiupscale-trash';
+      view.querySelector('#TrashRetentionDays').value = config.TrashRetentionDays ?? 7;
       view.querySelector('#NamingTemplate').value = config.NamingTemplate || '{name} - AI {height}p';
       view.querySelector('#ChunkSeconds').value = config.ChunkSeconds || 45;
       view.querySelector('#CacheRetentionDays').value = config.CacheRetentionDays ?? 7;
       view.querySelector('#MaxConcurrentJobs').value = config.MaxConcurrentJobs || 1;
       view.querySelector('#PreUpscaleAdminsOnly').checked = config.PreUpscaleAdminsOnly !== false;
+
+      const sched = config.BatchScheduleWindow || {};
+      view.querySelector('#BatchScheduleEnabled').checked = Boolean(sched.Enabled);
+      view.querySelector('#BatchScheduleStartHour').value = sched.StartHour ?? 1;
+      view.querySelector('#BatchScheduleEndHour').value = sched.EndHour ?? 7;
+
+      const watchRulesEl = view.querySelector('#LibraryWatchRulesJson');
+      if (watchRulesEl) {
+        watchRulesEl.value = JSON.stringify(config.LibraryWatchRules || [], null, 2);
+      }
+      const workersEl = view.querySelector('#WorkersJson');
+      if (workersEl) {
+        workersEl.value = JSON.stringify(config.Workers || [], null, 2);
+      }
 
       savedAnimationModelId = config.AnimationModelId || 'auto';
       savedLiveActionModelId = config.LiveActionModelId || 'auto';
@@ -279,6 +302,7 @@ export default function (view) {
 
   function refreshAll() {
     refreshStatus();
+    refreshWorkerPool();
     refreshGpus();
     refreshModels();
     refreshJobs();
@@ -286,6 +310,39 @@ export default function (view) {
     if (scannerLoadedOnce || (scannerPanel && scannerPanel.classList.contains('is-active'))) {
       runMediaScan(scannerOffset);
     }
+  }
+
+  function refreshWorkerPool() {
+    const tbody = view.querySelector('#WorkerPoolTableBody');
+    if (!tbody) return;
+    ApiClient.getJSON(ApiClient.getUrl('AIUpscale/Workers'))
+      .then((nodes) => {
+        const list = nodes || [];
+        tbody.innerHTML = '';
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">No worker nodes configured.</td></tr>';
+          return;
+        }
+        list.forEach((n) => {
+          const tr = document.createElement('tr');
+          const statusPill = n.Online
+            ? '<span class="aiu-pill aiu-pill-ok">Online</span>'
+            : `<span class="aiu-pill aiu-pill-err" title="${escapeHtml(n.Error || '')}">Offline</span>`;
+          const roles = [n.AllowRealtime ? 'Realtime' : '', n.AllowBatch ? 'Batch' : ''].filter(Boolean).join(', ') || 'Disabled';
+          const freeGb = n.CacheFreeGb !== null && n.CacheFreeGb !== undefined ? `${Number(n.CacheFreeGb).toFixed(1)} GB` : '-';
+          tr.innerHTML = `
+            <td><strong>${escapeHtml(n.Name)}</strong></td>
+            <td><code>${escapeHtml(n.Url)}</code></td>
+            <td>${statusPill}</td>
+            <td>${escapeHtml(n.LatencyMs)} ms</td>
+            <td>${escapeHtml(roles)}</td>
+            <td>${escapeHtml(freeGb)}</td>`;
+          tbody.appendChild(tr);
+        });
+      })
+      .catch(() => {
+        tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">Unable to probe worker pool.</td></tr>';
+      });
   }
 
   function refreshStatus() {
@@ -316,6 +373,20 @@ export default function (view) {
             `Worker unreachable: ${errMsg}`,
             errMsg
           );
+        }
+
+        const diskBanner = view.querySelector('#DiskSpaceWarningBanner');
+        if (diskBanner) {
+          if (status.DiskSpaceLow) {
+            const freeGb = status.CacheFreeGb !== null && status.CacheFreeGb !== undefined
+              ? Number(status.CacheFreeGb).toFixed(1)
+              : '?';
+            const minGb = Number(status.MinFreeGb || 0).toFixed(1);
+            diskBanner.style.display = 'block';
+            diskBanner.textContent = `Low disk space warning: worker cache volume has ${freeGb} GB free (threshold ${minGb} GB). Batch jobs are paused until space is freed.`;
+          } else {
+            diskBanner.style.display = 'none';
+          }
         }
 
         const injectionActive = Boolean(status.MiddlewareInjectionActive || status.FileTransformationRegistered);
@@ -832,6 +903,13 @@ export default function (view) {
       }
 
       const actionCell = tr.querySelector('.aiu-actions');
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'raised emby-button aiu-btn-sm';
+      prevBtn.textContent = 'Preview';
+      prevBtn.addEventListener('click', () => openScannerPreviewModal(item));
+      actionCell.appendChild(prevBtn);
+
       if (isQueued) {
         const viewBtn = document.createElement('button');
         viewBtn.type = 'button';
@@ -846,8 +924,6 @@ export default function (view) {
         qBtn.textContent = item.HasUpscaledVersion ? '+ Re-Queue' : '+ Queue';
         qBtn.addEventListener('click', () => enqueueScannerItems([item.ItemId]));
         actionCell.appendChild(qBtn);
-      } else {
-        actionCell.innerHTML = '<span class="fieldDescription">—</span>';
       }
 
       tbody.appendChild(tr);
@@ -948,14 +1024,79 @@ export default function (view) {
       });
   }
 
+  function updateScannerPreviewWipe(pct) {
+    const clamped = Math.max(0, Math.min(100, Number(pct)));
+    const upImg = view.querySelector('#ScannerPreviewUp');
+    const divider = view.querySelector('#ScannerPreviewDivider');
+    if (upImg) upImg.style.clipPath = `inset(0 0 0 ${clamped}%)`;
+    if (divider) divider.style.left = `${clamped}%`;
+  }
+
+  function runScannerPreview() {
+    if (!activePreviewItem) return;
+    const metaEl = view.querySelector('#ScannerPreviewMeta');
+    const wrapEl = view.querySelector('#ScannerPreviewStageWrap');
+    const runBtn = view.querySelector('#ScannerPreviewRunBtn');
+    const ts = Math.max(0, parseFloat(view.querySelector('#ScannerPreviewTs')?.value) || 30);
+    const targetHeight = parseInt(view.querySelector('#ScanTargetHeight')?.value, 10) || 1080;
+    const modelId = view.querySelector('#ScanModelId')?.value || 'auto';
+
+    if (runBtn) runBtn.disabled = true;
+    if (metaEl) metaEl.textContent = 'Rendering single-frame preview on worker…';
+
+    apiPostJson('AIUpscale/Preview', {
+      ItemId: activePreviewItem.ItemId,
+      ModelId: modelId,
+      TimestampSeconds: ts,
+      TargetHeight: targetHeight,
+      Format: 'png',
+    })
+      .then((res) => {
+        const mime = res.mime_type || 'image/png';
+        view.querySelector('#ScannerPreviewOrig').src = `data:${mime};base64,${res.original_base64}`;
+        view.querySelector('#ScannerPreviewUp').src = `data:${mime};base64,${res.upscaled_base64}`;
+        if (wrapEl) wrapEl.style.display = 'block';
+        const slider = view.querySelector('#ScannerPreviewSlider');
+        if (slider) slider.value = '50';
+        updateScannerPreviewWipe(50);
+        if (metaEl) {
+          metaEl.textContent = `${res.model_id} · ${res.source_width}×${res.source_height} → ${res.output_width}×${res.output_height} (${res.inference_ms} ms)`;
+        }
+      })
+      .catch((err) => {
+        if (metaEl) metaEl.textContent = `Preview failed: ${err?.message || err}`;
+      })
+      .finally(() => {
+        if (runBtn) runBtn.disabled = false;
+      });
+  }
+
+  function openScannerPreviewModal(item) {
+    activePreviewItem = item;
+    const modal = view.querySelector('#ScannerPreviewModal');
+    const title = view.querySelector('#ScannerPreviewTitle');
+    const wrap = view.querySelector('#ScannerPreviewStageWrap');
+    if (title) title.textContent = `Before / After Preview — ${item.DisplayTitle || item.Name}`;
+    if (wrap) wrap.style.display = 'none';
+    if (modal) modal.style.display = 'flex';
+    runScannerPreview();
+  }
+
   setupTabs();
   view.addEventListener('viewshow', loadConfig);
   view.querySelector('#TestWorkerBtn').addEventListener('click', refreshAll);
   view.querySelector('#RefreshAllBtn').addEventListener('click', refreshAll);
+  view.querySelector('#RefreshWorkersBtn')?.addEventListener('click', refreshWorkerPool);
   view.querySelector('#RefreshGpusBtn').addEventListener('click', refreshGpus);
   view.querySelector('#RefreshModelsBtn').addEventListener('click', refreshModels);
   view.querySelector('#RefreshJobsBtn').addEventListener('click', refreshJobs);
   view.querySelector('#OutputMode').addEventListener('change', updateOutputFolderState);
+  view.querySelector('#ScannerPreviewCloseBtn')?.addEventListener('click', () => {
+    const modal = view.querySelector('#ScannerPreviewModal');
+    if (modal) modal.style.display = 'none';
+  });
+  view.querySelector('#ScannerPreviewRunBtn')?.addEventListener('click', runScannerPreview);
+  view.querySelector('#ScannerPreviewSlider')?.addEventListener('input', (e) => updateScannerPreviewWipe(e.target.value));
 
   // Media Scanner event bindings
   view.querySelector('#RunScanBtn').addEventListener('click', () => runMediaScan(0));
@@ -1059,6 +1200,8 @@ export default function (view) {
       config.DefaultTargetHeight = parseInt(view.querySelector('#DefaultTargetHeight').value, 10) || 1080;
       config.DefaultCodec = view.querySelector('#DefaultCodec').value;
       config.DefaultCq = parseInt(view.querySelector('#DefaultCq').value, 10) || 20;
+      config.DeinterlaceMode = view.querySelector('#DeinterlaceMode').value || 'auto';
+      config.OutputBitDepth = view.querySelector('#OutputBitDepth').value || 'auto';
       config.Precision = view.querySelector('#Precision').value;
       const rtGpu = parseInt(view.querySelector('#RealtimeGpuIndex').value, 10);
       config.RealtimeGpuIndex = Number.isNaN(rtGpu) ? -1 : rtGpu;
@@ -1071,11 +1214,46 @@ export default function (view) {
       config.LiveActionModelId = view.querySelector('#LiveActionModelId').value || 'auto';
       config.OutputMode = view.querySelector('#OutputMode').value;
       config.OutputFolder = view.querySelector('#OutputFolder').value.trim();
+      config.TrashFolderName = view.querySelector('#TrashFolderName').value.trim() || '.aiupscale-trash';
+      const trashDays = parseInt(view.querySelector('#TrashRetentionDays').value, 10);
+      config.TrashRetentionDays = Number.isNaN(trashDays) ? 7 : Math.max(0, trashDays);
       config.NamingTemplate = view.querySelector('#NamingTemplate').value.trim() || '{name} - AI {height}p';
       config.ChunkSeconds = parseInt(view.querySelector('#ChunkSeconds').value, 10) || 45;
       config.CacheRetentionDays = parseInt(view.querySelector('#CacheRetentionDays').value, 10) || 7;
       config.MaxConcurrentJobs = parseInt(view.querySelector('#MaxConcurrentJobs').value, 10) || 1;
       config.PreUpscaleAdminsOnly = view.querySelector('#PreUpscaleAdminsOnly').checked;
+
+      config.BatchScheduleWindow = {
+        Enabled: view.querySelector('#BatchScheduleEnabled').checked,
+        StartHour: Math.max(0, Math.min(23, parseInt(view.querySelector('#BatchScheduleStartHour').value, 10) || 0)),
+        EndHour: Math.max(0, Math.min(23, parseInt(view.querySelector('#BatchScheduleEndHour').value, 10) || 0)),
+      };
+
+      try {
+        const rawRules = view.querySelector('#LibraryWatchRulesJson')?.value?.trim() || '[]';
+        const parsedRules = JSON.parse(rawRules);
+        if (!Array.isArray(parsedRules)) {
+          throw new Error('LibraryWatchRules must be a JSON array.');
+        }
+        config.LibraryWatchRules = parsedRules;
+      } catch (err) {
+        Dashboard.hideLoadingMsg();
+        Dashboard.alert(`Invalid Library Watch Rules JSON: ${err.message}`);
+        return;
+      }
+
+      try {
+        const rawWorkers = view.querySelector('#WorkersJson')?.value?.trim() || '[]';
+        const parsedWorkers = JSON.parse(rawWorkers);
+        if (!Array.isArray(parsedWorkers)) {
+          throw new Error('Workers must be a JSON array.');
+        }
+        config.Workers = parsedWorkers;
+      } catch (err) {
+        Dashboard.hideLoadingMsg();
+        Dashboard.alert(`Invalid Worker Pool JSON: ${err.message}`);
+        return;
+      }
 
       savedAnimationModelId = config.AnimationModelId;
       savedLiveActionModelId = config.LiveActionModelId;

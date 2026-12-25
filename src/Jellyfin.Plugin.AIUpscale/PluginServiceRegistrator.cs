@@ -30,6 +30,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         serviceCollection.AddHttpClient(WorkerHttpClientName);
         serviceCollection.AddHttpContextAccessor();
+        serviceCollection.AddSingleton<WorkerPoolRouter>();
         serviceCollection.AddSingleton<IWorkerClient, WorkerClient>();
         serviceCollection.AddSingleton<ContentClassifier>();
         serviceCollection.AddSingleton<ModelRecommender>();
@@ -47,5 +48,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddHostedService<FileTransformationRegistration>();
         serviceCollection.AddHostedService<PlaybackLifecycleListener>();
         serviceCollection.AddHostedService<WorkerEventListener>();
+        serviceCollection.AddHostedService<LibraryWatchService>();
     }
 }

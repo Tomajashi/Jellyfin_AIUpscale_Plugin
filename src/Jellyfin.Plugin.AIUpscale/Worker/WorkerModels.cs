@@ -27,6 +27,12 @@ public sealed class WorkerHealthResponse
 
     [JsonPropertyName("ffprobe_available")]
     public bool FfprobeAvailable { get; set; }
+
+    [JsonPropertyName("min_free_gb")]
+    public double? MinFreeGb { get; set; }
+
+    [JsonPropertyName("cache_free_gb")]
+    public double? CacheFreeGb { get; set; }
 }
 
 public sealed class WorkerGpuCapabilities
@@ -231,6 +237,21 @@ public sealed class WorkerJobSettings
 
     [JsonPropertyName("gpu_index")]
     public int GpuIndex { get; set; }
+
+    [JsonPropertyName("deinterlace")]
+    public string Deinterlace { get; set; } = "auto";
+
+    [JsonPropertyName("bit_depth")]
+    public string BitDepth { get; set; } = "auto";
+
+    [JsonPropertyName("replace_original")]
+    public bool ReplaceOriginal { get; set; }
+
+    [JsonPropertyName("trash_folder_name")]
+    public string TrashFolderName { get; set; } = ".aiupscale-trash";
+
+    [JsonPropertyName("trash_retention_days")]
+    public int TrashRetentionDays { get; set; } = 7;
 }
 
 public sealed class WorkerCreateJobRequest
@@ -360,6 +381,9 @@ public sealed class WorkerStartSessionRequest
 
     [JsonPropertyName("allow_cpu_fallback")]
     public bool AllowCpuFallback { get; set; } = true;
+
+    [JsonPropertyName("deinterlace")]
+    public string Deinterlace { get; set; } = "auto";
 }
 
 public sealed class WorkerRealtimeSessionInfo
@@ -411,6 +435,98 @@ public sealed class WorkerRealtimeSessionInfo
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }
+}
+
+public sealed class WorkerPreviewRequest
+{
+    [JsonPropertyName("source_path")]
+    public string SourcePath { get; set; } = string.Empty;
+
+    [JsonPropertyName("model_id")]
+    public string ModelId { get; set; } = "lanczos_2x";
+
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = "auto";
+
+    [JsonPropertyName("precision")]
+    public string Precision { get; set; } = "auto";
+
+    [JsonPropertyName("target_height")]
+    public int TargetHeight { get; set; } = 1080;
+
+    [JsonPropertyName("target_width")]
+    public int? TargetWidth { get; set; }
+
+    [JsonPropertyName("timestamp_seconds")]
+    public double? TimestampSeconds { get; set; }
+
+    [JsonPropertyName("deinterlace")]
+    public string Deinterlace { get; set; } = "auto";
+
+    [JsonPropertyName("gpu_index")]
+    public int GpuIndex { get; set; }
+
+    [JsonPropertyName("image_format")]
+    public string ImageFormat { get; set; } = "png";
+}
+
+public sealed class WorkerPreviewResult
+{
+    [JsonPropertyName("original_base64")]
+    public string OriginalBase64 { get; set; } = string.Empty;
+
+    [JsonPropertyName("upscaled_base64")]
+    public string UpscaledBase64 { get; set; } = string.Empty;
+
+    [JsonPropertyName("mime_type")]
+    public string MimeType { get; set; } = "image/png";
+
+    [JsonPropertyName("timestamp_seconds")]
+    public double TimestampSeconds { get; set; }
+
+    [JsonPropertyName("source_width")]
+    public int SourceWidth { get; set; }
+
+    [JsonPropertyName("source_height")]
+    public int SourceHeight { get; set; }
+
+    [JsonPropertyName("output_width")]
+    public int OutputWidth { get; set; }
+
+    [JsonPropertyName("output_height")]
+    public int OutputHeight { get; set; }
+
+    [JsonPropertyName("model_id")]
+    public string ModelId { get; set; } = string.Empty;
+
+    [JsonPropertyName("backend")]
+    public string Backend { get; set; } = string.Empty;
+
+    [JsonPropertyName("inference_ms")]
+    public double InferenceMs { get; set; }
+}
+
+public sealed class WorkerPoolNodeStatus
+{
+    public string Name { get; init; } = string.Empty;
+
+    public string Url { get; init; } = string.Empty;
+
+    public int Priority { get; init; }
+
+    public bool AllowRealtime { get; init; }
+
+    public bool AllowBatch { get; init; }
+
+    public bool Online { get; init; }
+
+    public double? LatencyMs { get; init; }
+
+    public string? RuntimeTier { get; init; }
+
+    public double? CacheFreeGb { get; init; }
+
+    public string? Error { get; init; }
 }
 
 public sealed class WorkerStreamAsset
