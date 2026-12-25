@@ -4,6 +4,8 @@ using Jellyfin.Plugin.AIUpscale.Library;
 using Jellyfin.Plugin.AIUpscale.Worker;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
+using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.AIUpscale.Jobs;
@@ -59,15 +61,13 @@ public sealed class JobManager
         JobStore store,
         IWorkerClient worker,
         ILibraryManager libraryManager,
+        IFileSystem fileSystem,
         ILogger<JobManager> logger)
         : this(
             store,
             worker,
             () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
-            async (_, ct) =>
-            {
-                await libraryManager.ValidateMediaLibrary(new Progress<double>(), ct).ConfigureAwait(false);
-            },
+            (itemId, ct) => RefreshItemOrParentAsync(libraryManager, fileSystem, itemId, ct),
             logger)
     {
     }
@@ -268,6 +268,123 @@ public sealed class JobManager
         job.State = UpscaleJobState.Cancelled;
         _store.Upsert(job);
         return true;
+    }
+
+    /// <summary>
+    /// Applies a real-time job update pushed over the worker's <c>WS /events</c> stream,
+    /// immediately refreshing the item's parent folder on completion and dispatching the next queued job.
+    /// </summary>
+    public async Task<bool> ApplyWorkerEventAsync(
+        WorkerEventMessage evt,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(evt);
+        if (!IsValidJobId(evt.JobId))
+        {
+            return false;
+        }
+
+        UpscaleJob? job = _store.GetById(evt.JobId!);
+        if (job is null)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(evt.State))
+        {
+            job.State = UpscaleJob.ParseWorkerState(evt.State);
+        }
+
+        if (evt.ProgressPercent.HasValue)
+        {
+            job.ProgressPercent = evt.ProgressPercent.Value;
+        }
+
+        if (evt.CompletedChunks.HasValue)
+        {
+            job.CompletedChunks = evt.CompletedChunks.Value;
+        }
+
+        if (evt.TotalChunks.HasValue)
+        {
+            job.TotalChunks = evt.TotalChunks.Value;
+        }
+
+        if (evt.AvgFps.HasValue)
+        {
+            job.AvgFps = evt.AvgFps.Value;
+        }
+
+        if (evt.EtaSeconds.HasValue)
+        {
+            job.EtaSeconds = evt.EtaSeconds.Value;
+        }
+
+        job.Error = evt.Error;
+
+        bool completedEvent = string.Equals(evt.Event, "job_completed", StringComparison.OrdinalIgnoreCase)
+            || job.State == UpscaleJobState.Completed;
+        if (completedEvent)
+        {
+            job.State = UpscaleJobState.Completed;
+            job.ProgressPercent = 100.0;
+            job.EtaSeconds = 0.0;
+            if (!job.CompletedAtUtc.HasValue)
+            {
+                job.CompletedAtUtc = DateTime.UtcNow;
+            }
+        }
+
+        _store.Upsert(job);
+
+        if (completedEvent && !job.LibraryRefreshed)
+        {
+            await TryRefreshLibraryAsync(job, cancellationToken).ConfigureAwait(false);
+            _store.Upsert(job);
+        }
+
+        if (job.IsTerminal || job.State == UpscaleJobState.Paused)
+        {
+            await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    private static async Task RefreshItemOrParentAsync(
+        ILibraryManager libraryManager,
+        IFileSystem fileSystem,
+        Guid itemId,
+        CancellationToken cancellationToken)
+    {
+        BaseItem? item = libraryManager.GetItemById(itemId);
+        if (item is not null)
+        {
+            var refreshOptions = new MetadataRefreshOptions(new DirectoryService(fileSystem))
+            {
+                MetadataRefreshMode = MetadataRefreshMode.Default,
+                ImageRefreshMode = MetadataRefreshMode.Default,
+                ReplaceAllMetadata = false,
+                ReplaceAllImages = false
+            };
+
+            if (item.GetParent() is Folder parentFolder)
+            {
+                await parentFolder
+                    .ValidateChildren(
+                        new Progress<double>(),
+                        refreshOptions,
+                        recursive: false,
+                        allowRemoveRoot: false,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            await item.RefreshMetadata(refreshOptions, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await libraryManager.ValidateMediaLibrary(new Progress<double>(), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

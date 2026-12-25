@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class VideoMetadata(BaseModel):
@@ -228,3 +232,50 @@ class FrameDecoder:
             if rc != 0:
                 msg = stderr_bytes.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"FFmpeg decoder exited with code {rc}: {msg}")
+
+
+def iter_decoded_frames_with_nvdec_fallback(
+    video_path: Path | str,
+    width: int,
+    height: int,
+    *,
+    ffmpeg_path: str = "ffmpeg",
+    use_hwaccel_cuda: bool = False,
+    gpu_index: int = 0,
+    start_seconds: float | None = None,
+    duration_seconds: float | None = None,
+    max_frames: int | None = None,
+    stop_event: threading.Event | None = None,
+) -> Iterator[np.ndarray]:
+    """Decode RGB24 frames, retrying with software decode if NVDEC fails before frame 1."""
+    attempts = [True, False] if use_hwaccel_cuda else [False]
+    for idx, hwaccel in enumerate(attempts):
+        yielded = 0
+        try:
+            with FrameDecoder(
+                video_path,
+                width,
+                height,
+                ffmpeg_path=ffmpeg_path,
+                use_hwaccel_cuda=hwaccel,
+                gpu_index=gpu_index,
+                start_seconds=start_seconds,
+                duration_seconds=duration_seconds,
+                max_frames=max_frames,
+            ) as dec:
+                for frame in dec.frames():
+                    if stop_event is not None and stop_event.is_set():
+                        dec.terminate()
+                        return
+                    yielded += 1
+                    yield frame
+            return
+        except RuntimeError as exc:
+            if hwaccel and yielded == 0 and idx + 1 < len(attempts):
+                logger.warning(
+                    "NVDEC hardware decode failed for %s (%s); falling back to software decode.",
+                    video_path,
+                    exc,
+                )
+                continue
+            raise

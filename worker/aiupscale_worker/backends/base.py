@@ -108,12 +108,22 @@ class UpscaleBackend(abc.ABC):
         """Load model weights or initialize runtime resources."""
 
     @abc.abstractmethod
-    def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
-        """Upscale a single HxWx3 uint8 RGB frame."""
+    def upscale_frame(
+        self,
+        frame_rgb: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
+        """Upscale a single HxWx3 uint8 RGB frame, optionally resizing to (out_w, out_h)."""
 
-    def upscale_batch(self, frames_rgb: list[np.ndarray]) -> list[np.ndarray]:
+    def upscale_batch(
+        self,
+        frames_rgb: list[np.ndarray],
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> list[np.ndarray]:
         """Upscale a batch of equal-sized HxWx3 uint8 RGB frames."""
-        return [self.upscale_frame(frame) for frame in frames_rgb]
+        return [self.upscale_frame(frame, target_size=target_size) for frame in frames_rgb]
 
     def unload(self) -> None:
         """Release GPU/memory resources held by the backend."""
@@ -165,6 +175,14 @@ class LanczosBackend(UpscaleBackend):
     def load_model(self, model_path: Path | None, scale: int) -> None:
         self._scale = max(1, scale)
 
-    def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
+    def upscale_frame(
+        self,
+        frame_rgb: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
+        if target_size is not None:
+            out_w, out_h = target_size
+            return _resize_lanczos_np(frame_rgb, out_w, out_h)
         in_h, in_w = frame_rgb.shape[:2]
         return _resize_lanczos_np(frame_rgb, in_w * self._scale, in_h * self._scale)

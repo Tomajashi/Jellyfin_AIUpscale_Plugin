@@ -174,6 +174,75 @@ public class JobManagerTests : IDisposable
         Assert.Equal(job2.Id, worker.SubmittedRequests[1].JobId);
     }
 
+    [Fact]
+    public async Task ApplyWorkerEventAsync_UpdatesProgressRefreshesItemAndDispatchesNextJobImmediately()
+    {
+        string dbPath = Path.Combine(_tempDir, "ws_events.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 1 };
+        List<Guid> refreshedItems = [];
+
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (itemId, _) =>
+            {
+                refreshedItems.Add(itemId);
+                return Task.CompletedTask;
+            },
+            NullLogger<JobManager>.Instance);
+
+        Guid item1 = Guid.NewGuid();
+        Guid item2 = Guid.NewGuid();
+        UpscaleJob job1 = manager.EnqueueJob(item1, "Ep 1", "/media/ep1.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080 });
+        UpscaleJob job2 = manager.EnqueueJob(item2, "Ep 2", "/media/ep2.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080 });
+
+        await manager.ReconcileAndDispatchAsync();
+        Assert.Single(worker.SubmittedRequests);
+
+        // Chunk progress event updates SQLite immediately
+        bool appliedChunk = await manager.ApplyWorkerEventAsync(new WorkerEventMessage
+        {
+            Event = "chunk_completed",
+            JobId = job1.Id,
+            State = "processing",
+            ProgressPercent = 50.0,
+            CompletedChunks = 2,
+            TotalChunks = 4,
+            AvgFps = 48.5,
+            EtaSeconds = 12.0
+        });
+        Assert.True(appliedChunk);
+        UpscaleJob mid = manager.GetJob(job1.Id)!;
+        Assert.Equal(50.0, mid.ProgressPercent);
+        Assert.Equal(2, mid.CompletedChunks);
+        Assert.Equal(4, mid.TotalChunks);
+
+        // Completion event marks completed, triggers targeted refresh, and dispatches job 2 immediately
+        worker.Jobs[job1.Id].State = "completed";
+        worker.Jobs[job1.Id].ProgressPercent = 100.0;
+
+        bool appliedDone = await manager.ApplyWorkerEventAsync(new WorkerEventMessage
+        {
+            Event = "job_completed",
+            JobId = job1.Id,
+            State = "completed",
+            ProgressPercent = 100.0,
+            CompletedChunks = 4,
+            TotalChunks = 4
+        });
+        Assert.True(appliedDone);
+
+        UpscaleJob done = manager.GetJob(job1.Id)!;
+        Assert.Equal(UpscaleJobState.Completed, done.State);
+        Assert.True(done.LibraryRefreshed);
+        Assert.Contains(item1, refreshedItems);
+        Assert.Equal(2, worker.SubmittedRequests.Count);
+        Assert.Equal(job2.Id, worker.SubmittedRequests[1].JobId);
+    }
+
     public void Dispose()
     {
         try

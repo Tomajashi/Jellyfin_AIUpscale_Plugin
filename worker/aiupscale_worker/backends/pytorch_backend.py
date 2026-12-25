@@ -14,8 +14,49 @@ from aiupscale_worker.backends.base import (
     UpscaleBackend,
     run_tiled_inference,
 )
+from aiupscale_worker.pipeline.resize import resize_frame
 
 logger = logging.getLogger(__name__)
+
+
+def _resize_tensor_nchw_on_device(
+    tensor_nchw: Any,
+    target_size: tuple[int, int] | None,
+    torch_mod: Any,
+) -> Any:
+    """Resize an NCHW float tensor on device using antialiased bicubic interpolation."""
+    if target_size is None:
+        return tensor_nchw
+    out_w, out_h = target_size
+    if out_w <= 0 or out_h <= 0:
+        return tensor_nchw
+    if len(tensor_nchw.shape) == 4 and (
+        int(tensor_nchw.shape[3]) == out_w and int(tensor_nchw.shape[2]) == out_h
+    ):
+        return tensor_nchw
+
+    nn_mod = getattr(torch_mod, "nn", None)
+    functional = getattr(nn_mod, "functional", None) if nn_mod is not None else None
+    interpolate = getattr(functional, "interpolate", None) if functional is not None else None
+    if interpolate is None:
+        return tensor_nchw
+
+    float_t = tensor_nchw.to(dtype=torch_mod.float32)
+    try:
+        return interpolate(
+            float_t,
+            size=(out_h, out_w),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        )
+    except TypeError:
+        return interpolate(
+            float_t,
+            size=(out_h, out_w),
+            mode="bicubic",
+            align_corners=False,
+        )
 
 
 class PyTorchBackend(UpscaleBackend):
@@ -89,7 +130,12 @@ class PyTorchBackend(UpscaleBackend):
             self._active_precision,
         )
 
-    def _infer_single_tensor(self, frame_rgb: np.ndarray) -> np.ndarray:
+    def _infer_single_tensor(
+        self,
+        frame_rgb: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
         with self._infer_lock:
@@ -111,6 +157,7 @@ class PyTorchBackend(UpscaleBackend):
             )
             with torch.inference_mode():
                 out = self._model(tensor)
+                out = _resize_tensor_nchw_on_device(out, target_size, torch)
             out_np = (
                 out.squeeze(0)
                 .to(dtype=torch.float32)
@@ -124,33 +171,58 @@ class PyTorchBackend(UpscaleBackend):
             )
             return np.ascontiguousarray(out_np)
 
-    def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
+    def upscale_frame(
+        self,
+        frame_rgb: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
+        in_h, in_w = frame_rgb.shape[:2]
+        needs_tiling = (
+            self._tile_config.tile_size > 0
+            and (in_h > self._tile_config.tile_size or in_w > self._tile_config.tile_size)
+        )
+
         try:
-            return run_tiled_inference(
-                frame_rgb,
-                self._infer_single_tensor,
-                self._scale,
-                self._tile_config,
-            )
+            if not needs_tiling:
+                out = self._infer_single_tensor(frame_rgb, target_size=target_size)
+            else:
+                out = run_tiled_inference(
+                    frame_rgb,
+                    self._infer_single_tensor,
+                    self._scale,
+                    self._tile_config,
+                )
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             fallback_tile = TileConfig(tile_size=384, overlap=16)
             logger.warning("CUDA OOM during PyTorch inference; retrying with 384px tiles.")
             self._tile_config = fallback_tile
-            return run_tiled_inference(
+            out = run_tiled_inference(
                 frame_rgb,
                 self._infer_single_tensor,
                 self._scale,
                 fallback_tile,
             )
 
-    def upscale_batch(self, frames_rgb: list[np.ndarray]) -> list[np.ndarray]:
+        if target_size is not None and (
+            out.shape[1] != target_size[0] or out.shape[0] != target_size[1]
+        ):
+            return resize_frame(out, target_size[0], target_size[1])
+        return out
+
+    def upscale_batch(
+        self,
+        frames_rgb: list[np.ndarray],
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> list[np.ndarray]:
         if not frames_rgb:
             return []
         if self._tile_config.tile_size > 0 or len(frames_rgb) == 1:
-            return [self.upscale_frame(f) for f in frames_rgb]
+            return [self.upscale_frame(f, target_size=target_size) for f in frames_rgb]
 
         import torch  # type: ignore[import-untyped]
 
@@ -164,8 +236,10 @@ class PyTorchBackend(UpscaleBackend):
         try:
             with torch.inference_mode():
                 out = self._model(tensor)
+                out = _resize_tensor_nchw_on_device(out, target_size, torch)
             out_np = (
-                out.clamp_(0.0, 1.0)
+                out.to(dtype=torch.float32)
+                .clamp_(0.0, 1.0)
                 .mul_(255.0)
                 .round_()
                 .to(dtype=torch.uint8)
@@ -173,10 +247,19 @@ class PyTorchBackend(UpscaleBackend):
                 .cpu()
                 .numpy()
             )
-            return [np.ascontiguousarray(out_np[i]) for i in range(out_np.shape[0])]
+            results = [np.ascontiguousarray(out_np[i]) for i in range(out_np.shape[0])]
+            if target_size is not None:
+                out_w, out_h = target_size
+                results = [
+                    resize_frame(f, out_w, out_h)
+                    if (f.shape[1] != out_w or f.shape[0] != out_h)
+                    else f
+                    for f in results
+                ]
+            return results
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
-            return [self.upscale_frame(f) for f in frames_rgb]
+            return [self.upscale_frame(f, target_size=target_size) for f in frames_rgb]
 
     def unload(self) -> None:
         self._model = None

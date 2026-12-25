@@ -79,4 +79,16 @@ public interface IWorkerClient
         string sessionId,
         string filename,
         CancellationToken cancellationToken = default);
+
+    async Task<WorkerStreamResponse?> OpenRealtimeStreamAssetAsync(
+        string sessionId,
+        string filename,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerStreamAsset? asset = await GetRealtimeStreamAssetAsync(sessionId, filename, cancellationToken)
+            .ConfigureAwait(false);
+        return asset is null
+            ? null
+            : new WorkerStreamResponse(new MemoryStream(asset.Content, writable: false), asset.ContentType, asset.Content.Length);
+    }
 }

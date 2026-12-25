@@ -150,3 +150,45 @@ def test_ffmpeg_pipeline_preserves_exact_frame_count_and_dimensions(tmp_path: Pa
     assert out_meta.width == 640
     assert out_meta.height == 360
     assert count_video_frames(out) == count_video_frames(src) == 24
+
+
+def test_nvdec_decoder_falls_back_to_software_when_hwaccel_fails_before_frame_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiupscale_worker.pipeline import decoder as dec_mod
+
+    seen_hwaccel: list[bool] = []
+    expected_frame = np.full((16, 16, 3), 42, dtype=np.uint8)
+
+    class FakeDecoder:
+        def __init__(self, *args, use_hwaccel_cuda: bool = False, **kwargs) -> None:
+            self._hw = use_hwaccel_cuda
+            seen_hwaccel.append(use_hwaccel_cuda)
+
+        def __enter__(self):
+            return self
+
+        def frames(self):
+            if self._hw:
+                raise RuntimeError("CUDA NVDEC unsupported 10-bit H.264 profile")
+            yield expected_frame
+
+        def terminate(self) -> None:
+            return None
+
+        def __exit__(self, *args) -> None:
+            return None
+
+    monkeypatch.setattr(dec_mod, "FrameDecoder", FakeDecoder)
+    frames = list(
+        dec_mod.iter_decoded_frames_with_nvdec_fallback(
+            "hi10p_anime.mkv",
+            16,
+            16,
+            use_hwaccel_cuda=True,
+            gpu_index=0,
+        )
+    )
+    assert seen_hwaccel == [True, False]
+    assert len(frames) == 1
+    assert np.array_equal(frames[0], expected_frame)

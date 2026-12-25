@@ -419,3 +419,94 @@ public sealed class WorkerStreamAsset
 
     public string ContentType { get; init; } = "application/octet-stream";
 }
+
+/// <summary>
+/// Streaming HTTP response wrapper returned for real-time HLS media segments so
+/// ASP.NET Core streams bytes directly without buffering multi-MB chunks onto the LOH.
+/// </summary>
+public sealed class WorkerStreamResponse : IDisposable, IAsyncDisposable
+{
+    private readonly IDisposable[] _ownedResources;
+    private bool _disposed;
+
+    public WorkerStreamResponse(
+        Stream stream,
+        string contentType,
+        long? contentLength = null,
+        params IDisposable[] ownedResources)
+    {
+        Stream = stream;
+        ContentType = contentType;
+        ContentLength = contentLength;
+        _ownedResources = ownedResources;
+    }
+
+    public Stream Stream { get; }
+
+    public string ContentType { get; }
+
+    public long? ContentLength { get; }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        Stream.Dispose();
+        foreach (IDisposable resource in _ownedResources)
+        {
+            resource.Dispose();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        await Stream.DisposeAsync().ConfigureAwait(false);
+        foreach (IDisposable resource in _ownedResources)
+        {
+            resource.Dispose();
+        }
+    }
+}
+
+/// <summary>
+/// Event payload pushed by the worker over <c>WS /events</c>.
+/// </summary>
+public sealed class WorkerEventMessage
+{
+    [JsonPropertyName("event")]
+    public string Event { get; set; } = string.Empty;
+
+    [JsonPropertyName("job_id")]
+    public string? JobId { get; set; }
+
+    [JsonPropertyName("state")]
+    public string? State { get; set; }
+
+    [JsonPropertyName("progress_percent")]
+    public double? ProgressPercent { get; set; }
+
+    [JsonPropertyName("completed_chunks")]
+    public int? CompletedChunks { get; set; }
+
+    [JsonPropertyName("total_chunks")]
+    public int? TotalChunks { get; set; }
+
+    [JsonPropertyName("avg_fps")]
+    public double? AvgFps { get; set; }
+
+    [JsonPropertyName("eta_seconds")]
+    public double? EtaSeconds { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+}

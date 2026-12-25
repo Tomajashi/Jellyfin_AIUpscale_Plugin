@@ -148,10 +148,10 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `src/Jellyfin.Plugin.AIUpscale/Configuration/configPage.js`
 
 **Action Plan:**
-- [ ] Pass `gpu_scheduler: MultiGpuScheduler` into `BatchJobManager` and `RealtimeSessionManager`; acquire a `GpuLease` (`kind="batch"` / `kind="realtime"`) before loading models and release it in `finally:` / `stop()`.
-- [ ] Scope real-time preemption **per GPU**: only pause active batch jobs running on the *same* `gpu_index` selected for the real-time session so batch jobs on secondary GPUs continue uninterrupted.
-- [ ] Add `AIUPSCALE_MAX_SESSIONS` (default `4` or dynamically passed/synced) to `WorkerSettings` so setting `MaxRealtimeSessions > 2` in the Jellyfin Dashboard is honored by the worker.
-- [ ] Add UI controls for `GpuIndices` (enabled GPU checkboxes/list) in `configPage.html` / `configPage.js`, and remove unused local `CacheFolder` deletion from `CacheCleanupTask.cs` (or wire it cleanly if shared-mount cleanup is intended).
+- [x] Pass `gpu_scheduler: MultiGpuScheduler` into `BatchJobManager` and `RealtimeSessionManager`; acquire a `GpuLease` (`kind="batch"` / `kind="realtime"`) before loading models and release it in `finally:` / `stop()`.
+- [x] Scope real-time preemption **per GPU**: only pause active batch jobs running on the *same* `gpu_index` selected for the real-time session so batch jobs on secondary GPUs continue uninterrupted.
+- [x] Add `AIUPSCALE_MAX_SESSIONS` (default `4` or dynamically passed/synced) to `WorkerSettings` so setting `MaxRealtimeSessions > 2` in the Jellyfin Dashboard is honored by the worker.
+- [x] Add UI controls for `GpuIndices` (enabled GPU checkboxes/list) in `configPage.html` / `configPage.js`, and remove unused local `CacheFolder` deletion from `CacheCleanupTask.cs` (or wire it cleanly if shared-mount cleanup is intended).
 
 ---
 
@@ -168,9 +168,9 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `src/Jellyfin.Plugin.AIUpscale/Api/AIUpscaleController.cs`
 
 **Action Plan:**
-- [ ] **GPU-side target resize:** Pass optional `(out_w, out_h)` directly into `upscale_frame` / `upscale_batch` so TensorRT and PyTorch resize the `float16`/`float32` CUDA output tensor on GPU (`torch.nn.functional.interpolate(..., mode="bicubic", antialias=True)`) *before* clamping/casting to `uint8` and copying to CPU. (Cuts PCIe D2H transfer volume by up to 75% when running 4× models toward 1080p and removes CPU OpenCV Lanczos overhead.)
-- [ ] **Enable NVDEC (`use_hwaccel_cuda=True`):** Default `use_hwaccel_cuda=True` when `gpu.nvdec_supported` is true in both `frame_pipeline.py` and `hls_session.py`, with automatic retry using software decode if FFmpeg exits non-zero on unsupported profiles (such as 10-bit H.264 Hi10P).
-- [ ] **Eliminate Python/C# buffer copies:**
+- [x] **GPU-side target resize:** Pass optional `(out_w, out_h)` directly into `upscale_frame` / `upscale_batch` so TensorRT and PyTorch resize the `float16`/`float32` CUDA output tensor on GPU (`torch.nn.functional.interpolate(..., mode="bicubic", antialias=True)`) *before* clamping/casting to `uint8` and copying to CPU. (Cuts PCIe D2H transfer volume by up to 75% when running 4× models toward 1080p and removes CPU OpenCV Lanczos overhead.)
+- [x] **Enable NVDEC (`use_hwaccel_cuda=True`):** Default `use_hwaccel_cuda=True` when `gpu.nvdec_supported` is true in both `frame_pipeline.py` and `hls_session.py`, with automatic retry using software decode if FFmpeg exits non-zero on unsupported profiles (such as 10-bit H.264 Hi10P).
+- [x] **Eliminate Python/C# buffer copies:**
   - Use pre-allocated pinned host tensors (`torch.empty(..., pin_memory=True)`) and double-buffered CUDA streams to overlap H2D, TensorRT compute, and D2H.
   - Replace `enc_proc.stdin.write(np.ascontiguousarray(resized).tobytes())` with `enc_proc.stdin.write(memoryview(np.ascontiguousarray(resized)))` in `encoder.py` and `hls_session.py`.
   - Stream non-`.m3u8` segment responses in `WorkerClient.GetRealtimeStreamAssetAsync` + `AIUpscaleController.ProxyRealtimeStream` using `HttpCompletionOption.ResponseHeadersRead` and `Stream` passthrough instead of `ReadAsByteArrayAsync` (avoiding .NET Large Object Heap allocations on every 4K `.m4s` segment).
@@ -184,9 +184,9 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `worker/aiupscale_worker/realtime/session_manager.py`
 
 **Action Plan:**
-- [ ] Record `last_requested_segment_index` whenever `resolve_session_file` serves `seg_NNNNN.m4s`.
-- [ ] In `HlsSession._stream_loop`, compare `encoded_seconds = frames_processed / fps` against `played_seconds = last_requested_segment_index * segment_seconds`. When `encoded_seconds - played_seconds > max_lookahead_seconds` (e.g., `60s`), sleep in `0.2s` increments (checking `stop_flag`) until the client advances or seeks.
-- [ ] Optionally prune old `.m4s` segments more than `N` minutes behind `last_requested_segment_index` to bound `/cache/realtime` disk usage on long movies while still supporting short backward scrubs.
+- [x] Record `last_requested_segment_index` whenever `resolve_session_file` serves `seg_NNNNN.m4s`.
+- [x] In `HlsSession._stream_loop`, compare `encoded_seconds = frames_processed / fps` against `played_seconds = last_requested_segment_index * segment_seconds`. When `encoded_seconds - played_seconds > max_lookahead_seconds` (e.g., `60s`), sleep in `0.2s` increments (checking `stop_flag`) until the client advances or seeks.
+- [x] Optionally prune old `.m4s` segments more than `N` minutes behind `last_requested_segment_index` to bound `/cache/realtime` disk usage on long movies while still supporting short backward scrubs.
 
 ---
 
@@ -199,9 +199,9 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `src/Jellyfin.Plugin.AIUpscale/Web/aiupscale.js`
 
 **Action Plan:**
-- [ ] Add a `WorkerEventListener` (`BackgroundService`) that maintains a `ClientWebSocket` connection to `ws(s)://<worker>/events` (authenticated via `X-API-Key` header), immediately updating `JobStore`, triggering library refresh on `job_completed`, and dispatching the next queued job without waiting up to 60s for `ProcessQueueTask`. Keep `ProcessQueueTask` as a periodic fallback/reconciler.
-- [ ] Replace `libraryManager.ValidateMediaLibrary(...)` in `JobManager` with a targeted refresh of the specific item and its parent directory (`BaseItem.GetParent()?.ValidateChildren(...)` + `item.RefreshMetadata(...)`) so completing a 24-episode batch doesn't trigger 24 full-server disk scans.
-- [ ] In `aiupscale.js`, back off or pause the 8-second `/AIUpscale/Jobs` polling timer when the queue is empty and the tab is not actively queueing jobs (resume on modal enqueue or page visibility).
+- [x] Add a `WorkerEventListener` (`BackgroundService`) that maintains a `ClientWebSocket` connection to `ws(s)://<worker>/events` (authenticated via `X-API-Key` header), immediately updating `JobStore`, triggering library refresh on `job_completed`, and dispatching the next queued job without waiting up to 60s for `ProcessQueueTask`. Keep `ProcessQueueTask` as a periodic fallback/reconciler.
+- [x] Replace `libraryManager.ValidateMediaLibrary(...)` in `JobManager` with a targeted refresh of the specific item and its parent directory (`BaseItem.GetParent()?.ValidateChildren(...)` + `item.RefreshMetadata(...)`) so completing a 24-episode batch doesn't trigger 24 full-server disk scans.
+- [x] In `aiupscale.js`, back off or pause the 8-second `/AIUpscale/Jobs` polling timer when the queue is empty and the tab is not actively queueing jobs (resume on modal enqueue or page visibility).
 
 ---
 

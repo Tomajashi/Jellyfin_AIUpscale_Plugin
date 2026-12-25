@@ -181,6 +181,55 @@ export default function (view) {
     selectEl.value = current;
   }
 
+  function parseGpuIndicesText(raw) {
+    if (!raw || !String(raw).trim()) return [];
+    const seen = new Set();
+    const result = [];
+    String(raw).split(',').forEach((part) => {
+      const n = parseInt(part.trim(), 10);
+      if (!Number.isNaN(n) && n >= 0 && !seen.has(n)) {
+        seen.add(n);
+        result.push(n);
+      }
+    });
+    return result.sort((a, b) => a - b);
+  }
+
+  function renderGpuIndexCheckboxes(gpus) {
+    const container = view.querySelector('#GpuIndicesCheckboxes');
+    const textInput = view.querySelector('#GpuIndices');
+    if (!container) return;
+    const selected = new Set(parseGpuIndicesText(textInput ? textInput.value : ''));
+    container.innerHTML = '';
+    if (!gpus || gpus.length === 0) return;
+
+    gpus.forEach((g) => {
+      const label = document.createElement('label');
+      label.style.display = 'inline-flex';
+      label.style.alignItems = 'center';
+      label.style.gap = '6px';
+      label.style.cursor = 'pointer';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = String(g.index);
+      cb.checked = selected.has(g.index);
+      cb.addEventListener('change', () => {
+        const checked = Array.from(container.querySelectorAll('input[type="checkbox"]:checked'))
+          .map((el) => parseInt(el.value, 10))
+          .filter((n) => !Number.isNaN(n))
+          .sort((a, b) => a - b);
+        if (textInput) {
+          textInput.value = checked.join(',');
+        }
+      });
+      const text = document.createElement('span');
+      text.textContent = `GPU ${g.index}: ${g.name}`;
+      label.appendChild(cb);
+      label.appendChild(text);
+      container.appendChild(label);
+    });
+  }
+
   function loadConfig() {
     Dashboard.showLoadingMsg();
     ApiClient.getPluginConfiguration(AIUpscaleConfig.pluginUniqueId).then((config) => {
@@ -195,6 +244,11 @@ export default function (view) {
       view.querySelector('#DefaultCq').value = config.DefaultCq || 20;
       view.querySelector('#Precision').value = config.Precision || 'auto';
       view.querySelector('#RealtimeGpuIndex').value = config.RealtimeGpuIndex ?? -1;
+      const gpuIndicesInput = view.querySelector('#GpuIndices');
+      if (gpuIndicesInput) {
+        const list = Array.isArray(config.GpuIndices) ? config.GpuIndices : [];
+        gpuIndicesInput.value = list.join(',');
+      }
       view.querySelector('#AllowCpuEncodeFallback').checked = config.AllowCpuEncodeFallback !== false;
       view.querySelector('#OutputMode').value = config.OutputMode || 'AlongsideAsVersion';
       view.querySelector('#OutputFolder').value = config.OutputFolder || '';
@@ -308,6 +362,7 @@ export default function (view) {
         const gpus = data.gpus || [];
         if (tabCount) tabCount.textContent = String(gpus.length);
         if (statVal) statVal.textContent = String(gpus.length);
+        renderGpuIndexCheckboxes(gpus);
 
         tbody.innerHTML = '';
         if (gpus.length === 0) {
@@ -1007,6 +1062,10 @@ export default function (view) {
       config.Precision = view.querySelector('#Precision').value;
       const rtGpu = parseInt(view.querySelector('#RealtimeGpuIndex').value, 10);
       config.RealtimeGpuIndex = Number.isNaN(rtGpu) ? -1 : rtGpu;
+      const gpuIndicesInput = view.querySelector('#GpuIndices');
+      if (gpuIndicesInput) {
+        config.GpuIndices = parseGpuIndicesText(gpuIndicesInput.value);
+      }
       config.AllowCpuEncodeFallback = view.querySelector('#AllowCpuEncodeFallback').checked;
       config.AnimationModelId = view.querySelector('#AnimationModelId').value || 'auto';
       config.LiveActionModelId = view.querySelector('#LiveActionModelId').value || 'auto';

@@ -20,7 +20,11 @@ from aiupscale_worker.backends.tensorrt_backend import create_backend
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
-from aiupscale_worker.pipeline.decoder import FrameDecoder, VideoMetadata, probe_video
+from aiupscale_worker.pipeline.decoder import (
+    VideoMetadata,
+    iter_decoded_frames_with_nvdec_fallback,
+    probe_video,
+)
 from aiupscale_worker.pipeline.encoder import (
     ALLOWED_PRESETS,
     AllowedCodec,
@@ -220,6 +224,8 @@ class HlsSession:
         gpu: GpuCapabilities | None,
         ffmpeg_path: str = "ffmpeg",
         ffprobe_path: str = "ffprobe",
+        max_lookahead_seconds: float = 60.0,
+        prune_behind_seconds: float = 180.0,
     ) -> None:
         self.session_id = session_id
         self.session_dir = session_dir
@@ -229,6 +235,9 @@ class HlsSession:
         self._gpu = gpu
         self._ffmpeg_path = ffmpeg_path
         self._ffprobe_path = ffprobe_path
+        min_lookahead = (request.lookahead_segments + 2) * request.segment_seconds
+        self._max_lookahead_seconds = max(max_lookahead_seconds, min_lookahead)
+        self._prune_behind_seconds = max(0.0, prune_behind_seconds)
 
         self._meta: VideoMetadata = probe_video(request.source_path, ffprobe_path=ffprobe_path)
         self._out_w, self._out_h = compute_target_dimensions(
@@ -245,6 +254,8 @@ class HlsSession:
         self._frames_processed = 0
         self._avg_fps = 0.0
         self._last_access = time.monotonic()
+        self._last_requested_segment_index = -1
+        self._pruned_up_to = -1
 
         self._stop_event = threading.Event()
         self._pipeline_thread: threading.Thread | None = None
@@ -256,8 +267,40 @@ class HlsSession:
     def last_access_monotonic(self) -> float:
         return self._last_access
 
+    @property
+    def last_requested_segment_index(self) -> int:
+        with self._lock:
+            return self._last_requested_segment_index
+
     def touch(self) -> None:
         self._last_access = time.monotonic()
+
+    def record_segment_request(self, segment_index: int) -> None:
+        """Record the latest segment served to the client and prune stale segments behind it."""
+        self.touch()
+        with self._lock:
+            if segment_index > self._last_requested_segment_index:
+                self._last_requested_segment_index = segment_index
+            played_idx = self._last_requested_segment_index
+
+        if self._prune_behind_seconds > 0 and played_idx > 0:
+            keep_segments = max(1, int(self._prune_behind_seconds / self._request.segment_seconds))
+            prune_cutoff = played_idx - keep_segments
+            if prune_cutoff > self._pruned_up_to:
+                for idx in range(max(0, self._pruned_up_to + 1), prune_cutoff):
+                    seg_file = self.session_dir / f"seg_{idx:05d}.m4s"
+                    with contextlib.suppress(OSError):
+                        seg_file.unlink(missing_ok=True)
+                self._pruned_up_to = prune_cutoff - 1
+
+    def _should_throttle_lookahead(self) -> bool:
+        with self._lock:
+            frames = self._frames_processed
+            played_idx = max(0, self._last_requested_segment_index)
+        fps = max(self._meta.fps, 1.0)
+        encoded_seconds = frames / fps
+        played_seconds = played_idx * self._request.segment_seconds
+        return (encoded_seconds - played_seconds) > self._max_lookahead_seconds
 
     def info(self) -> RealtimeSessionInfo:
         with self._lock:
@@ -365,6 +408,8 @@ class HlsSession:
             self._error = None
             self._frames_processed = 0
             self._avg_fps = 0.0
+            self._last_requested_segment_index = -1
+            self._pruned_up_to = -1
 
         thread = threading.Thread(
             target=self._stream_loop,
@@ -400,26 +445,29 @@ class HlsSession:
         decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=8)
         errors: list[BaseException] = []
 
+        use_hwaccel = bool(self._gpu is not None and self._gpu.nvdec_supported)
+        gpu_idx = self._gpu.index if self._gpu is not None else 0
+
         def decode_worker() -> None:
             try:
-                with FrameDecoder(
+                for frame in iter_decoded_frames_with_nvdec_fallback(
                     self._request.source_path,
                     self._meta.width,
                     self._meta.height,
                     ffmpeg_path=self._ffmpeg_path,
-                    use_hwaccel_cuda=False,
+                    use_hwaccel_cuda=use_hwaccel,
+                    gpu_index=gpu_idx,
                     start_seconds=start_seconds if start_seconds > 0 else None,
-                ) as dec:
-                    for frame in dec.frames():
-                        if stop_flag.is_set():
-                            dec.terminate()
+                    stop_event=stop_flag,
+                ):
+                    if stop_flag.is_set():
+                        break
+                    while not stop_flag.is_set():
+                        try:
+                            decode_q.put(frame, timeout=0.1)
                             break
-                        while not stop_flag.is_set():
-                            try:
-                                decode_q.put(frame, timeout=0.1)
-                                break
-                            except queue.Full:
-                                continue
+                        except queue.Full:
+                            continue
             except BaseException as exc:
                 if not stop_flag.is_set():
                     errors.append(exc)
@@ -442,15 +490,25 @@ class HlsSession:
             )
             assert enc_proc.stdin is not None
             while not stop_flag.is_set():
+                while not stop_flag.is_set() and self._should_throttle_lookahead():
+                    time.sleep(0.2)
+                if stop_flag.is_set():
+                    break
                 try:
                     frame = decode_q.get(timeout=0.1)
                 except queue.Empty:
                     continue
                 if frame is None:
                     break
-                upscaled = self._backend.upscale_frame(frame)
-                resized = resize_frame(upscaled, self._out_w, self._out_h)
-                enc_proc.stdin.write(np.ascontiguousarray(resized).tobytes())
+                upscaled = self._backend.upscale_frame(
+                    frame, target_size=(self._out_w, self._out_h)
+                )
+                resized = (
+                    upscaled
+                    if (upscaled.shape[1] == self._out_w and upscaled.shape[0] == self._out_h)
+                    else resize_frame(upscaled, self._out_w, self._out_h)
+                )
+                enc_proc.stdin.write(memoryview(np.ascontiguousarray(resized)))
                 with self._lock:
                     self._frames_processed += 1
                     elapsed = max(time.perf_counter() - started, 1e-6)

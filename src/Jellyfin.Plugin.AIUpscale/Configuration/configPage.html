@@ -738,6 +738,12 @@
                     <input id="RealtimeGpuIndex" name="RealtimeGpuIndex" type="number" is="emby-input" min="-1" max="15" />
                     <div class="fieldDescription">On multi-GPU servers (e.g. multi-Tesla hosts), reserve one GPU for real-time playback while batch jobs run on other GPUs.</div>
                   </div>
+                  <div class="inputContainer" style="margin-top: 12px;">
+                    <label class="inputLabel inputLabelUnfocused" for="GpuIndices">Enabled GPU Indices (empty = all detected GPUs)</label>
+                    <div id="GpuIndicesCheckboxes" style="display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 8px 0;"></div>
+                    <input id="GpuIndices" name="GpuIndices" type="text" is="emby-input" placeholder="Auto (all GPUs), e.g. 0,1" />
+                    <div class="fieldDescription">Select specific NVIDIA GPU indices to allow for AI upscaling, or leave unchecked/blank to use all detected GPUs.</div>
+                  </div>
                 </div>
               </div>
             </div>

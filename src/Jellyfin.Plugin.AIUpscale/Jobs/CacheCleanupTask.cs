@@ -67,26 +67,6 @@ public sealed class CacheCleanupTask : IScheduledTask
                 }
 
                 await _worker.CancelBatchJobAsync(job.Id, deleteCache: true, cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(config.CacheFolder))
-                {
-                    string cacheRoot = Path.GetFullPath(config.CacheFolder)
-                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    string localJobCache = Path.GetFullPath(Path.Combine(cacheRoot, job.Id));
-                    string expectedPrefix = cacheRoot + Path.DirectorySeparatorChar;
-                    if (!localJobCache.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _logger.LogWarning(
-                            "Refusing to delete cache path '{Path}' outside configured CacheFolder '{Root}'.",
-                            localJobCache,
-                            cacheRoot);
-                        continue;
-                    }
-
-                    if (Directory.Exists(localJobCache))
-                    {
-                        Directory.Delete(localJobCache, recursive: true);
-                    }
-                }
             }
             catch (Exception ex)
             {

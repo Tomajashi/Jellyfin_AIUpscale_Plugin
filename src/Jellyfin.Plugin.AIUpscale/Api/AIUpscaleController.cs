@@ -1194,8 +1194,8 @@ public class AIUpscaleController : ControllerBase
             return authFailure;
         }
 
-        WorkerStreamAsset? asset = await _sessionManager
-            .GetStreamAssetAsync(sessionId, file, cancellationToken)
+        WorkerStreamResponse? asset = await _sessionManager
+            .OpenStreamAssetAsync(sessionId, file, cancellationToken)
             .ConfigureAwait(false);
 
         if (asset is null)
@@ -1203,10 +1203,16 @@ public class AIUpscaleController : ControllerBase
             return NotFound();
         }
 
+        Response.RegisterForDisposeAsync(asset);
+        if (asset.ContentLength.HasValue)
+        {
+            Response.ContentLength = asset.ContentLength.Value;
+        }
+
         Response.Headers.CacheControl = file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
             ? "no-store"
             : "private, max-age=60";
-        return File(asset.Content, asset.ContentType);
+        return File(asset.Stream, asset.ContentType);
     }
 
     /// <summary>

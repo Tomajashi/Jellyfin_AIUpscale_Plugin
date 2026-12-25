@@ -196,7 +196,7 @@ class FrameEncoder:
     def write_frame(self, frame_rgb: np.ndarray) -> None:
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("FrameEncoder must be opened via context manager.")
-        self._proc.stdin.write(np.ascontiguousarray(frame_rgb).tobytes())
+        self._proc.stdin.write(memoryview(np.ascontiguousarray(frame_rgb)))
         self._frames_written += 1
 
     def terminate(self) -> None:

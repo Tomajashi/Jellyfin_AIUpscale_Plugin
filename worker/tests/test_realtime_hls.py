@@ -274,6 +274,14 @@ def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path
         playlist = mgr.resolve_session_file(info.session_id, "index.m3u8")
         assert playlist is not None
 
+        # Wait briefly for this 2.5s clip to emit #EXT-X-ENDLIST so ffprobe/ffmpeg
+        # does not treat it as an open live HLS stream and race with Windows file renames.
+        end_deadline = time.monotonic() + 10.0
+        while time.monotonic() < end_deadline:
+            if "#EXT-X-ENDLIST" in playlist.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+
         # Decode first RGB frame from the generated HLS playlist and verify it is blue (not red!)
         probe = subprocess.run(
             [
@@ -292,6 +300,7 @@ def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path
                 "pipe:1",
             ],
             capture_output=True,
+            timeout=15,
             check=True,
         )
         assert len(probe.stdout) >= info.output_width * info.output_height * 3
@@ -355,3 +364,57 @@ def test_realtime_api_rejects_disallowed_media_root_and_invalid_codec_preset(
         assert resp_bad_preset.status_code == 422
     finally:
         app.state.session_manager.shutdown()
+
+
+def test_hls_session_lookahead_throttling_and_old_segment_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiupscale_worker.pipeline.decoder import VideoMetadata
+    from aiupscale_worker.realtime import hls_session as hls_mod
+
+    monkeypatch.setattr(
+        hls_mod,
+        "probe_video",
+        lambda *_a, **_kw: VideoMetadata(
+            path="sample.mkv",
+            width=1280,
+            height=720,
+            fps=24.0,
+            fps_rational="24/1",
+            duration_seconds=600.0,
+        ),
+    )
+
+    session_dir = tmp_path / "sess"
+    session_dir.mkdir()
+    for idx in range(12):
+        (session_dir / f"seg_{idx:05d}.m4s").write_bytes(b"seg")
+
+    session = hls_mod.HlsSession(
+        session_id="throttle-test",
+        session_dir=session_dir,
+        request=RealtimeSessionRequest(
+            source_path="sample.mkv",
+            segment_seconds=2.0,
+            lookahead_segments=2,
+        ),
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        gpu=None,
+        max_lookahead_seconds=10.0,
+        prune_behind_seconds=6.0,
+    )
+
+    # Encoded 12s (288 frames @ 24fps) while client is at segment 0 -> exceeds 10s lookahead
+    session._frames_processed = 288
+    assert session._should_throttle_lookahead() is True
+
+    # Client advances to segment 8 (16s played) -> lookahead unblocks & old segments (< 5) pruned
+    session.record_segment_request(8)
+    assert session.last_requested_segment_index == 8
+    assert session._should_throttle_lookahead() is False
+    assert not (session_dir / "seg_00000.m4s").exists()
+    assert not (session_dir / "seg_00004.m4s").exists()
+    assert (session_dir / "seg_00005.m4s").exists()
+    assert (session_dir / "seg_00008.m4s").exists()

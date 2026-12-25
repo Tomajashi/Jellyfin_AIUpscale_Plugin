@@ -97,6 +97,28 @@ class WorkerSettings(BaseSettings):
     realtime_gpu_index: int | None = Field(
         default=None, description="Optional dedicated GPU index reserved for real-time sessions."
     )
+    allowed_gpu_indices: Annotated[list[int], NoDecode] = Field(
+        default_factory=list,
+        description="Optional list of enabled GPU indices (empty = all detected GPUs).",
+    )
+    max_sessions: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+        description="Maximum concurrent real-time HLS upscaling sessions.",
+    )
+    realtime_max_lookahead_seconds: float = Field(
+        default=60.0,
+        ge=10.0,
+        le=600.0,
+        description="Max seconds ahead of client playback a real-time HLS session encodes.",
+    )
+    realtime_prune_behind_seconds: float = Field(
+        default=180.0,
+        ge=0.0,
+        le=3600.0,
+        description="Prune .m4s segments older than N seconds behind playback (0 disables).",
+    )
 
     @field_validator("port")
     @classmethod
@@ -129,6 +151,27 @@ class WorkerSettings(BaseSettings):
         if isinstance(value, (list, tuple, set)):
             return [Path(item) for item in value if str(item).strip()]
         raise ValueError("AIUPSCALE_ALLOWED_MEDIA_ROOTS must be a list of paths or comma string.")
+
+    @field_validator("allowed_gpu_indices", mode="before")
+    @classmethod
+    def parse_allowed_gpu_indices(cls, value: Any) -> list[int]:
+        if value is None:
+            return []
+        if isinstance(value, int):
+            return [value]
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if not isinstance(parsed, list):
+                    raise ValueError("AIUPSCALE_ALLOWED_GPU_INDICES JSON value must be a list.")
+                return [int(item) for item in parsed]
+            return [int(part.strip()) for part in raw.split(",") if part.strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [int(item) for item in value]
+        raise ValueError("AIUPSCALE_ALLOWED_GPU_INDICES must be a list of integers or CSV string.")
 
     def validate_api_key_security(self) -> None:
         """Fail closed unless a strong non-default API key is set or insecure mode is opted in."""

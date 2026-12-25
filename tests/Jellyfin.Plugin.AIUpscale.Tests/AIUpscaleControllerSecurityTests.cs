@@ -417,16 +417,16 @@ public class AIUpscaleControllerSecurityTests : IDisposable
         Assert.IsType<UnauthorizedResult>(await controller.GetRealtimeSubtitles(stored.SessionId, 1, "ass", st: null));
 
         // Unauthenticated caller WITH valid stream token succeeds (e.g. JMP mpv)
-        Assert.IsType<FileContentResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: stored.StreamToken));
+        Assert.IsType<FileStreamResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: stored.StreamToken));
         Assert.IsType<FileStreamResult>(await controller.GetRealtimeSubtitles(stored.SessionId, 1, "ass", st: stored.StreamToken));
 
         // Alice (owner) succeeds without token
         SetUser(controller, alice.Id, isAdmin: false);
-        Assert.IsType<FileContentResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
+        Assert.IsType<FileStreamResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
 
         // Admin succeeds without token and can stop the session
         SetUser(controller, admin.Id, isAdmin: true);
-        Assert.IsType<FileContentResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
+        Assert.IsType<FileStreamResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
         Assert.IsType<OkObjectResult>(await controller.StopRealtimeSession(stored.SessionId, CancellationToken.None));
     }
 
