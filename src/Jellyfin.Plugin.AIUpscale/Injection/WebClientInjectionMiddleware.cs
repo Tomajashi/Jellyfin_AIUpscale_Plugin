@@ -222,13 +222,8 @@ public sealed class WebClientInjectionMiddleware
             (HttpMethods.IsPost(context.Request.Method) || HttpMethods.IsGet(context.Request.Method)) &&
             TryExtractPlaybackInfoItemId(context.Request.Path, out Guid itemId))
         {
-            Guid? callerUserId = ResolveUserId(context);
-            RealtimeSessionRecord? activeSession = _realtimeSessions.GetActiveSessionForItem(itemId, callerUserId);
-            if (activeSession is not null)
-            {
-                await HandlePlaybackInfoOverrideAsync(context, activeSession).ConfigureAwait(false);
-                return;
-            }
+            await HandlePlaybackInfoOverrideAsync(context, itemId).ConfigureAwait(false);
+            return;
         }
 
         await _next(context).ConfigureAwait(false);
@@ -292,7 +287,7 @@ public sealed class WebClientInjectionMiddleware
         }
     }
 
-    private async Task HandlePlaybackInfoOverrideAsync(HttpContext context, RealtimeSessionRecord activeSession)
+    private async Task HandlePlaybackInfoOverrideAsync(HttpContext context, Guid itemId)
     {
         context.Request.Headers.Remove("Accept-Encoding");
 
@@ -302,13 +297,25 @@ public sealed class WebClientInjectionMiddleware
 
         try
         {
+            // Execute downstream pipeline first so Jellyfin authenticates & authorizes the caller.
             await _next(context).ConfigureAwait(false);
 
             buffer.Position = 0;
             bool isJson = context.Response.StatusCode == StatusCodes.Status200OK
                 && (context.Response.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true);
 
-            if (!isJson)
+            if (!isJson || _realtimeSessions is null)
+            {
+                await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
+                return;
+            }
+
+            Guid? callerUserId = ResolveAuthenticatedUserId(context);
+            RealtimeSessionRecord? activeSession = callerUserId.HasValue
+                ? _realtimeSessions.GetActiveSessionForItem(itemId, callerUserId.Value)
+                : null;
+
+            if (activeSession is null)
             {
                 await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
                 return;
@@ -340,7 +347,7 @@ public sealed class WebClientInjectionMiddleware
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to rewrite PlaybackInfo response for active AI session {SessionId}; returning original response.", activeSession.SessionId);
+            _logger.LogWarning(ex, "Failed to rewrite PlaybackInfo response for item {ItemId}; returning original response.", itemId);
             if (!context.Response.HasStarted && buffer.Length > 0)
             {
                 buffer.Position = 0;
@@ -357,20 +364,18 @@ public sealed class WebClientInjectionMiddleware
         }
     }
 
-    private static Guid? ResolveUserId(HttpContext context)
+    private static Guid? ResolveAuthenticatedUserId(HttpContext context)
     {
-        string? claimId = context.User?.FindFirstValue("Jellyfin-UserId")
-            ?? context.User?.FindFirstValue(ClaimTypes.NameIdentifier);
+        if (context.User?.Identity?.IsAuthenticated != true)
+        {
+            return null;
+        }
+
+        string? claimId = context.User.FindFirstValue("Jellyfin-UserId")
+            ?? context.User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (Guid.TryParse(claimId, out Guid parsedClaim) && parsedClaim != Guid.Empty)
         {
             return parsedClaim;
-        }
-
-        string? queryUserId = context.Request.Query["userId"].FirstOrDefault()
-            ?? context.Request.Query["UserId"].FirstOrDefault();
-        if (Guid.TryParse(queryUserId, out Guid parsedQuery) && parsedQuery != Guid.Empty)
-        {
-            return parsedQuery;
         }
 
         return null;

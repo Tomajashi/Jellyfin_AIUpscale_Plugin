@@ -16,7 +16,7 @@ from typing import Any
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from aiupscale_worker import __version__
 from aiupscale_worker.auth import verify_api_key
@@ -25,9 +25,9 @@ from aiupscale_worker.backends.tensorrt_backend import (
     create_backend,
     get_tensorrt_version,
 )
-from aiupscale_worker.batch.job_runner import BatchJobManager, EventBus
+from aiupscale_worker.batch.job_runner import BatchJobManager, EventBus, validate_job_id
 from aiupscale_worker.batch.manifest import JobManifest, JobSettings
-from aiupscale_worker.config import WorkerSettings, get_settings
+from aiupscale_worker.config import WorkerSettings, get_settings, validate_media_path
 from aiupscale_worker.detection.visual_classifier import (
     VisualClassificationResult,
     classify_video_visually,
@@ -72,6 +72,13 @@ class CreateJobRequest(BaseModel):
     output_path: str
     settings: JobSettings = Field(default_factory=JobSettings)
     auto_start: bool = True
+
+    @field_validator("job_id")
+    @classmethod
+    def check_job_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_job_id(value)
 
 
 class VisualClassifyRequest(BaseModel):
@@ -329,6 +336,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     @app.post("/jobs", dependencies=[Depends(verify_api_key)], status_code=202)
     def create_job(req: CreateJobRequest) -> JobManifest:
         try:
+            validate_media_path(req.source_path, resolved.allowed_media_roots)
+            validate_media_path(req.output_path, resolved.allowed_media_roots)
             return batch_manager.submit_job(
                 source_path=req.source_path,
                 output_path=req.output_path,
@@ -336,6 +345,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
                 job_id=req.job_id,
                 auto_start=req.auto_start,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -349,6 +360,10 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.get("/jobs/{job_id}", dependencies=[Depends(verify_api_key)])
     def get_job(job_id: str) -> JobManifest:
+        try:
+            validate_job_id(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         job = batch_manager.get_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -356,6 +371,10 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.post("/jobs/{job_id}/pause", dependencies=[Depends(verify_api_key)])
     def pause_job(job_id: str) -> JobManifest:
+        try:
+            validate_job_id(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         job = batch_manager.pause_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -363,6 +382,10 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.post("/jobs/{job_id}/resume", dependencies=[Depends(verify_api_key)])
     def resume_job(job_id: str) -> JobManifest:
+        try:
+            validate_job_id(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         job = batch_manager.resume_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -370,6 +393,10 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.delete("/jobs/{job_id}", dependencies=[Depends(verify_api_key)])
     def delete_job(job_id: str, delete_cache: bool = False) -> dict[str, Any]:
+        try:
+            validate_job_id(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         found = batch_manager.cancel_job(job_id, delete_cache=delete_cache)
         if not found:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
@@ -377,8 +404,14 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.websocket("/events")
     async def events_ws(websocket: WebSocket) -> None:
+        try:
+            resolved.validate_api_key_security()
+        except ValueError:
+            await websocket.close(code=4401)
+            return
+
         expected = resolved.api_key.strip()
-        if expected:
+        if expected or not resolved.allow_insecure_no_auth:
             provided = (
                 websocket.headers.get("x-api-key")
                 or websocket.query_params.get("api_key")
@@ -410,12 +443,17 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     @app.post("/classify/visual", dependencies=[Depends(verify_api_key)])
     def classify_visual(req: VisualClassifyRequest) -> VisualClassificationResult:
         try:
+            validate_media_path(req.video_path, resolved.allowed_media_roots)
             return classify_video_visually(
                 req.video_path,
                 num_samples=req.num_samples,
                 ffmpeg_path=resolved.ffmpeg_path,
                 ffprobe_path=resolved.ffprobe_path,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -426,7 +464,10 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     @app.post("/sessions", dependencies=[Depends(verify_api_key)], status_code=201)
     def create_session(req: RealtimeSessionRequest) -> RealtimeSessionInfo:
         try:
+            validate_media_path(req.source_path, resolved.allowed_media_roots)
             return session_manager.start_session(req)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SessionCapacityError as exc:
@@ -516,6 +557,10 @@ def cli(argv: list[str] | None = None) -> None:
     configure_logging(level=settings.log_level, json_format=(settings.log_format == "json"))
 
     if args.command in (None, "serve"):
+        try:
+            settings.validate_api_key_security()
+        except ValueError as exc:
+            raise SystemExit(f"Security configuration error: {exc}") from exc
         host = getattr(args, "host", None) or settings.host
         port = getattr(args, "port", None)
         resolved_port = port if port is not None else settings.port

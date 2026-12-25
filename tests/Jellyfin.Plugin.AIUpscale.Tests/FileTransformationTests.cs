@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -211,5 +212,121 @@ public class FileTransformationTests
         Assert.Equal("Encode", streams[4]!["DeliveryMethod"]!.GetValue<string>());
         Assert.False(streams[4]!["IsExternal"]!.GetValue<bool>());
         Assert.Null(streams[4]!["DeliveryUrl"]);
+    }
+
+    private sealed class MinimalRealtimeWorker : IWorkerClient
+    {
+        public Task<WorkerHealthResponse> GetHealthAsync(CancellationToken ct = default) => Task.FromResult(new WorkerHealthResponse { Status = "ok" });
+        public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
+        public Task<WorkerGpuStatusResponse> GetGpuStatusAsync(bool probeEncoders = false, CancellationToken ct = default) => Task.FromResult(new WorkerGpuStatusResponse());
+        public Task<List<WorkerModelStatus>> GetModelsAsync(CancellationToken ct = default) => Task.FromResult(new List<WorkerModelStatus>());
+        public Task InstallModelAsync(string modelId, CancellationToken ct = default) => Task.CompletedTask;
+        public Task DeleteModelAsync(string modelId, CancellationToken ct = default) => Task.CompletedTask;
+        public Task BuildEngineAsync(string modelId, int gpuIndex = 0, string precision = "auto", CancellationToken ct = default) => Task.CompletedTask;
+        public Task<WorkerBenchmarkResult> BenchmarkModelAsync(string modelId, string inputProfile = "720p", int gpuIndex = 0, string precision = "auto", CancellationToken ct = default) => Task.FromResult(new WorkerBenchmarkResult());
+        public Task<List<WorkerBenchmarkResult>> GetBenchmarksAsync(CancellationToken ct = default) => Task.FromResult(new List<WorkerBenchmarkResult>());
+        public Task<WorkerJobManifest> SubmitBatchJobAsync(WorkerCreateJobRequest request, CancellationToken ct = default) => Task.FromResult(new WorkerJobManifest());
+        public Task<List<WorkerJobManifest>> GetBatchJobsAsync(CancellationToken ct = default) => Task.FromResult(new List<WorkerJobManifest>());
+        public Task<WorkerJobManifest?> GetBatchJobAsync(string jobId, CancellationToken ct = default) => Task.FromResult<WorkerJobManifest?>(null);
+        public Task<WorkerJobManifest?> PauseBatchJobAsync(string jobId, CancellationToken ct = default) => Task.FromResult<WorkerJobManifest?>(null);
+        public Task<WorkerJobManifest?> ResumeBatchJobAsync(string jobId, CancellationToken ct = default) => Task.FromResult<WorkerJobManifest?>(null);
+        public Task<bool> CancelBatchJobAsync(string jobId, bool deleteCache = false, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(string videoPath, int numSamples = 8, CancellationToken ct = default) => Task.FromResult(new WorkerVisualClassificationResult());
+        public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(WorkerStartSessionRequest request, CancellationToken ct = default)
+            => Task.FromResult(new WorkerRealtimeSessionInfo
+            {
+                SessionId = "rt-mw-1",
+                ModelId = request.ModelId,
+                OutputWidth = request.TargetWidth ?? 1920,
+                OutputHeight = request.TargetHeight,
+                State = "streaming"
+            });
+        public Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(string sessionId, double positionSeconds, CancellationToken ct = default) => Task.FromResult<WorkerRealtimeSessionInfo?>(null);
+        public Task<bool> StopRealtimeSessionAsync(string sessionId, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(string sessionId, string filename, CancellationToken ct = default) => Task.FromResult<WorkerStreamAsset?>(null);
+    }
+
+    [Fact]
+    public async Task WebClientInjectionMiddleware_AuthenticatesDownstreamFirstAndIsolatesPlaybackInfoPerUser()
+    {
+        var config = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 2 };
+        var sessionMgr = new RealtimeSessionManager(
+            new MinimalRealtimeWorker(),
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid itemId = Guid.NewGuid();
+        Guid userA = Guid.NewGuid();
+        Guid userB = Guid.NewGuid();
+
+        RealtimeSessionRecord sessionA = await sessionMgr.StartSessionAsync(
+            itemId,
+            "/media/movie.mkv",
+            userA,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest { ItemId = itemId, ModelId = "lanczos_2x" });
+
+        const string originalPayload = """
+            {"MediaSources":[{"Id":"abc","SupportsDirectPlay":true,"SupportsTranscoding":true,"TranscodingUrl":null,"MediaStreams":[]}]}
+            """;
+
+        // Downstream pipeline populates context.User (simulating ASP.NET Core auth middleware running AFTER startup filter).
+        Guid? downstreamAuthUser = null;
+        var middleware = new WebClientInjectionMiddleware(
+            async ctx =>
+            {
+                if (downstreamAuthUser.HasValue)
+                {
+                    ctx.User = new ClaimsPrincipal(new ClaimsIdentity(
+                        [new Claim("Jellyfin-UserId", downstreamAuthUser.Value.ToString("N"))],
+                        "JellyfinAuth"));
+                }
+
+                ctx.Response.StatusCode = StatusCodes.Status200OK;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                await ctx.Response.WriteAsync(originalPayload);
+            },
+            NullLogger<WebClientInjectionMiddleware>.Instance,
+            sessionMgr);
+
+        // 1. User A authenticated by downstream middleware -> gets their own AI stream URL
+        downstreamAuthUser = userA;
+        var ctxA = new DefaultHttpContext();
+        ctxA.Request.Method = HttpMethods.Post;
+        ctxA.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        using var bodyA = new MemoryStream();
+        ctxA.Response.Body = bodyA;
+        await middleware.InvokeAsync(ctxA);
+        string respA = Encoding.UTF8.GetString(bodyA.ToArray());
+        Assert.Contains(sessionA.PlaylistUrl, respA, StringComparison.Ordinal);
+
+        // 2. User B authenticated by downstream middleware (even forging ?userId=userA!) -> must NOT get User A's stream/token
+        downstreamAuthUser = userB;
+        var ctxB = new DefaultHttpContext();
+        ctxB.Request.Method = HttpMethods.Post;
+        ctxB.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxB.Request.QueryString = new QueryString($"?userId={userA:N}");
+        using var bodyB = new MemoryStream();
+        ctxB.Response.Body = bodyB;
+        await middleware.InvokeAsync(ctxB);
+        string respB = Encoding.UTF8.GetString(bodyB.ToArray());
+        Assert.Equal(originalPayload, respB);
+        Assert.DoesNotContain(sessionA.StreamToken, respB, StringComparison.Ordinal);
+
+        // 3. Unauthenticated request forging ?userId=userA -> must NOT get User A's stream/token
+        downstreamAuthUser = null;
+        var ctxAnon = new DefaultHttpContext();
+        ctxAnon.Request.Method = HttpMethods.Post;
+        ctxAnon.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxAnon.Request.QueryString = new QueryString($"?userId={userA:N}");
+        using var bodyAnon = new MemoryStream();
+        ctxAnon.Response.Body = bodyAnon;
+        await middleware.InvokeAsync(ctxAnon);
+        string respAnon = Encoding.UTF8.GetString(bodyAnon.ToArray());
+        Assert.Equal(originalPayload, respAnon);
+        Assert.DoesNotContain(sessionA.StreamToken, respAnon, StringComparison.Ordinal);
     }
 }

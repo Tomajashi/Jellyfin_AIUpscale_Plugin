@@ -15,9 +15,17 @@ def verify_api_key(
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> None:
-    """Validate X-API-Key or Bearer token when AIUPSCALE_API_KEY is configured."""
+    """Fail-closed API key authentication using X-API-Key or Bearer token."""
+    try:
+        settings.validate_api_key_security()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
     expected = settings.api_key.strip()
-    if not expected:
+    if not expected and settings.allow_insecure_no_auth:
         return
 
     provided = x_api_key

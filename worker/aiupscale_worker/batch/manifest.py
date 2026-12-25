@@ -11,6 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from aiupscale_worker.pipeline.encoder import AllowedCodec, AllowedPreset
+
 JobState = Literal[
     "queued",
     "analyzing",
@@ -43,16 +45,16 @@ class JobSettings(BaseModel):
     """Upscaling parameters captured when a batch job is created."""
 
     model_id: str = "lanczos_2x"
-    backend: str = "auto"
-    precision: str = "auto"
-    target_height: int = 1080
-    target_width: int | None = None
-    codec: str = "hevc_nvenc"
-    cq: int = 20
-    preset: str = "p4"
+    backend: Literal["auto", "tensorrt", "pytorch", "lanczos"] = "auto"
+    precision: Literal["auto", "fp16", "fp32", "bf16"] = "auto"
+    target_height: int = Field(default=1080, ge=240, le=4320)
+    target_width: int | None = Field(default=None, ge=320, le=7680)
+    codec: AllowedCodec = "hevc_nvenc"
+    cq: int = Field(default=20, ge=10, le=40)
+    preset: AllowedPreset = "p4"
     chunk_seconds: int = Field(default=45, ge=1, le=600)
     allow_cpu_fallback: bool = True
-    gpu_index: int = 0
+    gpu_index: int = Field(default=0, ge=0)
 
 
 class ChunkSpec(BaseModel):

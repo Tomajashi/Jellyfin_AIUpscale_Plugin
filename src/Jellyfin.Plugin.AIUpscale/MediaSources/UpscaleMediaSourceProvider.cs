@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Sessions;
@@ -192,11 +193,29 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         }
 
         PluginConfiguration config = _configProvider();
+        Guid authenticatedUserId = ResolveAuthenticatedUserId(_httpContextAccessor?.HttpContext?.User);
         PendingRealtimePlaybackOptions? pending = _sessionManager.ConsumePendingPlaybackOptions(itemId);
+        if (pending is not null &&
+            authenticatedUserId != Guid.Empty &&
+            pending.UserId != Guid.Empty &&
+            pending.UserId != authenticatedUserId)
+        {
+            // Never apply another user's pending playback options.
+            pending = null;
+        }
 
-        // Free any prior real-time session for this item so changing resolution/model stays within GPU session limits.
+        Guid effectiveUserId = authenticatedUserId != Guid.Empty
+            ? authenticatedUserId
+            : (pending?.UserId ?? Guid.Empty);
+        if (effectiveUserId == Guid.Empty)
+        {
+            throw new UnauthorizedAccessException(
+                "An authenticated Jellyfin user context is required to open a real-time AI upscale stream.");
+        }
+
+        // Free any prior real-time session for this item and user so changing resolution/model stays within GPU session limits.
         await _sessionManager
-            .StopSessionsForItemAsync(itemId, pending?.UserId, cancellationToken)
+            .StopSessionsForItemAsync(itemId, effectiveUserId, cancellationToken)
             .ConfigureAwait(false);
 
         IReadOnlyList<MediaStream> origStreams = item.GetMediaStreams();
@@ -212,7 +231,7 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         RealtimeSessionRecord record = await _sessionManager.StartSessionAsync(
             item.Id,
             item.Path,
-            pending?.UserId ?? Guid.Empty,
+            effectiveUserId,
             ContentMetadataSnapshot.FromBaseItem(item),
             metrics,
             new StartRealtimeUpscaleRequest
@@ -259,5 +278,17 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         }
 
         return null;
+    }
+
+    private static Guid ResolveAuthenticatedUserId(ClaimsPrincipal? principal)
+    {
+        if (principal?.Identity?.IsAuthenticated != true)
+        {
+            return Guid.Empty;
+        }
+
+        string? claimId = principal.FindFirstValue("Jellyfin-UserId")
+            ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
+        return Guid.TryParse(claimId, out Guid userId) ? userId : Guid.Empty;
     }
 }

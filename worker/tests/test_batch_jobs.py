@@ -245,16 +245,17 @@ def test_jobs_rest_api_and_websocket_events(tmp_path: Path) -> None:
     _generate_av_sample(src, duration=2, fps=24)
 
     settings = WorkerSettings(
-        api_key="batch-secret",
+        api_key="batch-secret-worker-key-1234",
         data_dir=tmp_path / "data",
         cache_dir=tmp_path / "cache",
+        allowed_media_roots=[tmp_path],
         runtime_tier="cpu-dev",
     )
     app = create_app(settings)
     client = TestClient(app)
-    headers = {"X-API-Key": "batch-secret"}
+    headers = {"X-API-Key": "batch-secret-worker-key-1234"}
 
-    with client.websocket_connect("/events?api_key=batch-secret") as ws:
+    with client.websocket_connect("/events?api_key=batch-secret-worker-key-1234") as ws:
         hello = ws.receive_json()
         assert hello["event"] == "connected"
 
@@ -291,3 +292,91 @@ def test_jobs_rest_api_and_websocket_events(tmp_path: Path) -> None:
     status_resp = client.get("/jobs/api-job-1", headers=headers)
     assert status_resp.status_code == 200
     assert status_resp.json()["state"] == "completed"
+
+
+def test_batch_api_rejects_job_id_traversal_disallowed_paths_and_invalid_codec_preset(
+    tmp_path: Path,
+) -> None:
+    allowed_dir = tmp_path / "media"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+    src = allowed_dir / "movie.mkv"
+    src.write_bytes(b"stub")
+
+    settings = WorkerSettings(
+        api_key="batch-security-test-key-9999",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[allowed_dir],
+        runtime_tier="cpu-dev",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"X-API-Key": "batch-security-test-key-9999"}
+
+    # Path traversal job_id rejected by Pydantic validator (422)
+    resp_bad_id = client.post(
+        "/jobs",
+        headers=headers,
+        json={
+            "job_id": "../escape",
+            "source_path": str(src),
+            "output_path": str(allowed_dir / "out.mkv"),
+        },
+    )
+    assert resp_bad_id.status_code == 422
+
+    # Direct manager call also rejects traversal job_id
+    with pytest.raises(ValueError, match="Invalid job_id"):
+        app.state.batch_manager.job_dir("../escape")
+
+    # Path parameter validation on GET/DELETE rejects invalid job_id (400)
+    assert client.get("/jobs/bad..id", headers=headers).status_code == 400
+    assert client.delete("/jobs/bad..id", headers=headers).status_code == 400
+
+    # Source or output outside allowed_media_roots returns 403
+    resp_outside_out = client.post(
+        "/jobs",
+        headers=headers,
+        json={
+            "job_id": "valid-job-1",
+            "source_path": str(src),
+            "output_path": str(outside_dir / "evil.mkv"),
+        },
+    )
+    assert resp_outside_out.status_code == 403
+
+    resp_outside_src = client.post(
+        "/jobs",
+        headers=headers,
+        json={
+            "job_id": "valid-job-2",
+            "source_path": str(outside_dir / "secret.mkv"),
+            "output_path": str(allowed_dir / "out.mkv"),
+        },
+    )
+    assert resp_outside_src.status_code == 403
+
+    # Arbitrary codec or preset rejected by strict Literal allow-lists (422)
+    resp_bad_codec = client.post(
+        "/jobs",
+        headers=headers,
+        json={
+            "source_path": str(src),
+            "output_path": str(allowed_dir / "out.mkv"),
+            "settings": {"codec": "rawvideo"},
+        },
+    )
+    assert resp_bad_codec.status_code == 422
+
+    resp_bad_preset = client.post(
+        "/jobs",
+        headers=headers,
+        json={
+            "source_path": str(src),
+            "output_path": str(allowed_dir / "out.mkv"),
+            "settings": {"preset": "veryslow"},
+        },
+    )
+    assert resp_bad_preset.status_code == 422

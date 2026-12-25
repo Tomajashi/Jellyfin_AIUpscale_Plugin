@@ -62,14 +62,15 @@ def test_realtime_hls_session_streams_seeks_and_cleans_up(tmp_path: Path) -> Non
     _generate_hls_sample(src, duration=4, fps=24)
 
     settings = WorkerSettings(
-        api_key="rt-secret",
+        api_key="realtime-secret-worker-key-1234",
         data_dir=tmp_path / "data",
         cache_dir=tmp_path / "cache",
+        allowed_media_roots=[tmp_path],
         runtime_tier="cpu-dev",
     )
     app = create_app(settings)
     client = TestClient(app)
-    headers = {"X-API-Key": "rt-secret"}
+    headers = {"X-API-Key": "realtime-secret-worker-key-1234"}
 
     try:
         create_resp = client.post(
@@ -300,3 +301,57 @@ def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path
         assert b > 180 and r < 60, f"Expected blue frame from 3.5s seek, got RGB=({r},{g},{b})"
     finally:
         mgr.shutdown()
+
+
+def test_realtime_api_rejects_disallowed_media_root_and_invalid_codec_preset(
+    tmp_path: Path,
+) -> None:
+    allowed = tmp_path / "media"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    outside_vid = outside / "secret.mkv"
+    outside_vid.write_bytes(b"stub")
+
+    settings = WorkerSettings(
+        api_key="realtime-sec-key-0123456789",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[allowed],
+        runtime_tier="cpu-dev",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"X-API-Key": "realtime-sec-key-0123456789"}
+
+    try:
+        resp_forbidden = client.post(
+            "/sessions",
+            headers=headers,
+            json={"source_path": str(outside_vid), "model_id": "lanczos_2x"},
+        )
+        assert resp_forbidden.status_code == 403
+
+        resp_bad_codec = client.post(
+            "/sessions",
+            headers=headers,
+            json={
+                "source_path": str(allowed / "ok.mkv"),
+                "model_id": "lanczos_2x",
+                "codec": "mpeg4",
+            },
+        )
+        assert resp_bad_codec.status_code == 422
+
+        resp_bad_preset = client.post(
+            "/sessions",
+            headers=headers,
+            json={
+                "source_path": str(allowed / "ok.mkv"),
+                "model_id": "lanczos_2x",
+                "preset": "placebo",
+            },
+        )
+        assert resp_bad_preset.status_code == 422
+    finally:
+        app.state.session_manager.shutdown()

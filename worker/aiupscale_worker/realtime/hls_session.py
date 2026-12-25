@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
@@ -20,7 +21,12 @@ from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.decoder import FrameDecoder, VideoMetadata, probe_video
-from aiupscale_worker.pipeline.encoder import resolve_encoder_codec
+from aiupscale_worker.pipeline.encoder import (
+    ALLOWED_PRESETS,
+    AllowedCodec,
+    AllowedPreset,
+    resolve_encoder_codec,
+)
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
 
 logger = logging.getLogger(__name__)
@@ -31,20 +37,20 @@ class RealtimeSessionRequest(BaseModel):
 
     source_path: str
     model_id: str = "lanczos_2x"
-    backend: str = "auto"
-    precision: str = "auto"
+    backend: Literal["auto", "tensorrt", "pytorch", "lanczos"] = "auto"
+    precision: Literal["auto", "fp16", "fp32", "bf16"] = "auto"
     target_height: int = Field(default=1080, ge=240, le=4320)
     target_width: int | None = Field(default=None, ge=320, le=7680)
     start_seconds: float = Field(default=0.0, ge=0.0)
-    codec: str = "h264_nvenc"
+    codec: AllowedCodec = "h264_nvenc"
     cq: int = Field(default=22, ge=10, le=40)
-    preset: str = "p2"
-    audio_policy: str = "copy"  # copy | aac
+    preset: AllowedPreset = "p2"
+    audio_policy: Literal["copy", "aac"] = "copy"
     audio_stream_index: int | None = Field(default=None, ge=0)
     burn_subtitle_index: int | None = Field(default=None, ge=0)
     segment_seconds: float = Field(default=2.0, ge=1.0, le=10.0)
     lookahead_segments: int = Field(default=2, ge=1, le=5)
-    gpu_index: int = 0
+    gpu_index: int = Field(default=0, ge=0)
     allow_cpu_fallback: bool = True
 
 
@@ -95,6 +101,13 @@ def build_hls_encoder_command(
         gpu,
         allow_cpu_fallback=allow_cpu_fallback,
     )
+    normalized_preset = preset.strip().lower()
+    if normalized_preset not in ALLOWED_PRESETS:
+        raise ValueError(
+            f"Unsupported encoder preset '{preset}'. "
+            f"Allowed presets: {', '.join(sorted(ALLOWED_PRESETS))}."
+        )
+    preset = normalized_preset
 
     cmd = [
         ffmpeg_path,

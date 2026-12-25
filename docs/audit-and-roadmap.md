@@ -36,13 +36,13 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 3. `GET /AIUpscale/Sessions` returns all users' `RealtimeSessionRecord` entries including `StreamToken` and `PlaylistUrl`. `Seek`, `DELETE /Sessions/{id}`, `GET /Stream/{sessionId}/{file}`, and `GET /Stream/{sessionId}/Subtitles/...` accept any authenticated user (`User.Identity?.IsAuthenticated == true`) without verifying `record.UserId == callerUserId`.
 
 **Action Plan:**
-- [ ] Inject `IUserManager` into `AIUpscaleController`; resolve the caller's Jellyfin `User` entity and verify `item.IsVisible(user)` (returning `404 NotFound` or `403 Forbid` when hidden) in `RecommendModel`, `CreateJob`, `BulkEnqueueFromScanner`, `StartRealtimeSession`, and `SwitchRealtimePlayback`.
-- [ ] Add `[Authorize(Policy = "RequiresElevation")]` to `GET /AIUpscale/Scanner` (or scope `InternalItemsQuery` to `User = callerUser` and strip filesystem `Path` for non-admins).
-- [ ] Redact `WorkerUrl` and `WorkerError` in `GET /AIUpscale/Status` when `!isAdmin`.
-- [ ] Filter `GET /AIUpscale/Jobs` and `GET /AIUpscale/Sessions` to only the caller's own records unless `isAdmin`, and redact `SourcePath`/`OutputPath` for non-admins.
-- [ ] Add `[JsonIgnore]` to `RealtimeSessionRecord.StreamToken` (only return `PlaylistUrl` in the direct start/switch response DTO to the owning user).
-- [ ] Require `(User.Identity?.IsAuthenticated == true && (record.UserId == callerUserId || isAdmin)) || _sessionManager.ValidateStreamToken(sessionId, st)` on `ProxyRealtimeStream` and `GetRealtimeSubtitles`, and enforce ownership on `SeekRealtimeSession` and `StopRealtimeSession`.
-- [ ] Add controller authorization unit tests covering non-admin, cross-user, and parental-restricted item scenarios.
+- [x] Inject `IUserManager` into `AIUpscaleController`; resolve the caller's Jellyfin `User` entity and verify `item.IsVisible(user)` (returning `404 NotFound` or `403 Forbid` when hidden) in `RecommendModel`, `CreateJob`, `BulkEnqueueFromScanner`, `StartRealtimeSession`, and `SwitchRealtimePlayback`.
+- [x] Add `[Authorize(Policy = "RequiresElevation")]` to `GET /AIUpscale/Scanner` (or scope `InternalItemsQuery` to `User = callerUser` and strip filesystem `Path` for non-admins).
+- [x] Redact `WorkerUrl` and `WorkerError` in `GET /AIUpscale/Status` when `!isAdmin`.
+- [x] Filter `GET /AIUpscale/Jobs` and `GET /AIUpscale/Sessions` to only the caller's own records unless `isAdmin`, and redact `SourcePath`/`OutputPath` for non-admins.
+- [x] Add `[JsonIgnore]` to `RealtimeSessionRecord.StreamToken` (only return `PlaylistUrl` in the direct start/switch response DTO to the owning user).
+- [x] Require `(User.Identity?.IsAuthenticated == true && (record.UserId == callerUserId || isAdmin)) || _sessionManager.ValidateStreamToken(sessionId, st)` on `ProxyRealtimeStream` and `GetRealtimeSubtitles`, and enforce ownership on `SeekRealtimeSession` and `StopRealtimeSession`.
+- [x] Add controller authorization unit tests covering non-admin, cross-user, and parental-restricted item scenarios.
 
 ---
 
@@ -59,10 +59,10 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `RealtimeSessionManager.GetActiveSessionForItem(itemId, userId)` matches *any* user's active session whenever `!userId.HasValue`, `userId == Guid.Empty`, or `s.UserId == Guid.Empty`, routing User B's `PlaybackInfo` into User A's live HLS stream and leaking User A's `StreamToken`.
 
 **Action Plan:**
-- [ ] In `WebClientInjectionMiddleware.InvokeAsync`, when `TryExtractPlaybackInfoItemId` matches, capture the response buffer and execute `await _next(context)` **first** so Jellyfin authenticates and authorizes the request.
-- [ ] After `_next(context)` returns `200 OK`, read the verified caller `Guid` strictly from authenticated `context.User` claims (`Jellyfin-UserId` / `ClaimTypes.NameIdentifier`)—remove the unauthenticated `Request.Query["userId"]` fallback.
-- [ ] Tighten `RealtimeSessionManager.GetActiveSessionForItem(Guid itemId, Guid userId)` (and `StopSessionsForItemAsync` / `HandlePlaybackStoppedAsync`) to require a non-empty `userId` and strict `s.UserId == userId` matching.
-- [ ] In `UpscaleMediaSourceProvider.OpenMediaSource`, resolve the authenticated user from `IHttpContextAccessor.HttpContext?.User` when `pending?.UserId` is absent so sessions are never stored with `UserId = Guid.Empty`.
+- [x] In `WebClientInjectionMiddleware.InvokeAsync`, when `TryExtractPlaybackInfoItemId` matches, capture the response buffer and execute `await _next(context)` **first** so Jellyfin authenticates and authorizes the request.
+- [x] After `_next(context)` returns `200 OK`, read the verified caller `Guid` strictly from authenticated `context.User` claims (`Jellyfin-UserId` / `ClaimTypes.NameIdentifier`)—remove the unauthenticated `Request.Query["userId"]` fallback.
+- [x] Tighten `RealtimeSessionManager.GetActiveSessionForItem(Guid itemId, Guid userId)` (and `StopSessionsForItemAsync` / `HandlePlaybackStoppedAsync`) to require a non-empty `userId` and strict `s.UserId == userId` matching.
+- [x] In `UpscaleMediaSourceProvider.OpenMediaSource`, resolve the authenticated user from `IHttpContextAccessor.HttpContext?.User` when `pending?.UserId` is absent so sessions are never stored with `UserId = Guid.Empty`.
 
 ---
 
@@ -78,11 +78,11 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `4x_animesharp` references a mutable Hugging Face `main` branch URL (`.../resolve/main/4x-AnimeSharp.pth`), and `downloader.py` has no download byte limit.
 
 **Action Plan:**
-- [ ] Compute and pin the exact 64-character SHA256 digests for all 8 built-in models in `models.json`.
-- [ ] Pin `4x_animesharp` (and any future Hugging Face URLs) to an immutable commit revision hash instead of `/resolve/main/`.
-- [ ] Update `download_model()` in `downloader.py` to require a non-empty `spec.sha256` by default (`allow_unverified: bool = False`, enabled only for explicit admin entries in `custom_models.json` with `allow_unverified: true`).
-- [ ] Enforce a `max_bytes` ceiling (e.g., `512 MB` default, configurable) during streaming downloads in `downloader.py`.
-- [ ] Prefer `.safetensors` upstream weights over pickle-based `.pth` archives wherever upstream releases provide them.
+- [x] Compute and pin the exact 64-character SHA256 digests for all 8 built-in models in `models.json`.
+- [x] Pin `4x_animesharp` (and any future Hugging Face URLs) to an immutable commit revision hash instead of `/resolve/main/`.
+- [x] Update `download_model()` in `downloader.py` to require a non-empty `spec.sha256` by default (`allow_unverified: bool = False`, enabled only for explicit admin entries in `custom_models.json` with `allow_unverified: true`).
+- [x] Enforce a `max_bytes` ceiling (e.g., `512 MB` default, configurable) during streaming downloads in `downloader.py`.
+- [x] Prefer `.safetensors` upstream weights over pickle-based `.pth` archives wherever upstream releases provide them.
 
 ---
 
@@ -99,9 +99,9 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `deploy/docker-compose.example.yml` provides a static fallback secret (`change-me-to-a-long-random-secret`) and binds `0.0.0.0:7865` on the host even when co-located on `jellyfin_net`.
 
 **Action Plan:**
-- [ ] Add `allow_insecure_no_auth: bool = False` (`AIUPSCALE_ALLOW_INSECURE_NO_AUTH`) to `WorkerSettings`.
-- [ ] Validate at server startup (`serve` command and `verify_api_key`) that `api_key` is non-empty, at least 16 characters, and not equal to `change-me-to-a-long-random-secret` or `replace-with-long-random-key` unless `allow_insecure_no_auth` is `True`.
-- [ ] Change `deploy/docker-compose.example.yml` to use `${AIUPSCALE_API_KEY:?Set AIUPSCALE_API_KEY in .env (run deploy/detect-gpu-tier.sh)}` and bind `127.0.0.1:${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}` by default (with a comment showing how to expose to LAN IP when using a remote GPU server).
+- [x] Add `allow_insecure_no_auth: bool = False` (`AIUPSCALE_ALLOW_INSECURE_NO_AUTH`) to `WorkerSettings`.
+- [x] Validate at server startup (`serve` command and `verify_api_key`) that `api_key` is non-empty, at least 16 characters, and not equal to `change-me-to-a-long-random-secret` or `replace-with-long-random-key` unless `allow_insecure_no_auth` is `True`.
+- [x] Change `deploy/docker-compose.example.yml` to use `${AIUPSCALE_API_KEY:?Set AIUPSCALE_API_KEY in .env (run deploy/detect-gpu-tier.sh)}` and bind `127.0.0.1:${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}` by default (with a comment showing how to expose to LAN IP when using a remote GPU server).
 
 ---
 
@@ -115,10 +115,10 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `worker/aiupscale_worker/pipeline/encoder.py`
 
 **Action Plan:**
-- [ ] Remove `OutputFolder` and `NamingTemplate` from client-facing `EnqueueJobRequest` (or restrict overrides strictly to administrators); always resolve `OutputFolder` from server-side `PluginConfiguration`.
-- [ ] Validate `job_id` against `^[A-Za-z0-9_-]{1,64}$` in `CreateJobRequest`, `BatchJobManager.job_dir()`, and `CacheCleanupTask.cs`, and assert `resolved_dir.is_relative_to(cache_dir.resolve())` before any read/write/`rmtree`.
-- [ ] Add `allowed_media_roots: list[Path]` (`AIUPSCALE_ALLOWED_MEDIA_ROOTS`, defaulting to `["/media"]` in Docker) in `WorkerSettings`, verifying `source_path` and `output_path` resolve inside an allowed root on `POST /jobs`, `POST /sessions`, and `POST /classify/visual`.
-- [ ] Validate `codec` and `preset` in `JobSettings` and `RealtimeSessionRequest` using strict Pydantic `Literal[...]` allow-lists.
+- [x] Remove `OutputFolder` and `NamingTemplate` from client-facing `EnqueueJobRequest` (or restrict overrides strictly to administrators); always resolve `OutputFolder` from server-side `PluginConfiguration`.
+- [x] Validate `job_id` against `^[A-Za-z0-9_-]{1,64}$` in `CreateJobRequest`, `BatchJobManager.job_dir()`, and `CacheCleanupTask.cs`, and assert `resolved_dir.is_relative_to(cache_dir.resolve())` before any read/write/`rmtree`.
+- [x] Add `allowed_media_roots: list[Path]` (`AIUPSCALE_ALLOWED_MEDIA_ROOTS`, defaulting to `["/media"]` in Docker) in `WorkerSettings`, verifying `source_path` and `output_path` resolve inside an allowed root on `POST /jobs`, `POST /sessions`, and `POST /classify/visual`.
+- [x] Validate `codec` and `preset` in `JobSettings` and `RealtimeSessionRequest` using strict Pydantic `Literal[...]` allow-lists.
 
 ---
 
@@ -130,8 +130,8 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `.github/workflows/release.yml`
 
 **Action Plan:**
-- [ ] Create a non-root user/group (e.g., `uid=1000` `aiupscale` with optional `PUID`/`PGID` entrypoint support and `video`/`render` supplementary groups) in both `Dockerfile.modern` and `Dockerfile.legacy` so FFmpeg/FastAPI do not run as `root` and pre-upscaled `.mkv` files match host NAS permissions.
-- [ ] In `.github/workflows/release.yml`, pass `github.event.inputs.version` and step outputs via `env:` blocks instead of direct `${{ ... }}` interpolation inside `bash` and inline `python3`, and validate `$INPUT_VERSION` against `^[0-9]+\.[0-9]+\.[0-9]+$`.
+- [x] Create a non-root user/group (e.g., `uid=1000` `aiupscale` with optional `PUID`/`PGID` entrypoint support and `video`/`render` supplementary groups) in both `Dockerfile.modern` and `Dockerfile.legacy` so FFmpeg/FastAPI do not run as `root` and pre-upscaled `.mkv` files match host NAS permissions.
+- [x] In `.github/workflows/release.yml`, pass `github.event.inputs.version` and step outputs via `env:` blocks instead of direct `${{ ... }}` interpolation inside `bash` and inline `python3`, and validate `$INPUT_VERSION` against `^[0-9]+\.[0-9]+\.[0-9]+$`.
 
 ---
 

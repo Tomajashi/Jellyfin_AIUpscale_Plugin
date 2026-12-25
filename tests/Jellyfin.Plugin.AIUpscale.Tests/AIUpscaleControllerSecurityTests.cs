@@ -1,0 +1,447 @@
+using System.Reflection;
+using System.Security.Claims;
+using System.Text.Json;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.AIUpscale.Api;
+using Jellyfin.Plugin.AIUpscale.Configuration;
+using Jellyfin.Plugin.AIUpscale.Detection;
+using Jellyfin.Plugin.AIUpscale.Jobs;
+using Jellyfin.Plugin.AIUpscale.Library;
+using Jellyfin.Plugin.AIUpscale.Sessions;
+using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Controller.Session;
+using MediaBrowser.Model.Entities;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Jellyfin.Plugin.AIUpscale.Tests;
+
+public class AIUpscaleControllerSecurityTests : IDisposable
+{
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"aiupscale_sec_{Guid.NewGuid():N}");
+
+    private sealed class TestMovie : Movie
+    {
+        private readonly HashSet<Guid> _allowedUserIds;
+
+        public TestMovie(Guid id, string name, string path, params Guid[] allowedUserIds)
+        {
+            Id = id;
+            Name = name;
+            Path = path;
+            Width = 1280;
+            Height = 720;
+            _allowedUserIds = [.. allowedUserIds];
+        }
+
+        public override bool IsVisible(User user, bool includeHidden = false)
+            => _allowedUserIds.Contains(user.Id);
+
+        public override List<MediaStream> GetMediaStreams() =>
+        [
+            new() { Index = 0, Type = MediaStreamType.Video, Width = 1280, Height = 720, AverageFrameRate = 24f },
+            new() { Index = 1, Type = MediaStreamType.Subtitle, Codec = "ass", Language = "eng" }
+        ];
+    }
+
+    private sealed class StubWorker : IWorkerClient
+    {
+        private int _sessionSeq;
+        public bool FailHealth { get; set; }
+
+        public Task<WorkerHealthResponse> GetHealthAsync(CancellationToken ct = default)
+        {
+            if (FailHealth)
+            {
+                throw new HttpRequestException("Connection refused to http://internal-worker:7865");
+            }
+
+            return Task.FromResult(new WorkerHealthResponse { Status = "ok", Version = "1.0.0", RuntimeTier = "modern" });
+        }
+
+        public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(!FailHealth);
+        public Task<WorkerGpuStatusResponse> GetGpuStatusAsync(bool probeEncoders = false, CancellationToken ct = default) => Task.FromResult(new WorkerGpuStatusResponse());
+        public Task<List<WorkerModelStatus>> GetModelsAsync(CancellationToken ct = default) => Task.FromResult(new List<WorkerModelStatus>());
+        public Task InstallModelAsync(string modelId, CancellationToken ct = default) => Task.CompletedTask;
+        public Task DeleteModelAsync(string modelId, CancellationToken ct = default) => Task.CompletedTask;
+        public Task BuildEngineAsync(string modelId, int gpuIndex = 0, string precision = "auto", CancellationToken ct = default) => Task.CompletedTask;
+        public Task<WorkerBenchmarkResult> BenchmarkModelAsync(string modelId, string inputProfile = "720p", int gpuIndex = 0, string precision = "auto", CancellationToken ct = default) => Task.FromResult(new WorkerBenchmarkResult());
+        public Task<List<WorkerBenchmarkResult>> GetBenchmarksAsync(CancellationToken ct = default) => Task.FromResult(new List<WorkerBenchmarkResult>());
+        public Task<WorkerJobManifest> SubmitBatchJobAsync(WorkerCreateJobRequest request, CancellationToken ct = default)
+            => Task.FromResult(new WorkerJobManifest { JobId = request.JobId, OutputPath = request.OutputPath, State = "processing" });
+        public Task<List<WorkerJobManifest>> GetBatchJobsAsync(CancellationToken ct = default) => Task.FromResult(new List<WorkerJobManifest>());
+        public Task<WorkerJobManifest?> GetBatchJobAsync(string jobId, CancellationToken ct = default) => Task.FromResult<WorkerJobManifest?>(null);
+        public Task<WorkerJobManifest?> PauseBatchJobAsync(string jobId, CancellationToken ct = default) => Task.FromResult<WorkerJobManifest?>(null);
+        public Task<WorkerJobManifest?> ResumeBatchJobAsync(string jobId, CancellationToken ct = default) => Task.FromResult<WorkerJobManifest?>(null);
+        public Task<bool> CancelBatchJobAsync(string jobId, bool deleteCache = false, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(string videoPath, int numSamples = 8, CancellationToken ct = default)
+            => Task.FromResult(new WorkerVisualClassificationResult { Classification = "live_action", AnimationProbability = 0.1 });
+
+        public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(WorkerStartSessionRequest request, CancellationToken ct = default)
+            => Task.FromResult(new WorkerRealtimeSessionInfo
+            {
+                SessionId = $"rt-{++_sessionSeq}",
+                ModelId = request.ModelId,
+                OutputWidth = request.TargetWidth ?? 1920,
+                OutputHeight = request.TargetHeight,
+                StartSeconds = request.StartSeconds,
+                State = "streaming"
+            });
+
+        public Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(string sessionId, double positionSeconds, CancellationToken ct = default)
+            => Task.FromResult<WorkerRealtimeSessionInfo?>(new WorkerRealtimeSessionInfo
+            {
+                SessionId = sessionId,
+                StartSeconds = positionSeconds,
+                State = "streaming"
+            });
+
+        public Task<bool> StopRealtimeSessionAsync(string sessionId, CancellationToken ct = default) => Task.FromResult(true);
+
+        public Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(string sessionId, string filename, CancellationToken ct = default)
+            => Task.FromResult<WorkerStreamAsset?>(new WorkerStreamAsset
+            {
+                Content = "#EXTM3U\n"u8.ToArray(),
+                ContentType = "application/vnd.apple.mpegurl"
+            });
+    }
+
+    private class SimpleDispatchProxy : DispatchProxy
+    {
+        private Func<MethodInfo, object?[]?, object?> _handler = (_, _) => null;
+
+        public static T Create<T>(Func<MethodInfo, object?[]?, object?> handler) where T : class
+        {
+            object proxy = Create<T, SimpleDispatchProxy>();
+            ((SimpleDispatchProxy)proxy)._handler = handler;
+            return (T)proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            ArgumentNullException.ThrowIfNull(targetMethod);
+            return _handler(targetMethod, args);
+        }
+    }
+
+    private (AIUpscaleController Controller, StubWorker Worker, JobManager JobManager, RealtimeSessionManager SessionManager) CreateHarness(
+        Dictionary<Guid, BaseItem> items,
+        Dictionary<Guid, User> users,
+        PluginConfiguration? config = null)
+    {
+        config ??= new PluginConfiguration
+        {
+            RealtimeEnabled = true,
+            MaxRealtimeSessions = 4,
+            PreUpscaleAdminsOnly = false,
+            WorkerUrl = "http://internal-worker:7865"
+        };
+
+        var worker = new StubWorker();
+        var classifier = new ContentClassifier();
+        var recommender = new ModelRecommender();
+        var store = new JobStore(Path.Combine(_tempDir, $"jobs_{Guid.NewGuid():N}.db"));
+        var jobManager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+        var sessionManager = new RealtimeSessionManager(
+            worker,
+            classifier,
+            recommender,
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+        var scanner = new MediaScanner(classifier, recommender);
+
+        ILibraryManager libraryManager = SimpleDispatchProxy.Create<ILibraryManager>((method, args) =>
+        {
+            if (method.Name == nameof(ILibraryManager.GetItemById) && args?.Length == 1 && args[0] is Guid g)
+            {
+                return items.GetValueOrDefault(g);
+            }
+
+            return null;
+        });
+
+        IUserManager userManager = SimpleDispatchProxy.Create<IUserManager>((method, args) =>
+        {
+            if (method.Name == nameof(IUserManager.GetUserById) && args?.Length == 1 && args[0] is Guid g)
+            {
+                return users.GetValueOrDefault(g);
+            }
+
+            return null;
+        });
+
+        ISessionManager jellyfinSessions = SimpleDispatchProxy.Create<ISessionManager>((method, _) =>
+        {
+            if (method.Name == $"get_{nameof(ISessionManager.Sessions)}")
+            {
+                return Array.Empty<SessionInfo>();
+            }
+
+            return Task.CompletedTask;
+        });
+
+        ISubtitleEncoder subtitleEncoder = SimpleDispatchProxy.Create<ISubtitleEncoder>((_, _) =>
+            Task.FromResult<Stream>(new MemoryStream("WEBVTT\n\n"u8.ToArray())));
+
+        IServerApplicationHost appHost = SimpleDispatchProxy.Create<IServerApplicationHost>((_, _) =>
+            "http://localhost:8096");
+
+        var controller = new AIUpscaleController(
+            worker,
+            jobManager,
+            sessionManager,
+            classifier,
+            recommender,
+            scanner,
+            libraryManager,
+            userManager,
+            jellyfinSessions,
+            subtitleEncoder,
+            appHost,
+            NullLogger<AIUpscaleController>.Instance);
+
+        return (controller, worker, jobManager, sessionManager);
+    }
+
+    private static void SetUser(ControllerBase controller, Guid userId, bool isAdmin, bool authenticated = true)
+    {
+        var claims = new List<Claim>();
+        if (userId != Guid.Empty)
+        {
+            claims.Add(new Claim("Jellyfin-UserId", userId.ToString("N")));
+        }
+
+        if (isAdmin)
+        {
+            claims.Add(new Claim(ClaimTypes.Role, "Administrator"));
+            claims.Add(new Claim("Jellyfin-IsAdministrator", "true"));
+        }
+
+        var identity = authenticated
+            ? new ClaimsIdentity(claims, "JellyfinAuth")
+            : new ClaimsIdentity();
+
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext
+            {
+                User = new ClaimsPrincipal(identity)
+            }
+        };
+    }
+
+    private static User CreateTestUser(string name)
+        => new(name, "DefaultAuth", "DefaultReset");
+
+    [Fact]
+    public void ScannerEndpoint_RequiresElevationPolicy()
+    {
+        MethodInfo? method = typeof(AIUpscaleController).GetMethod(nameof(AIUpscaleController.ScanMediaLibrary));
+        Assert.NotNull(method);
+        AuthorizeAttribute? auth = method!.GetCustomAttribute<AuthorizeAttribute>();
+        Assert.NotNull(auth);
+        Assert.Equal("RequiresElevation", auth!.Policy);
+    }
+
+    [Fact]
+    public async Task StatusEndpoint_RedactsWorkerUrlAndErrorForNonAdmins()
+    {
+        User regular = CreateTestUser("alice");
+        User admin = CreateTestUser("admin");
+        var (controller, worker, _, _) = CreateHarness(
+            [],
+            new Dictionary<Guid, User> { [regular.Id] = regular, [admin.Id] = admin });
+        worker.FailHealth = true;
+
+        SetUser(controller, regular.Id, isAdmin: false);
+        ActionResult<PluginStatusDto> nonAdminRes = await controller.GetStatus(CancellationToken.None);
+        PluginStatusDto nonAdminDto = Assert.IsType<PluginStatusDto>(Assert.IsType<OkObjectResult>(nonAdminRes.Result).Value);
+        Assert.Equal(string.Empty, nonAdminDto.WorkerUrl);
+        Assert.Null(nonAdminDto.WorkerError);
+
+        SetUser(controller, admin.Id, isAdmin: true);
+        ActionResult<PluginStatusDto> adminRes = await controller.GetStatus(CancellationToken.None);
+        PluginStatusDto adminDto = Assert.IsType<PluginStatusDto>(Assert.IsType<OkObjectResult>(adminRes.Result).Value);
+        Assert.NotEmpty(adminDto.WorkerUrl);
+        Assert.NotNull(adminDto.WorkerError);
+    }
+
+    [Fact]
+    public async Task ParentalRestrictedItem_IsRejectedAcrossRecommendJobsBulkAndRealtimeEndpoints()
+    {
+        User adult = CreateTestUser("adult");
+        User child = CreateTestUser("child");
+        Guid restrictedId = Guid.NewGuid();
+        var restrictedMovie = new TestMovie(restrictedId, "Restricted Film", "/media/adult/film.mkv", adult.Id);
+
+        var (controller, _, _, _) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [restrictedId] = restrictedMovie },
+            new Dictionary<Guid, User> { [adult.Id] = adult, [child.Id] = child });
+
+        SetUser(controller, child.Id, isAdmin: false);
+
+        // RecommendModel must return NotFound for hidden item
+        ActionResult<ModelRecommendationResult> recRes = await controller.RecommendModel(restrictedId, "preupscale", false);
+        Assert.IsType<NotFoundObjectResult>(recRes.Result);
+
+        // CreateJob must return NotFound for hidden item
+        ActionResult<UpscaleJob> createRes = await controller.CreateJob(
+            new EnqueueJobRequest { ItemId = restrictedId, ModelId = "lanczos_2x" },
+            CancellationToken.None);
+        Assert.IsType<NotFoundObjectResult>(createRes.Result);
+
+        // BulkEnqueueFromScanner must skip hidden item without leaking its title
+        ActionResult<BulkEnqueueResultDto> bulkRes = await controller.BulkEnqueueFromScanner(
+            new BulkEnqueueRequest { ItemIds = [restrictedId], ModelId = "lanczos_2x", TargetHeight = 1080 },
+            CancellationToken.None);
+        BulkEnqueueResultDto bulkDto = Assert.IsType<BulkEnqueueResultDto>(Assert.IsType<AcceptedResult>(bulkRes.Result).Value);
+        Assert.Empty(bulkDto.Queued);
+        SkippedScanItemDto skipped = Assert.Single(bulkDto.Skipped);
+        Assert.DoesNotContain("Restricted Film", skipped.ItemName, StringComparison.OrdinalIgnoreCase);
+
+        // StartRealtimeSession must return NotFound for hidden item
+        ActionResult<StartRealtimeSessionResultDto> rtRes = await controller.StartRealtimeSession(
+            new StartRealtimeUpscaleRequest { ItemId = restrictedId, ModelId = "lanczos_2x" },
+            CancellationToken.None);
+        Assert.IsType<NotFoundObjectResult>(rtRes.Result);
+
+        // SwitchRealtimePlayback must return NotFound for hidden item
+        ActionResult<SwitchPlaybackResultDto> switchRes = await controller.SwitchRealtimePlayback(
+            new SwitchRealtimePlaybackRequest { ItemId = restrictedId, ModelId = "lanczos_2x" },
+            CancellationToken.None);
+        Assert.IsType<NotFoundObjectResult>(switchRes.Result);
+
+        // Allowed adult user succeeds on RecommendModel
+        SetUser(controller, adult.Id, isAdmin: false);
+        ActionResult<ModelRecommendationResult> allowedRec = await controller.RecommendModel(restrictedId, "preupscale", false);
+        Assert.IsType<OkObjectResult>(allowedRec.Result);
+    }
+
+    [Fact]
+    public async Task JobsEndpoints_EnforcePerUserOwnershipPathRedactionAndJobIdValidation()
+    {
+        User alice = CreateTestUser("alice");
+        User bob = CreateTestUser("bob");
+        User admin = CreateTestUser("admin");
+        Guid movieId = Guid.NewGuid();
+        var movie = new TestMovie(movieId, "Shared Movie", "/media/movies/shared.mkv", alice.Id, bob.Id, admin.Id);
+
+        var (controller, _, _, _) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = movie },
+            new Dictionary<Guid, User> { [alice.Id] = alice, [bob.Id] = bob, [admin.Id] = admin });
+
+        // Alice creates a job; returned paths are redacted for non-admin
+        SetUser(controller, alice.Id, isAdmin: false);
+        ActionResult<UpscaleJob> created = await controller.CreateJob(
+            new EnqueueJobRequest { ItemId = movieId, ModelId = "lanczos_2x", TargetHeight = 1080 },
+            CancellationToken.None);
+        UpscaleJob aliceJob = Assert.IsType<UpscaleJob>(Assert.IsType<AcceptedResult>(created.Result).Value);
+        Assert.Equal(string.Empty, aliceJob.SourcePath);
+        Assert.Equal(string.Empty, aliceJob.OutputPath);
+
+        // Bob cannot list, view, pause, resume, retry, or cancel Alice's job
+        SetUser(controller, bob.Id, isAdmin: false);
+        List<UpscaleJob> bobList = Assert.IsType<List<UpscaleJob>>(Assert.IsType<OkObjectResult>(controller.GetJobs().Result).Value);
+        Assert.Empty(bobList);
+        Assert.IsType<ForbidResult>(controller.GetJob(aliceJob.Id).Result);
+        Assert.IsType<ForbidResult>((await controller.PauseJob(aliceJob.Id, CancellationToken.None)).Result);
+        Assert.IsType<ForbidResult>((await controller.ResumeJob(aliceJob.Id, CancellationToken.None)).Result);
+        Assert.IsType<ForbidResult>((await controller.RetryJob(aliceJob.Id, CancellationToken.None)).Result);
+        Assert.IsType<ForbidResult>(await controller.CancelJob(aliceJob.Id, false, CancellationToken.None));
+
+        // Path-traversal jobId is rejected with 400 BadRequest
+        Assert.IsType<BadRequestObjectResult>(controller.GetJob("../secret").Result);
+
+        // Admin sees all jobs with full filesystem paths
+        SetUser(controller, admin.Id, isAdmin: true);
+        List<UpscaleJob> adminList = Assert.IsType<List<UpscaleJob>>(Assert.IsType<OkObjectResult>(controller.GetJobs().Result).Value);
+        UpscaleJob adminView = Assert.Single(adminList);
+        Assert.Equal("/media/movies/shared.mkv", adminView.SourcePath);
+        Assert.NotEmpty(adminView.OutputPath);
+    }
+
+    [Fact]
+    public async Task RealtimeSessionsAndStreams_EnforceOwnershipAndHideTokensInListResponses()
+    {
+        User alice = CreateTestUser("alice");
+        User bob = CreateTestUser("bob");
+        User admin = CreateTestUser("admin");
+        Guid movieId = Guid.NewGuid();
+        var movie = new TestMovie(movieId, "Anime Ep 1", "/media/anime/ep1.mkv", alice.Id, bob.Id, admin.Id);
+
+        var (controller, _, _, sessionManager) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = movie },
+            new Dictionary<Guid, User> { [alice.Id] = alice, [bob.Id] = bob, [admin.Id] = admin });
+
+        // Alice starts a real-time session and receives PlaylistUrl in direct start DTO
+        SetUser(controller, alice.Id, isAdmin: false);
+        ActionResult<StartRealtimeSessionResultDto> startRes = await controller.StartRealtimeSession(
+            new StartRealtimeUpscaleRequest { ItemId = movieId, ModelId = "lanczos_2x", TargetHeight = 1080 },
+            CancellationToken.None);
+        StartRealtimeSessionResultDto startedDto = Assert.IsType<StartRealtimeSessionResultDto>(
+            Assert.IsType<CreatedResult>(startRes.Result).Value);
+        Assert.Contains("?st=", startedDto.PlaylistUrl, StringComparison.Ordinal);
+
+        RealtimeSessionRecord stored = sessionManager.GetSession(startedDto.SessionId)!;
+        string serializedRecord = JsonSerializer.Serialize(stored);
+        Assert.DoesNotContain(stored.StreamToken, serializedRecord, StringComparison.Ordinal);
+        Assert.DoesNotContain("StreamToken", serializedRecord, StringComparison.Ordinal);
+        Assert.DoesNotContain("PlaylistUrl", serializedRecord, StringComparison.Ordinal);
+
+        // Bob cannot list, seek, stop, or fetch stream/subtitles for Alice's session
+        SetUser(controller, bob.Id, isAdmin: false);
+        IReadOnlyList<RealtimeSessionRecord> bobSessions = Assert.IsAssignableFrom<IReadOnlyList<RealtimeSessionRecord>>(
+            Assert.IsType<OkObjectResult>(controller.GetRealtimeSessions().Result).Value);
+        Assert.Empty(bobSessions);
+        Assert.IsType<ForbidResult>((await controller.SeekRealtimeSession(stored.SessionId, new SeekRealtimeRequest { PositionSeconds = 10 }, CancellationToken.None)).Result);
+        Assert.IsType<ForbidResult>(await controller.StopRealtimeSession(stored.SessionId, CancellationToken.None));
+        Assert.IsType<ForbidResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
+        Assert.IsType<ForbidResult>(await controller.GetRealtimeSubtitles(stored.SessionId, 1, "ass", st: null));
+
+        // Unauthenticated caller without token is rejected with 401
+        SetUser(controller, Guid.Empty, isAdmin: false, authenticated: false);
+        Assert.IsType<UnauthorizedResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
+        Assert.IsType<UnauthorizedResult>(await controller.GetRealtimeSubtitles(stored.SessionId, 1, "ass", st: null));
+
+        // Unauthenticated caller WITH valid stream token succeeds (e.g. JMP mpv)
+        Assert.IsType<FileContentResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: stored.StreamToken));
+        Assert.IsType<FileStreamResult>(await controller.GetRealtimeSubtitles(stored.SessionId, 1, "ass", st: stored.StreamToken));
+
+        // Alice (owner) succeeds without token
+        SetUser(controller, alice.Id, isAdmin: false);
+        Assert.IsType<FileContentResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
+
+        // Admin succeeds without token and can stop the session
+        SetUser(controller, admin.Id, isAdmin: true);
+        Assert.IsType<FileContentResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
+        Assert.IsType<OkObjectResult>(await controller.StopRealtimeSession(stored.SessionId, CancellationToken.None));
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore locked SQLite handles on Windows temp cleanup
+        }
+    }
+}

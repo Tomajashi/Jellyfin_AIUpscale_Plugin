@@ -5,10 +5,57 @@ from __future__ import annotations
 import contextlib
 import subprocess
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
+
+AllowedCodec = Literal[
+    "h264_nvenc",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "libx264",
+    "libx265",
+    "libsvtav1",
+]
+AllowedPreset = Literal[
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+    "p5",
+    "p6",
+    "p7",
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+]
+ALLOWED_CODECS: frozenset[str] = frozenset(
+    {"h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264", "libx265", "libsvtav1"}
+)
+ALLOWED_PRESETS: frozenset[str] = frozenset(
+    {
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+        "p5",
+        "p6",
+        "p7",
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+    }
+)
 
 NVENC_TO_CPU_FALLBACK: dict[str, str] = {
     "h264_nvenc": "libx264",
@@ -25,8 +72,13 @@ def resolve_encoder_codec(
 ) -> tuple[str, bool]:
     """Resolve requested codec against GPU NVENC support, returning (codec, is_nvenc)."""
     normalized = requested_codec.strip().lower()
+    if normalized not in ALLOWED_CODECS:
+        raise ValueError(
+            f"Unsupported video codec '{requested_codec}'. "
+            f"Allowed codecs: {', '.join(sorted(ALLOWED_CODECS))}."
+        )
     if normalized not in NVENC_TO_CPU_FALLBACK:
-        return normalized, normalized.endswith("_nvenc")
+        return normalized, False
 
     if gpu is not None and normalized in gpu.nvenc_codecs:
         return normalized, True
@@ -61,6 +113,13 @@ def build_encoder_command(
         gpu,
         allow_cpu_fallback=allow_cpu_fallback,
     )
+    normalized_preset = preset.strip().lower()
+    if normalized_preset not in ALLOWED_PRESETS:
+        raise ValueError(
+            f"Unsupported encoder preset '{preset}'. "
+            f"Allowed presets: {', '.join(sorted(ALLOWED_PRESETS))}."
+        )
+    preset = normalized_preset
 
     cmd = [
         ffmpeg_path,

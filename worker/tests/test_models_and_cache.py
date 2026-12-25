@@ -1,8 +1,10 @@
-"""Unit tests for model registry, SHA256 downloader, and TensorRT engine cache."""
+"""Unit tests for model registry, mandatory SHA256 downloader, and TensorRT engine cache."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from pathlib import Path
 
 import httpx
@@ -12,8 +14,10 @@ from aiupscale_worker.models.downloader import ChecksumMismatchError, download_m
 from aiupscale_worker.models.engine_cache import DynamicShapeProfile, EngineCache, EngineKey
 from aiupscale_worker.models.registry import ModelRegistry, ModelSpec
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-def test_builtin_catalog_loads_and_discovers_custom_weights(tmp_path: Path) -> None:
+
+def test_builtin_catalog_pins_all_sha256s_and_immutable_urls(tmp_path: Path) -> None:
     registry = ModelRegistry(tmp_path)
     specs = registry.list_specs()
     ids = {s.id for s in specs}
@@ -23,6 +27,21 @@ def test_builtin_catalog_loads_and_discovers_custom_weights(tmp_path: Path) -> N
     assert "lanczos_2x" in ids
     assert registry.is_installed("lanczos_2x") is True
     assert registry.is_installed("2x_animejanai_v2_span") is False
+
+    for spec in specs:
+        if spec.builtin:
+            continue
+        assert spec.sha256 is not None, f"Model {spec.id} missing sha256"
+        assert _SHA256_RE.match(spec.sha256), f"Model {spec.id} has invalid sha256 {spec.sha256}"
+        assert spec.allow_unverified is False
+        assert "/resolve/main/" not in spec.download_url, f"Mutable HF ref in {spec.id}"
+
+    # Upstream safetensors preferred where provided
+    for sid in ("2x_hfa2k_span", "4x_animesharp", "2x_liveaction_span", "4x_nomos8k_span"):
+        spec = registry.get_spec(sid)
+        assert spec is not None
+        assert spec.filename.endswith(".safetensors")
+        assert spec.download_url.endswith(".safetensors")
 
     # Drop in a custom Spandrel weight file
     registry.models_dir.mkdir(parents=True, exist_ok=True)
@@ -34,7 +53,7 @@ def test_builtin_catalog_loads_and_discovers_custom_weights(tmp_path: Path) -> N
     assert registry.is_installed("custom_mycustom_2x") is True
 
 
-def test_download_model_verifies_sha256_and_rejects_corruption(tmp_path: Path) -> None:
+def test_download_model_requires_sha256_by_default_and_enforces_size_limit(tmp_path: Path) -> None:
     payload = b"spandrel-model-binary-data-12345"
     good_sha = hashlib.sha256(payload).hexdigest()
 
@@ -44,8 +63,8 @@ def test_download_model_verifies_sha256_and_rejects_corruption(tmp_path: Path) -
         name="Test Model",
         architecture="SPAN",
         scale=2,
-        filename="test_model.pth",
-        download_url="https://example.invalid/test_model.pth",
+        filename="test_model.safetensors",
+        download_url="https://example.invalid/test_model.safetensors",
         sha256=good_sha,
     )
 
@@ -54,11 +73,42 @@ def test_download_model_verifies_sha256_and_rejects_corruption(tmp_path: Path) -
     assert actual_sha == good_sha
     assert path.read_bytes() == payload
 
+    # Missing SHA256 must be refused by default
+    unpinned_spec = spec.model_copy(update={"filename": "unpinned.pth", "sha256": None})
+    with pytest.raises(ValueError, match="no pinned SHA256"):
+        download_model(unpinned_spec, tmp_path, transport=transport)
+    assert not (tmp_path / "unpinned.pth").exists()
+
+    # Explicit opt-in via allow_unverified succeeds (for admin custom_models.json entries)
+    custom_unverified = unpinned_spec.model_copy(update={"allow_unverified": True})
+    u_path, u_sha = download_model(custom_unverified, tmp_path, transport=transport)
+    assert u_path.is_file()
+    assert u_sha == good_sha
+
+    # Custom catalog entry with allow_unverified=True loads from custom_models.json
+    custom_catalog = tmp_path / "custom_models.json"
+    custom_catalog.write_text(
+        json.dumps([custom_unverified.model_dump()]),
+        encoding="utf-8",
+    )
+    custom_registry = ModelRegistry(tmp_path)
+    loaded_custom = custom_registry.get_spec("test_model")
+    assert loaded_custom is not None
+    assert loaded_custom.allow_unverified is True
+
+    # Corrupt digest rejected and .part removed
     bad_spec = spec.model_copy(update={"filename": "bad.pth", "sha256": "0" * 64})
     with pytest.raises(ChecksumMismatchError):
         download_model(bad_spec, tmp_path, transport=transport)
     assert not (tmp_path / "bad.pth").exists()
     assert not (tmp_path / "bad.pth.part").exists()
+
+    # Oversized response rejected by max_bytes ceiling
+    big_spec = spec.model_copy(update={"filename": "too_big.pth"})
+    with pytest.raises(RuntimeError, match="exceed"):
+        download_model(big_spec, tmp_path, max_bytes=8, transport=transport)
+    assert not (tmp_path / "too_big.pth").exists()
+    assert not (tmp_path / "too_big.pth.part").exists()
 
     # HTML error page with 200 status must be rejected instead of saved as corrupt weights
     html_transport = httpx.MockTransport(
@@ -68,7 +118,7 @@ def test_download_model_verifies_sha256_and_rejects_corruption(tmp_path: Path) -
             headers={"content-type": "text/html; charset=utf-8"},
         )
     )
-    html_spec = spec.model_copy(update={"filename": "html.pth", "sha256": None})
+    html_spec = spec.model_copy(update={"filename": "html.pth"})
     with pytest.raises(RuntimeError, match="HTML page"):
         download_model(html_spec, tmp_path, transport=html_transport)
     assert not (tmp_path / "html.pth").exists()

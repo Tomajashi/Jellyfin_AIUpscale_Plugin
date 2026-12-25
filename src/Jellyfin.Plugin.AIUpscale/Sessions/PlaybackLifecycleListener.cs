@@ -47,7 +47,12 @@ public sealed class PlaybackLifecycleListener : IHostedService
             return;
         }
 
-        Guid? userId = e.Session?.UserId;
+        Guid userId = e.Session?.UserId ?? Guid.Empty;
+        if (userId == Guid.Empty)
+        {
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
             try

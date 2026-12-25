@@ -82,18 +82,43 @@ def test_classify_visual_endpoint_on_synthetic_video(tmp_path: Path) -> None:
     )
 
     settings = WorkerSettings(
-        api_key="cls-key",
+        api_key="visual-classifier-secret-key-1234",
         data_dir=tmp_path / "data",
         cache_dir=tmp_path / "cache",
+        allowed_media_roots=[tmp_path],
         runtime_tier="cpu-dev",
     )
     client = TestClient(create_app(settings))
     resp = client.post(
         "/classify/visual",
-        headers={"X-API-Key": "cls-key"},
+        headers={"X-API-Key": "visual-classifier-secret-key-1234"},
         json={"video_path": str(vid), "num_samples": 4},
     )
     assert resp.status_code == 200
     body = resp.json()
     assert body["classification"] == "animation"
     assert body["frames_sampled"] == 4
+
+
+def test_classify_visual_rejects_path_outside_allowed_media_roots(tmp_path: Path) -> None:
+    allowed = tmp_path / "media"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    outside_vid = outside / "private.mkv"
+    outside_vid.write_bytes(b"stub")
+
+    settings = WorkerSettings(
+        api_key="visual-classifier-secret-key-1234",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[allowed],
+        runtime_tier="cpu-dev",
+    )
+    client = TestClient(create_app(settings))
+    resp = client.post(
+        "/classify/visual",
+        headers={"X-API-Key": "visual-classifier-secret-key-1234"},
+        json={"video_path": str(outside_vid), "num_samples": 4},
+    )
+    assert resp.status_code == 403
