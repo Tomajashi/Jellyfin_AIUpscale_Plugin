@@ -481,6 +481,87 @@ public class AIUpscaleControllerSecurityTests : IDisposable
         Assert.Equal(1080, dto.OutputHeight);
     }
 
+    [Fact]
+    public async Task SwitchInPlaceAndFallbackSwitch_PreserveTimelineAndEnforceOwnership()
+    {
+        User alice = CreateTestUser("alice");
+        User bob = CreateTestUser("bob");
+        Guid movieId = Guid.NewGuid();
+        var movie = new TestMovie(movieId, "Seamless Movie", "/media/movies/seamless.mkv", alice.Id, bob.Id)
+        {
+            RunTimeTicks = TimeSpan.FromMinutes(30).Ticks
+        };
+
+        var (controller, _, _, sessionManager) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = movie },
+            new Dictionary<Guid, User> { [alice.Id] = alice, [bob.Id] = bob });
+
+        SetUser(controller, alice.Id, isAdmin: false);
+        long startTicks = TimeSpan.FromMinutes(12).Ticks;
+        ActionResult<SwitchPlaybackResultDto> switchRes = await controller.SwitchRealtimePlayback(
+            new SwitchRealtimePlaybackRequest
+            {
+                ItemId = movieId,
+                ModelId = "lanczos_2x",
+                TargetHeight = 1080,
+                PositionTicks = startTicks,
+                PositionIsAbsolute = true,
+                PreferInPlaceSwap = true
+            },
+            CancellationToken.None);
+
+        SwitchPlaybackResultDto switchDto = Assert.IsType<SwitchPlaybackResultDto>(
+            Assert.IsType<OkObjectResult>(switchRes.Result).Value);
+        Assert.True(switchDto.InPlaceSwapReady);
+        Assert.False(switchDto.SwitchedViaSession);
+        Assert.Equal(startTicks, switchDto.PositionTicks);
+        Assert.Equal(720.0, switchDto.StartSeconds);
+        Assert.Equal(movie.RunTimeTicks, switchDto.RunTimeTicks);
+        Assert.Contains("?st=", switchDto.PlaylistUrl, StringComparison.Ordinal);
+
+        RealtimeSessionRecord stored = sessionManager.GetSession(switchDto.SessionId)!;
+        Assert.True(stored.UsesInPlacePlayer);
+
+        // Changing options mid-stream while in-place must NOT double-add StartSeconds
+        long secondPos = TimeSpan.FromMinutes(15).Ticks;
+        ActionResult<SwitchPlaybackResultDto> secondSwitch = await controller.SwitchRealtimePlayback(
+            new SwitchRealtimePlaybackRequest
+            {
+                ItemId = movieId,
+                ModelId = "lanczos_2x",
+                TargetHeight = 1440,
+                PositionTicks = secondPos,
+                PositionIsAbsolute = true,
+                PreferInPlaceSwap = true
+            },
+            CancellationToken.None);
+        SwitchPlaybackResultDto secondDto = Assert.IsType<SwitchPlaybackResultDto>(
+            Assert.IsType<OkObjectResult>(secondSwitch.Result).Value);
+        Assert.Equal(secondPos, secondDto.PositionTicks);
+        Assert.Equal(900.0, secondDto.StartSeconds);
+
+        // Bob cannot trigger FallbackSwitch on Alice's active session
+        SetUser(controller, bob.Id, isAdmin: false);
+        ActionResult<SwitchPlaybackResultDto> bobFallback = await controller.FallbackSwitchRealtimePlayback(
+            new FallbackSwitchRequest { ItemId = movieId, SessionId = secondDto.SessionId },
+            CancellationToken.None);
+        Assert.IsType<ForbidResult>(bobFallback.Result);
+
+        // Alice can restore in-place without SendPlayCommand and without double-adding StartSeconds
+        SetUser(controller, alice.Id, isAdmin: false);
+        IActionResult restoreRes = await controller.RestoreOriginalPlayback(
+            new RestorePlaybackRequest
+            {
+                ItemId = movieId,
+                PositionTicks = TimeSpan.FromMinutes(18).Ticks,
+                PositionIsAbsolute = true,
+                SkipSessionCommand = true
+            },
+            CancellationToken.None);
+        Assert.IsType<OkObjectResult>(restoreRes);
+        Assert.Null(sessionManager.GetActiveSessionForItem(movieId, alice.Id));
+    }
+
     public void Dispose()
     {
         try

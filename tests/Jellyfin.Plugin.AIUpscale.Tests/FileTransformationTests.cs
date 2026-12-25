@@ -328,5 +328,17 @@ public class FileTransformationTests
         string respAnon = Encoding.UTF8.GetString(bodyAnon.ToArray());
         Assert.Equal(originalPayload, respAnon);
         Assert.DoesNotContain(sessionA.StreamToken, respAnon, StringComparison.Ordinal);
+
+        // 4. When session uses in-place MSE player, PlaybackInfo must NOT be rewritten
+        sessionA.UsesInPlacePlayer = true;
+        downstreamAuthUser = userA;
+        var ctxInPlace = new DefaultHttpContext();
+        ctxInPlace.Request.Method = HttpMethods.Post;
+        ctxInPlace.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        using var bodyInPlace = new MemoryStream();
+        ctxInPlace.Response.Body = bodyInPlace;
+        await middleware.InvokeAsync(ctxInPlace);
+        string respInPlace = Encoding.UTF8.GetString(bodyInPlace.ToArray());
+        Assert.Equal(originalPayload, respInPlace);
     }
 }
