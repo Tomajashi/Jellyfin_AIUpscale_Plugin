@@ -45,6 +45,21 @@
     "description": "Lightweight 4x SRVGGNetCompact anime video upscaler with permissive BSD-3-Clause license."
   },
   {
+    "id": "3x_realcugan_conservative",
+    "name": "Real-CUGAN 3x Conservative (Anime)",
+    "architecture": "RealCUGAN",
+    "scale": 3,
+    "content_type": "animation",
+    "speed_tier": "realtime",
+    "degradation_tags": ["clean", "compressed"],
+    "license": "MIT",
+    "non_commercial": false,
+    "filename": "up3x-latest-conservative.pth",
+    "download_url": "https://huggingface.co/spaces/wjn3137823020/Real-CUGAN/resolve/fbd2b1ba1a4c6489a2df1f595eff765b46674710/weights_v3/up3x-latest-conservative.pth",
+    "sha256": "f6ea5fd20380413beb2701182483fd80c2e86f3b3f08053eb3df4975184aefe3",
+    "description": "Native 3x Real-CUGAN anime model (MIT license) ideal for 480p→1440p and 720p→4K upscaling."
+  },
+  {
     "id": "4x_animesharp",
     "name": "4x AnimeSharp (ESRGAN)",
     "architecture": "ESRGAN",
@@ -73,6 +88,21 @@
     "download_url": "https://github.com/Phhofm/models/releases/download/2xNomosUni_span_multijpg/2xNomosUni_span_multijpg.safetensors",
     "sha256": "bee2a9c082f2b8f6e7f5db504b36593c24a1a959511f587114c399ca58b9c92c",
     "description": "Lightweight 2x SPAN live-action restoration model suitable for real-time TensorRT playback."
+  },
+  {
+    "id": "3x_swinir_s",
+    "name": "SwinIR-S 3x (Live Action)",
+    "architecture": "SwinIR",
+    "scale": 3,
+    "content_type": "live_action",
+    "speed_tier": "quality",
+    "degradation_tags": ["clean", "compressed"],
+    "license": "Apache-2.0",
+    "non_commercial": false,
+    "filename": "002_lightweightSR_DIV2K_s64w8_SwinIR-S_x3.pth",
+    "download_url": "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/002_lightweightSR_DIV2K_s64w8_SwinIR-S_x3.pth",
+    "sha256": "53af0cf0b15876752c1c2646a71444f739523b3d562e126d200521a817ab5d2c",
+    "description": "Native 3x lightweight SwinIR model (Apache-2.0) for 480p→1440p and 720p→4K live-action pre-upscaling."
   },
   {
     "id": "4x_realesr_general_v3",

@@ -23,8 +23,12 @@ def test_builtin_catalog_pins_all_sha256s_and_immutable_urls(tmp_path: Path) -> 
     ids = {s.id for s in specs}
 
     assert "2x_animejanai_v2_span" in ids
+    assert "3x_realcugan_conservative" in ids
+    assert "3x_swinir_s" in ids
     assert "4x_nomos8k_span" in ids
     assert "lanczos_2x" in ids
+    assert registry.get_spec("3x_realcugan_conservative").scale == 3  # type: ignore[union-attr]
+    assert registry.get_spec("3x_swinir_s").scale == 3  # type: ignore[union-attr]
     assert registry.is_installed("lanczos_2x") is True
     assert registry.is_installed("2x_animejanai_v2_span") is False
 

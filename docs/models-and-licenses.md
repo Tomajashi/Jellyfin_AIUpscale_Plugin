@@ -9,8 +9,10 @@ Models are **not bundled** in the plugin or Docker images. They are downloaded o
 | `2x_animejanai_v2_span` | 2x ModernSpanimation V1 (SPAN) | SPAN | 2× | Animation | Real-time | MIT | No |
 | `2x_hfa2k_span` | 2x HFA2k SPAN (Anime) | SPAN | 2× | Animation | Real-time | CC-BY-4.0 | No |
 | `2x_realesr_animevideo_v3` | RealESR-AnimeVideo v3 (4x Compact) | SRVGGNetCompact | 4× | Animation | Real-time | BSD-3-Clause | No |
+| `3x_realcugan_conservative` | Real-CUGAN 3x Conservative (Anime) | RealCUGAN | 3× | Animation | Real-time | MIT | No |
 | `4x_animesharp` | 4x AnimeSharp (ESRGAN) | ESRGAN (RRDBNet) | 4× | Animation | Quality (pre-upscale) | CC-BY-4.0 | No |
 | `2x_liveaction_span` | 2x NomosUni SPAN (Live Action) | SPAN | 2× | Live action | Real-time | CC-BY-4.0 | No |
+| `3x_swinir_s` | SwinIR-S 3x (Live Action) | SwinIR | 3× | Live action | Quality (pre-upscale) | Apache-2.0 | No |
 | `4x_realesr_general_v3` | RealESR-General v3 (4x Compact) | SRVGGNetCompact | 4× | Live action | Real-time | BSD-3-Clause | No |
 | `4x_nomos8k_span` | 4x NomosUni SPAN (Live Action) | SPAN | 4× | Live action | Quality (pre-upscale) | CC-BY-4.0 | No |
 | `4x_realesrgan_x4plus` | Real-ESRGAN x4plus | ESRGAN (RRDBNet) | 4× | Live action | Quality (pre-upscale) | BSD-3-Clause | No |
