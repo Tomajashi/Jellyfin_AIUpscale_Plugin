@@ -9,6 +9,7 @@ import json
 import platform
 import secrets
 import shutil
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -157,6 +158,20 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     app.state.batch_manager = batch_manager
     app.state.session_manager = session_manager
 
+    model_locks_guard = threading.Lock()
+    model_locks: dict[str, threading.Lock] = {}
+    gpu_build_semaphore = threading.Semaphore(1)
+    app.state.model_locks = model_locks
+    app.state.gpu_build_semaphore = gpu_build_semaphore
+
+    def _model_lock(model_id: str) -> threading.Lock:
+        with model_locks_guard:
+            lock = model_locks.get(model_id)
+            if lock is None:
+                lock = threading.Lock()
+                model_locks[model_id] = lock
+            return lock
+
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: settings
 
@@ -207,91 +222,98 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.post("/models/{model_id}/install", dependencies=[Depends(verify_api_key)])
     def install_model(model_id: str) -> dict[str, Any]:
-        spec = registry.get_spec(model_id)
-        if spec is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Model '{model_id}' not found in catalog.",
-            )
-        if spec.builtin:
-            return {"model_id": model_id, "installed": True, "builtin": True}
-        try:
-            path, sha256 = download_model(spec, registry.models_dir)
-        except ChecksumMismatchError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=str(exc),
-            ) from exc
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Model download failed: {exc}",
-            ) from exc
-        return {
-            "model_id": model_id,
-            "installed": True,
-            "path": str(path),
-            "sha256": sha256,
-        }
+        with _model_lock(model_id):
+            spec = registry.get_spec(model_id)
+            if spec is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Model '{model_id}' not found in catalog.",
+                )
+            if spec.builtin:
+                return {"model_id": model_id, "installed": True, "builtin": True}
+            try:
+                path, sha256 = download_model(spec, registry.models_dir)
+            except ChecksumMismatchError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Model download failed: {exc}",
+                ) from exc
+            return {
+                "model_id": model_id,
+                "installed": True,
+                "path": str(path),
+                "sha256": sha256,
+            }
 
     @app.delete("/models/{model_id}", dependencies=[Depends(verify_api_key)])
     def remove_model(model_id: str) -> dict[str, Any]:
-        spec = registry.get_spec(model_id)
-        if spec is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Model '{model_id}' not found.",
-            )
-        if spec.builtin:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Built-in fallback models cannot be deleted.",
-            )
-        deleted_weight = registry.delete_model(model_id)
-        removed_engines = engine_cache.invalidate_model(model_id)
-        return {
-            "model_id": model_id,
-            "deleted": deleted_weight,
-            "engines_removed": removed_engines,
-        }
+        with _model_lock(model_id):
+            spec = registry.get_spec(model_id)
+            if spec is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Model '{model_id}' not found.",
+                )
+            if spec.builtin:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Built-in fallback models cannot be deleted.",
+                )
+            deleted_weight = registry.delete_model(model_id)
+            removed_engines = engine_cache.invalidate_model(model_id)
+            return {
+                "model_id": model_id,
+                "deleted": deleted_weight,
+                "engines_removed": removed_engines,
+            }
 
     @app.post("/models/{model_id}/engine", dependencies=[Depends(verify_api_key)])
     def build_model_engine(model_id: str, body: BuildEngineRequest | None = None) -> dict[str, Any]:
         req = body or BuildEngineRequest()
-        spec = registry.get_spec(model_id)
-        if spec is None:
-            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
-        if spec.builtin:
-            raise HTTPException(status_code=400, detail="Built-in models do not use TensorRT.")
-        model_path = registry.get_model_path(model_id)
-        if model_path is None or not model_path.is_file():
-            raise HTTPException(status_code=409, detail=f"Model '{model_id}' is not installed yet.")
+        with _model_lock(model_id), gpu_build_semaphore:
+            spec = registry.get_spec(model_id)
+            if spec is None:
+                raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+            if spec.builtin:
+                raise HTTPException(status_code=400, detail="Built-in models do not use TensorRT.")
+            model_path = registry.get_model_path(model_id)
+            if model_path is None or not model_path.is_file():
+                raise HTTPException(
+                    status_code=409, detail=f"Model '{model_id}' is not installed yet."
+                )
 
-        gpus = detect_gpus(
-            runtime_tier=resolved.runtime_tier,
-            ffmpeg_path=resolved.ffmpeg_path,
-            probe_encoders=False,
-        )
-        gpu = _select_gpu(gpus, req.gpu_index)
-        if gpu is None:
-            raise HTTPException(status_code=503, detail="No compatible NVIDIA GPU detected.")
-        if get_tensorrt_version() is None:
-            raise HTTPException(status_code=503, detail="TensorRT is not installed in this image.")
+            gpus = detect_gpus(
+                runtime_tier=resolved.runtime_tier,
+                ffmpeg_path=resolved.ffmpeg_path,
+                probe_encoders=False,
+            )
+            gpu = _select_gpu(gpus, req.gpu_index)
+            if gpu is None:
+                raise HTTPException(status_code=503, detail="No compatible NVIDIA GPU detected.")
+            if get_tensorrt_version() is None:
+                raise HTTPException(
+                    status_code=503, detail="TensorRT is not installed in this image."
+                )
 
-        backend = TensorRTBackend(
-            engine_cache=engine_cache,
-            model_id=model_id,
-            gpu=gpu,
-            precision=req.precision,
-        )
-        engine_path = backend.ensure_engine(model_path, spec.scale)
-        return {
-            "model_id": model_id,
-            "engine_path": str(engine_path),
-            "precision": backend.precision,
-            "gpu_uuid": gpu.uuid,
-            "compute_capability": gpu.compute_capability,
-        }
+            backend = TensorRTBackend(
+                engine_cache=engine_cache,
+                model_id=model_id,
+                gpu=gpu,
+                precision=req.precision,
+            )
+            engine_path = backend.ensure_engine(model_path, spec.scale)
+            return {
+                "model_id": model_id,
+                "engine_path": str(engine_path),
+                "precision": backend.precision,
+                "gpu_uuid": gpu.uuid,
+                "compute_capability": gpu.compute_capability,
+            }
 
     @app.get("/benchmarks", dependencies=[Depends(verify_api_key)])
     def list_benchmarks() -> dict[str, Any]:
@@ -303,43 +325,44 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         body: BenchmarkRequest | None = None,
     ) -> BenchmarkResult:
         req = body or BenchmarkRequest()
-        spec = registry.get_spec(model_id)
-        if spec is None:
-            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
-        model_path = registry.get_model_path(model_id)
-        if not spec.builtin and (model_path is None or not model_path.is_file()):
-            raise HTTPException(status_code=409, detail=f"Model '{model_id}' is not installed.")
+        with _model_lock(model_id), gpu_build_semaphore:
+            spec = registry.get_spec(model_id)
+            if spec is None:
+                raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+            model_path = registry.get_model_path(model_id)
+            if not spec.builtin and (model_path is None or not model_path.is_file()):
+                raise HTTPException(status_code=409, detail=f"Model '{model_id}' is not installed.")
 
-        gpus = detect_gpus(
-            runtime_tier=resolved.runtime_tier,
-            ffmpeg_path=resolved.ffmpeg_path,
-            probe_encoders=False,
-        )
-        gpu = _select_gpu(gpus, req.gpu_index)
-        backend = create_backend(
-            model_id=spec.id,
-            model_path=model_path,
-            scale=spec.scale,
-            builtin=spec.builtin,
-            preferred=req.backend,
-            precision=req.precision,
-            gpu=gpu,
-            engine_cache=engine_cache,
-        )
-        try:
-            result = benchmark_backend(
-                backend,
-                model_id=spec.id,
-                gpu_uuid=gpu.uuid if gpu is not None else "cpu",
-                gpu_name=gpu.name if gpu is not None else "CPU",
-                input_profile=req.input_profile,
-                warmup_frames=req.warmup_frames,
-                timed_frames=req.timed_frames,
+            gpus = detect_gpus(
+                runtime_tier=resolved.runtime_tier,
+                ffmpeg_path=resolved.ffmpeg_path,
+                probe_encoders=False,
             )
-            benchmark_store.save(result)
-            return result
-        finally:
-            backend.unload()
+            gpu = _select_gpu(gpus, req.gpu_index)
+            backend = create_backend(
+                model_id=spec.id,
+                model_path=model_path,
+                scale=spec.scale,
+                builtin=spec.builtin,
+                preferred=req.backend,
+                precision=req.precision,
+                gpu=gpu,
+                engine_cache=engine_cache,
+            )
+            try:
+                result = benchmark_backend(
+                    backend,
+                    model_id=spec.id,
+                    gpu_uuid=gpu.uuid if gpu is not None else "cpu",
+                    gpu_name=gpu.name if gpu is not None else "CPU",
+                    input_profile=req.input_profile,
+                    warmup_frames=req.warmup_frames,
+                    timed_frames=req.timed_frames,
+                )
+                benchmark_store.save(result)
+                return result
+            finally:
+                backend.unload()
 
     @app.post("/jobs", dependencies=[Depends(verify_api_key)], status_code=202)
     def create_job(req: CreateJobRequest) -> JobManifest:
@@ -561,7 +584,7 @@ def cli(argv: list[str] | None = None) -> None:
     subparsers.add_parser("gpu", help="Print detected GPU capabilities and runtime tier check.")
 
     args = parser.parse_args(argv)
-    settings = get_settings()
+    settings = WorkerSettings()
     configure_logging(level=settings.log_level, json_format=(settings.log_format == "json"))
 
     if args.command in (None, "serve"):

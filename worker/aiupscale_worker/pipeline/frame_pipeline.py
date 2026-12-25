@@ -18,6 +18,7 @@ from aiupscale_worker.pipeline.decoder import (
     VideoMetadata,
     iter_decoded_frames_with_nvdec_fallback,
     probe_video,
+    resolve_color_metadata,
 )
 from aiupscale_worker.pipeline.encoder import FrameEncoder, build_encoder_command
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
@@ -78,6 +79,7 @@ def run_video_pipeline(
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    color_space, color_primaries, color_transfer = resolve_color_metadata(meta)
 
     enc_cmd = build_encoder_command(
         out_path,
@@ -91,6 +93,9 @@ def run_video_pipeline(
         allow_cpu_fallback=allow_cpu_fallback,
         ffmpeg_path=ffmpeg_path,
         extra_output_args=extra_output_args,
+        color_space=color_space,
+        color_primaries=color_primaries,
+        color_transfer=color_transfer,
     )
 
     decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(2, queue_size))
@@ -127,6 +132,9 @@ def run_video_pipeline(
                 start_seconds=start_seconds,
                 duration_seconds=duration_seconds,
                 max_frames=max_frames,
+                color_space=color_space,
+                is_vfr=meta.is_vfr,
+                fps_rational=meta.fps_rational,
                 stop_event=stop_flag,
             ):
                 if stop_flag.is_set():

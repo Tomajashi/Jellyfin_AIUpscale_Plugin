@@ -18,8 +18,13 @@ permissions:
 jobs:
   plugin-package:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      assembly_version: ${{ steps.ver.outputs.assembly_version }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Determine release version
         id: ver
@@ -54,14 +59,22 @@ jobs:
           dotnet build Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-restore "-p:Version=${ASSEMBLY_VERSION}"
           dotnet test Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-build
 
-      - name: Package plugin zip and compute MD5 checksum
+      - name: Publish plugin with SQLite runtime dependencies and compute MD5 checksum
         id: pkg
         shell: bash
         env:
           ASSEMBLY_VERSION: ${{ steps.ver.outputs.assembly_version }}
         run: |
-          mkdir -p dist/plugin
-          cp src/Jellyfin.Plugin.AIUpscale/bin/Release/net10.0/Jellyfin.Plugin.AIUpscale.dll dist/plugin/
+          rm -rf dist/plugin
+          dotnet publish src/Jellyfin.Plugin.AIUpscale/Jellyfin.Plugin.AIUpscale.csproj \
+            --configuration Release \
+            --no-restore \
+            "-p:Version=${ASSEMBLY_VERSION}" \
+            -o dist/plugin
+          rm -f dist/plugin/*.pdb dist/plugin/*.xml dist/plugin/*.deps.json
+          rm -rf dist/plugin/runtimes/android-* dist/plugin/runtimes/ios-* \
+                 dist/plugin/runtimes/iossimulator-* dist/plugin/runtimes/maccatalyst-* \
+                 dist/plugin/runtimes/browser-*
           cp build.yaml dist/plugin/meta.yaml
           ZIP_NAME="Jellyfin.Plugin.AIUpscale_${ASSEMBLY_VERSION}.zip"
           (cd dist/plugin && zip -r "../${ZIP_NAME}" .)
@@ -70,7 +83,7 @@ jobs:
           echo "md5=${MD5}" >> "$GITHUB_OUTPUT"
           echo "Packaged ${ZIP_NAME} (MD5: ${MD5})"
 
-      - name: Update manifest.json with release checksum
+      - name: Update manifest.json with release checksum (preserving version history)
         shell: bash
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
@@ -87,16 +100,63 @@ jobs:
 
           p = Path("manifest.json")
           data = json.loads(p.read_text(encoding="utf-8"))
-          v = data[0]["versions"][0]
-          v["version"] = os.environ["ASSEMBLY_VERSION"]
-          v["sourceUrl"] = (
-              f"https://github.com/{os.environ['REPO_SLUG']}/releases/download/"
-              f"v{os.environ['RELEASE_VERSION']}/{os.environ['ZIP_NAME']}"
-          )
-          v["checksum"] = os.environ["ZIP_MD5"]
-          v["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          versions = data[0].get("versions", [])
+          assembly_ver = os.environ["ASSEMBLY_VERSION"]
+          release_ver = os.environ["RELEASE_VERSION"]
+          new_entry = {
+              "version": assembly_ver,
+              "changelog": f"Release v{release_ver} for Jellyfin 12.4 (.NET 10).",
+              "targetAbi": versions[0].get("targetAbi", "12.4.0.0") if versions else "12.4.0.0",
+              "sourceUrl": (
+                  f"https://github.com/{os.environ['REPO_SLUG']}/releases/download/"
+                  f"v{release_ver}/{os.environ['ZIP_NAME']}"
+              ),
+              "checksum": os.environ["ZIP_MD5"],
+              "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          filtered = [v for v in versions if v.get("version") != assembly_ver]
+          data[0]["versions"] = [new_entry, *filtered]
           p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
           PY
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+        run: |
+          TAG="v${RELEASE_VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${ZIP_NAME}" manifest.json --clobber
+          else
+            gh release create "$TAG" "dist/${ZIP_NAME}" manifest.json \
+              --title "Jellyfin AI Upscale ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Publish updated manifest.json to manifest branch
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          cp manifest.json /tmp/release-manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin manifest 2>/dev/null; then
+            git checkout -B manifest origin/manifest
+          else
+            git checkout --orphan manifest
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp /tmp/release-manifest.json manifest.json
+          git add manifest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): publish manifest.json for v${RELEASE_VERSION}"
+            git push origin manifest
+          fi
 
       - name: Upload plugin artifact
         uses: actions/upload-artifact@v4
@@ -108,18 +168,41 @@ jobs:
 
   worker-docker-images:
     runs-on: ubuntu-latest
+    needs: plugin-package
     strategy:
       fail-fast: false
       matrix:
         include:
           - tier: modern
             dockerfile: worker/docker/Dockerfile.modern
-            tags: latest,modern
           - tier: legacy
             dockerfile: worker/docker/Dockerfile.legacy
-            tags: legacy
     steps:
       - uses: actions/checkout@v6
+
+      - name: Compute Docker image tags
+        id: tags
+        shell: bash
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          TIER: ${{ matrix.tier }}
+          VERSION: ${{ needs.plugin-package.outputs.version }}
+        run: |
+          OWNER_LOWER=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER_LOWER}/aiupscale-worker"
+          {
+            echo "tags<<EOF"
+            if [ "$TIER" = "modern" ]; then
+              echo "${IMAGE}:latest"
+              echo "${IMAGE}:modern"
+              echo "${IMAGE}:${VERSION}"
+              echo "${IMAGE}:${VERSION}-modern"
+            else
+              echo "${IMAGE}:legacy"
+              echo "${IMAGE}:${VERSION}-legacy"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -139,8 +222,6 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           push: ${{ github.event_name == 'push' }}
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/aiupscale-worker:${{ matrix.tier }}
-            ghcr.io/${{ github.repository_owner }}/aiupscale-worker:${{ matrix.tier == 'modern' && 'latest' || 'legacy' }}
+          tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

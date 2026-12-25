@@ -1,4 +1,6 @@
 using Jellyfin.Plugin.AIUpscale.Detection;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Model.Entities;
 using Xunit;
 
 namespace Jellyfin.Plugin.AIUpscale.Tests;
@@ -77,5 +79,41 @@ public class ContentClassifierTests
 
         Assert.Equal(ContentClass.Animation, result.ContentClass);
         Assert.Contains(result.Reasons, r => r.Contains("My Indie Cartoon Studio", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private sealed class AudioTaggedMovie : Movie
+    {
+        private readonly List<MediaStream> _streams;
+
+        public AudioTaggedMovie(List<MediaStream> streams)
+        {
+            _streams = streams;
+        }
+
+        public override List<MediaStream> GetMediaStreams() => _streams;
+    }
+
+    [Fact]
+    public void FromBaseItem_DetectsJapaneseAudioTrackEvenWhenPreferredMetadataLanguageIsEnglish()
+    {
+        var movie = new AudioTaggedMovie(
+        [
+            new MediaStream { Index = 0, Type = MediaStreamType.Video, Width = 1280, Height = 720 },
+            new MediaStream { Index = 1, Type = MediaStreamType.Audio, Language = "eng", IsDefault = false },
+            new MediaStream { Index = 2, Type = MediaStreamType.Audio, Language = "jpn", IsDefault = true }
+        ])
+        {
+            Name = "Anime Feature",
+            PreferredMetadataLanguage = "en",
+            Genres = ["Animation"]
+        };
+
+        ContentMetadataSnapshot snapshot = ContentMetadataSnapshot.FromBaseItem(movie);
+        Assert.Equal("jpn", snapshot.OriginalLanguage);
+
+        ContentClassificationResult result = _classifier.Classify(snapshot);
+        Assert.Equal(ContentClass.Animation, result.ContentClass);
+        Assert.Equal(50, result.Score); // +40 Animation + 10 Japanese audio
+        Assert.Contains(result.Reasons, r => r.Contains("Japanese", StringComparison.OrdinalIgnoreCase));
     }
 }

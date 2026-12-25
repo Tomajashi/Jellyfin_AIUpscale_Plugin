@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -195,6 +196,7 @@ class WorkerSettings(BaseSettings):
             )
 
 
+@functools.lru_cache(maxsize=1)
 def get_settings() -> WorkerSettings:
-    """Create a fresh WorkerSettings instance from current environment variables."""
+    """Return cached WorkerSettings instance loaded from environment variables / .env."""
     return WorkerSettings()

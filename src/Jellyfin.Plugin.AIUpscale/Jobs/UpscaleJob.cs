@@ -70,6 +70,8 @@ public sealed class UpscaleJob
 
     public bool LibraryRefreshed { get; set; }
 
+    public bool CacheCleaned { get; set; }
+
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
 
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;

@@ -215,9 +215,9 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `src/Jellyfin.Plugin.AIUpscale/Jellyfin.Plugin.AIUpscale.csproj`
 
 **Action Plan:**
-- [ ] Verify whether Jellyfin 12.4's host runtime provides compatible `Microsoft.Data.Sqlite` `10.0.0` + `e_sqlite3`; if not guaranteed across all host platforms, bundle runtime dependency DLLs from `dotnet publish` into the release `.zip` (and list them or set `ExcludeAssets="runtime"` appropriately).
-- [ ] Add a GitHub Release creation step (`gh release create "v$VERSION" "dist/$ZIP_NAME"`) in `release.yml` on tag pushes, and commit/PR or publish the updated `manifest.json` (with the real MD5 checksum prepended to `versions[]` rather than overwriting history) to a dedicated `manifest` branch or `main`.
-- [ ] Fix Docker tags in `release.yml`:
+- [x] Verify whether Jellyfin 12.4's host runtime provides compatible `Microsoft.Data.Sqlite` `10.0.0` + `e_sqlite3`; if not guaranteed across all host platforms, bundle runtime dependency DLLs from `dotnet publish` into the release `.zip` (and list them or set `ExcludeAssets="runtime"` appropriately).
+- [x] Add a GitHub Release creation step (`gh release create "v$VERSION" "dist/$ZIP_NAME"`) in `release.yml` on tag pushes, and commit/PR or publish the updated `manifest.json` (with the real MD5 checksum prepended to `versions[]` rather than overwriting history) to a dedicated `manifest` branch or `main`.
+- [x] Fix Docker tags in `release.yml`:
   - `modern`: `:latest`, `:modern`, `:${VERSION}`, `:${VERSION}-modern`
   - `legacy`: `:legacy`, `:${VERSION}-legacy` (removing the duplicate `:legacy` tag).
 
@@ -233,9 +233,9 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `worker/aiupscale_worker/main.py`
 
 **Action Plan:**
-- [ ] Add a `cache_cleaned INTEGER NOT NULL DEFAULT 0` column (via `ALTER TABLE` migration if missing) in `JobStore.cs` so `CacheCleanupTask` only calls `DELETE /jobs/{id}?delete_cache=true` once per expired job, and optionally prunes terminal SQLite rows older than `max(30, CacheRetentionDays * 4)` days.
-- [ ] Cache `get_settings()` in `config.py` (`@functools.lru_cache(maxsize=1)`) or read `request.app.state.settings` directly in `verify_api_key` so `.env` is not re-read from disk on every HTTP request.
-- [ ] Add a per-model `threading.Lock` registry + GPU build semaphore on the worker around `POST /models/{model_id}/install`, `DELETE /models/{model_id}`, `POST /models/{model_id}/engine`, and `POST /benchmark/{model_id}` to prevent `.part` file corruption and concurrent TensorRT compilation OOMs.
+- [x] Add a `cache_cleaned INTEGER NOT NULL DEFAULT 0` column (via `ALTER TABLE` migration if missing) in `JobStore.cs` so `CacheCleanupTask` only calls `DELETE /jobs/{id}?delete_cache=true` once per expired job, and optionally prunes terminal SQLite rows older than `max(30, CacheRetentionDays * 4)` days.
+- [x] Cache `get_settings()` in `config.py` (`@functools.lru_cache(maxsize=1)`) or read `request.app.state.settings` directly in `verify_api_key` so `.env` is not re-read from disk on every HTTP request.
+- [x] Add a per-model `threading.Lock` registry + GPU build semaphore on the worker around `POST /models/{model_id}/install`, `DELETE /models/{model_id}`, `POST /models/{model_id}/engine`, and `POST /benchmark/{model_id}` to prevent `.part` file corruption and concurrent TensorRT compilation OOMs.
 
 ---
 
@@ -249,12 +249,12 @@ Comprehensive security audit, bug/performance remediation plan, and feature road
 - `src/Jellyfin.Plugin.AIUpscale/Detection/ContentClassifier.cs`
 
 **Action Plan:**
-- [ ] **Color space preservation:** Probe `color_space`, `color_primaries`, and `color_transfer` in `probe_video()`, configure accurate `swscale` matrix flags when decoding to RGB, and pass matching `-colorspace`, `-color_primaries`, and `-color_trc` flags to `build_encoder_command()` / `build_hls_encoder_command()` so BT.709 HD and BT.601 SD colors do not shift.
-- [ ] **VFR sync:** Detect VFR sources (`r_frame_rate != avg_frame_rate` or timestamp variance) in `probe_video()`; either normalize decoder output with `-fps_mode cfr -r <fps_rational>` per chunk so frame count and duration strictly match audio timestamps, or extract and remux original packet `pts` timecodes (`mkvmerge` / FFmpeg timecode v2).
-- [ ] **Multi-channel & dual-audio real-time support:**
+- [x] **Color space preservation:** Probe `color_space`, `color_primaries`, and `color_transfer` in `probe_video()`, configure accurate `swscale` matrix flags when decoding to RGB, and pass matching `-colorspace`, `-color_primaries`, and `-color_trc` flags to `build_encoder_command()` / `build_hls_encoder_command()` so BT.709 HD and BT.601 SD colors do not shift.
+- [x] **VFR sync:** Detect VFR sources (`r_frame_rate != avg_frame_rate` or timestamp variance) in `probe_video()`; either normalize decoder output with `-fps_mode cfr -r <fps_rational>` per chunk so frame count and duration strictly match audio timestamps, or extract and remux original packet `pts` timecodes (`mkvmerge` / FFmpeg timecode v2).
+- [x] **Multi-channel & dual-audio real-time support:**
   - Preserve 5.1/7.1 channel count (`min(channels, 6)` or `eac3` / multi-channel `aac`) in `build_hls_encoder_command()` instead of hardcoding `-ac 2`.
   - Expose all original `MediaStreamType.Audio` tracks in `UpscaleMediaSourceProvider.BuildSyntheticMediaSource` so native Jellyfin clients can switch audio languages.
-- [ ] **Japanese audio detection in `ContentClassifier`:** Populate `OriginalLanguage` from `item.GetMediaStreams()` audio track `Language` tags (`ja` / `jpn`) when `PreferredMetadataLanguage` is the server UI language (e.g., `en`).
+- [x] **Japanese audio detection in `ContentClassifier`:** Populate `OriginalLanguage` from `item.GetMediaStreams()` audio track `Language` tags (`ja` / `jpn`) when `PreferredMetadataLanguage` is the server UI language (e.g., `en`).
 
 ---
 

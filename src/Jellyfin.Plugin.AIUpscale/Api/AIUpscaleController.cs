@@ -1530,6 +1530,7 @@ public class AIUpscaleController : ControllerBase
         EtaSeconds = job.EtaSeconds,
         Error = job.Error,
         LibraryRefreshed = job.LibraryRefreshed,
+        CacheCleaned = job.CacheCleaned,
         CreatedAtUtc = job.CreatedAtUtc,
         UpdatedAtUtc = job.UpdatedAtUtc,
         CompletedAtUtc = job.CompletedAtUtc

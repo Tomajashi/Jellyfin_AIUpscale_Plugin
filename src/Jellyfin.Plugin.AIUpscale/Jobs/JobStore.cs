@@ -79,6 +79,7 @@ public sealed class JobStore
                 eta_seconds REAL NULL,
                 error TEXT NULL,
                 library_refreshed INTEGER NOT NULL,
+                cache_cleaned INTEGER NOT NULL DEFAULT 0,
                 created_at_utc TEXT NOT NULL,
                 updated_at_utc TEXT NOT NULL,
                 completed_at_utc TEXT NULL
@@ -87,6 +88,28 @@ public sealed class JobStore
             CREATE INDEX IF NOT EXISTS idx_upscale_jobs_item ON upscale_jobs(item_id);
             """;
         cmd.ExecuteNonQuery();
+        EnsureMigrations(conn);
+    }
+
+    private static void EnsureMigrations(SqliteConnection conn)
+    {
+        var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (SqliteCommand pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(upscale_jobs);";
+            using SqliteDataReader reader = pragma.ExecuteReader();
+            while (reader.Read())
+            {
+                existingColumns.Add(reader.GetString(1));
+            }
+        }
+
+        if (!existingColumns.Contains("cache_cleaned"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN cache_cleaned INTEGER NOT NULL DEFAULT 0;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public void Upsert(UpscaleJob job)
@@ -101,12 +124,12 @@ public sealed class JobStore
                     id, item_id, item_name, requested_by_user_id, source_path, output_path,
                     model_id, backend, precision, target_height, target_width, codec, cq, preset,
                     chunk_seconds, gpu_index, state, progress_percent, completed_chunks, total_chunks,
-                    avg_fps, eta_seconds, error, library_refreshed, created_at_utc, updated_at_utc, completed_at_utc
+                    avg_fps, eta_seconds, error, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
                 ) VALUES (
                     $id, $item_id, $item_name, $requested_by_user_id, $source_path, $output_path,
                     $model_id, $backend, $precision, $target_height, $target_width, $codec, $cq, $preset,
                     $chunk_seconds, $gpu_index, $state, $progress_percent, $completed_chunks, $total_chunks,
-                    $avg_fps, $eta_seconds, $error, $library_refreshed, $created_at_utc, $updated_at_utc, $completed_at_utc
+                    $avg_fps, $eta_seconds, $error, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     output_path = excluded.output_path,
@@ -128,6 +151,7 @@ public sealed class JobStore
                     eta_seconds = excluded.eta_seconds,
                     error = excluded.error,
                     library_refreshed = excluded.library_refreshed,
+                    cache_cleaned = excluded.cache_cleaned,
                     updated_at_utc = excluded.updated_at_utc,
                     completed_at_utc = excluded.completed_at_utc;
                 """;
@@ -180,6 +204,45 @@ public sealed class JobStore
         }
     }
 
+    /// <summary>
+    /// Marks an expired job's worker chunk cache as cleaned so daily cleanup does not re-delete it.
+    /// </summary>
+    public bool MarkCacheCleaned(string jobId)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection conn = OpenConnection();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE upscale_jobs SET cache_cleaned = 1, updated_at_utc = $now WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", jobId);
+            cmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    /// <summary>
+    /// Prunes old terminal job rows whose completion/update timestamp is at or before <paramref name="cutoffUtc"/>.
+    /// </summary>
+    public int PruneTerminalJobsOlderThan(DateTime cutoffUtc)
+    {
+        lock (_lock)
+        {
+            using SqliteConnection conn = OpenConnection();
+            using SqliteCommand cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM upscale_jobs
+                WHERE state IN ($completed, $failed, $cancelled)
+                  AND cache_cleaned = 1
+                  AND COALESCE(completed_at_utc, updated_at_utc) <= $cutoff;
+                """;
+            cmd.Parameters.AddWithValue("$completed", (int)UpscaleJobState.Completed);
+            cmd.Parameters.AddWithValue("$failed", (int)UpscaleJobState.Failed);
+            cmd.Parameters.AddWithValue("$cancelled", (int)UpscaleJobState.Cancelled);
+            cmd.Parameters.AddWithValue("$cutoff", cutoffUtc.ToUniversalTime().ToString("O"));
+            return cmd.ExecuteNonQuery();
+        }
+    }
+
     private static void BindJobParameters(SqliteCommand cmd, UpscaleJob job)
     {
         cmd.Parameters.AddWithValue("$id", job.Id);
@@ -206,6 +269,7 @@ public sealed class JobStore
         cmd.Parameters.AddWithValue("$eta_seconds", (object?)job.EtaSeconds ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$error", (object?)job.Error ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$library_refreshed", job.LibraryRefreshed ? 1 : 0);
+        cmd.Parameters.AddWithValue("$cache_cleaned", job.CacheCleaned ? 1 : 0);
         cmd.Parameters.AddWithValue("$created_at_utc", job.CreatedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$updated_at_utc", job.UpdatedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue(
@@ -241,6 +305,7 @@ public sealed class JobStore
             EtaSeconds = r.IsDBNull(r.GetOrdinal("eta_seconds")) ? null : r.GetDouble(r.GetOrdinal("eta_seconds")),
             Error = r.IsDBNull(r.GetOrdinal("error")) ? null : r.GetString(r.GetOrdinal("error")),
             LibraryRefreshed = r.GetInt32(r.GetOrdinal("library_refreshed")) != 0,
+            CacheCleaned = r.GetInt32(r.GetOrdinal("cache_cleaned")) != 0,
             CreatedAtUtc = DateTime.Parse(r.GetString(r.GetOrdinal("created_at_utc"))).ToUniversalTime(),
             UpdatedAtUtc = DateTime.Parse(r.GetString(r.GetOrdinal("updated_at_utc"))).ToUniversalTime(),
             CompletedAtUtc = r.IsDBNull(r.GetOrdinal("completed_at_utc"))

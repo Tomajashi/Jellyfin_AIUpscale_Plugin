@@ -162,3 +162,54 @@ def test_engine_cache_keys_on_gpu_trt_precision_and_invalidates(tmp_path: Path) 
     removed = cache.invalidate_model("2x_animejanai_v2_span")
     assert removed == 2  # .engine + .json
     assert cache.get(key_modern) is None
+
+
+def test_worker_exposes_per_model_locks_and_gpu_build_semaphore(tmp_path: Path) -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from aiupscale_worker import main as main_mod
+    from aiupscale_worker.config import WorkerSettings
+
+    settings = WorkerSettings(
+        api_key="lock-test-secret-key-0123456789",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        runtime_tier="cpu-dev",
+    )
+    app = main_mod.create_app(settings)
+    assert isinstance(app.state.gpu_build_semaphore, threading.Semaphore)
+
+    active = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+    orig_download = main_mod.download_model
+
+    def slow_download(spec, target_dir, **_kwargs):
+        nonlocal active, max_concurrent
+        with guard:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        time.sleep(0.15)
+        with guard:
+            active -= 1
+        out = target_dir / spec.filename
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"ok")
+        return out, "0" * 64
+
+    main_mod.download_model = slow_download
+    try:
+        client = TestClient(app)
+        headers = {"X-API-Key": "lock-test-secret-key-0123456789"}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(client.post, "/models/2x_hfa2k_span/install", headers=headers)
+            f2 = pool.submit(client.post, "/models/2x_hfa2k_span/install", headers=headers)
+            assert f1.result().status_code == 200
+            assert f2.result().status_code == 200
+        assert max_concurrent == 1
+    finally:
+        main_mod.download_model = orig_download

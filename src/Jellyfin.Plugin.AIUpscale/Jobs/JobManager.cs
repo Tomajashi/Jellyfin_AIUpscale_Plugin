@@ -241,6 +241,7 @@ public sealed class JobManager
         job.State = UpscaleJobState.Queued;
         job.Error = null;
         job.CompletedAtUtc = null;
+        job.CacheCleaned = false;
         _store.Upsert(job);
         return job;
     }
