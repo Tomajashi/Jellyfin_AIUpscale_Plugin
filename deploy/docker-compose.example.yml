@@ -36,14 +36,19 @@ services:
     restart: unless-stopped
     environment:
       - AIUPSCALE_PORT=${AIUPSCALE_PORT:-7865}
-      - AIUPSCALE_API_KEY=${AIUPSCALE_API_KEY:-change-me-to-a-long-random-secret}
+      - AIUPSCALE_API_KEY=${AIUPSCALE_API_KEY:?Set AIUPSCALE_API_KEY in .env (run deploy/detect-gpu-tier.sh)}
       - AIUPSCALE_DATA_DIR=/data
       - AIUPSCALE_CACHE_DIR=/aiupscale-cache
+      - AIUPSCALE_ALLOWED_MEDIA_ROOTS=/media
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     ports:
-      # Exposes worker port (must stay within 1000-7999) for Jellyfin on external hosts
-      - "${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}"
+      # Bound to loopback by default since Jellyfin reaches the worker over jellyfin_net.
+      # For a remote GPU host on a trusted LAN, bind to the host LAN IP explicitly, e.g.:
+      # - "192.168.1.50:${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}"
+      - "127.0.0.1:${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}"
     volumes:
       # Same media mount path as Jellyfin (read-write required when OutputMode is AlongsideAsVersion)
       - ${MEDIA_DIR:-./media}:/media

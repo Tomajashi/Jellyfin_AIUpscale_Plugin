@@ -30,13 +30,19 @@ def test_docker_compose_and_dockerfiles_use_port_7865_within_1000_to_7999() -> N
     worker_svc = compose["services"]["aiupscale-worker"]
     env_joined = "\n".join(worker_svc["environment"])
     assert "7865" in env_joined
-    assert any("7865" in str(p) for p in worker_svc["ports"])
+    assert "AIUPSCALE_API_KEY=?" not in env_joined
+    assert "${AIUPSCALE_API_KEY:?" in env_joined
+    assert "change-me-to-a-long-random-secret" not in env_joined
+    assert "AIUPSCALE_ALLOWED_MEDIA_ROOTS=/media" in env_joined
+    assert any(str(p).startswith("127.0.0.1:") and "7865" in str(p) for p in worker_svc["ports"])
 
     modern_df = (REPO_ROOT / "worker" / "docker" / "Dockerfile.modern").read_text(encoding="utf-8")
     legacy_df = (REPO_ROOT / "worker" / "docker" / "Dockerfile.legacy").read_text(encoding="utf-8")
 
     for df in (modern_df, legacy_df):
         assert "AIUPSCALE_PORT=7865" in df
+        assert "AIUPSCALE_ALLOWED_MEDIA_ROOTS=/media" in df
+        assert "USER aiupscale" in df
         assert "EXPOSE 7865" in df
         assert "HEALTHCHECK" in df
 
@@ -54,8 +60,19 @@ def test_requirements_pin_tensorrt_per_tier() -> None:
     assert "cu126" in legacy_req
 
 
-def test_release_workflow_uses_checkout_v6_for_sha256_repo() -> None:
+def test_release_workflow_uses_checkout_v6_and_safe_env_inputs() -> None:
     for wf in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
         text = wf.read_text(encoding="utf-8")
         assert "actions/checkout@v6" in text
         assert "actions/checkout@v4" not in text
+
+    release_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    for step in release_wf["jobs"]["plugin-package"]["steps"]:
+        run_block = step.get("run", "")
+        if not run_block:
+            continue
+        assert "${{" not in run_block, (
+            f"Direct expression interpolation found in release.yml step '{step.get('name')}'"
+        )

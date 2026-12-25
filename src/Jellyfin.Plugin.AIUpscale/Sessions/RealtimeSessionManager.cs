@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
@@ -98,8 +99,10 @@ public sealed class RealtimeSessionRecord
 
     public double StartSeconds { get; set; }
 
+    [JsonIgnore]
     public string StreamToken { get; init; } = string.Empty;
 
+    [JsonIgnore]
     public string PlaylistUrl => string.IsNullOrEmpty(StreamToken)
         ? $"/AIUpscale/Stream/{SessionId}/index.m3u8"
         : $"/AIUpscale/Stream/{SessionId}/index.m3u8?st={Uri.EscapeDataString(StreamToken)}";
@@ -169,10 +172,15 @@ public sealed class RealtimeSessionManager
     public RealtimeSessionRecord? GetSession(string sessionId)
         => _sessions.TryGetValue(sessionId, out RealtimeSessionRecord? rec) ? rec : null;
 
-    public RealtimeSessionRecord? GetActiveSessionForItem(Guid itemId, Guid? userId = null)
+    public RealtimeSessionRecord? GetActiveSessionForItem(Guid itemId, Guid userId)
     {
+        if (itemId == Guid.Empty || userId == Guid.Empty)
+        {
+            return null;
+        }
+
         return _sessions.Values
-            .Where(s => s.ItemId == itemId && (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value || s.UserId == Guid.Empty))
+            .Where(s => s.ItemId == itemId && s.UserId == userId)
             .OrderByDescending(s => s.StartedAtUtc)
             .FirstOrDefault();
     }
@@ -378,6 +386,11 @@ public sealed class RealtimeSessionManager
             throw new InvalidOperationException("Real-time AI upscaling is disabled by the server administrator.");
         }
 
+        if (userId == Guid.Empty)
+        {
+            throw new ArgumentException("A non-empty authenticated user ID is required to start a real-time session.", nameof(userId));
+        }
+
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -497,11 +510,16 @@ public sealed class RealtimeSessionManager
 
     public async Task<int> StopSessionsForItemAsync(
         Guid itemId,
-        Guid? userId = null,
+        Guid userId,
         CancellationToken cancellationToken = default)
     {
+        if (itemId == Guid.Empty || userId == Guid.Empty)
+        {
+            return 0;
+        }
+
         List<string> matchingIds = _sessions.Values
-            .Where(s => s.ItemId == itemId && (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value || s.UserId == Guid.Empty))
+            .Where(s => s.ItemId == itemId && s.UserId == userId)
             .Select(s => s.SessionId)
             .ToList();
 
@@ -523,15 +541,20 @@ public sealed class RealtimeSessionManager
     /// </summary>
     public async Task<int> HandlePlaybackStoppedAsync(
         Guid itemId,
-        Guid? userId = null,
+        Guid userId,
         CancellationToken cancellationToken = default)
     {
+        if (itemId == Guid.Empty || userId == Guid.Empty)
+        {
+            return 0;
+        }
+
         DateTime now = DateTime.UtcNow;
         List<string> expiredIds = _sessions.Values
             .Where(s =>
                 s.ItemId == itemId &&
-                now > s.SwitchGraceUntilUtc &&
-                (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value || s.UserId == Guid.Empty))
+                s.UserId == userId &&
+                now > s.SwitchGraceUntilUtc)
             .Select(s => s.SessionId)
             .ToList();
 

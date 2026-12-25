@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -41,6 +42,16 @@ from aiupscale_worker.pipeline.resize import compute_target_dimensions
 logger = logging.getLogger(__name__)
 
 ChunkHook = Callable[[JobManifest, ChunkSpec], None]
+JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_job_id(job_id: str) -> str:
+    """Validate that a batch job ID is safe for filesystem paths (no traversal)."""
+    if not isinstance(job_id, str) or not JOB_ID_PATTERN.match(job_id):
+        raise ValueError(
+            f"Invalid job_id {job_id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$."
+        )
+    return job_id
 
 
 class EventBus:
@@ -120,7 +131,12 @@ class BatchJobManager:
         return self._event_bus
 
     def job_dir(self, job_id: str) -> Path:
-        return self._cache_dir / job_id
+        validate_job_id(job_id)
+        cache_root = self._cache_dir.resolve()
+        candidate = (cache_root / job_id).resolve()
+        if candidate == cache_root or not candidate.is_relative_to(cache_root):
+            raise ValueError(f"Job directory escapes cache_dir for job_id {job_id!r}.")
+        return candidate
 
     def manifest_path(self, job_id: str) -> Path:
         return self.job_dir(job_id) / "manifest.json"
@@ -206,7 +222,7 @@ class BatchJobManager:
         if not self._registry.is_installed(settings.model_id):
             raise RuntimeError(f"Model '{settings.model_id}' is not installed yet.")
 
-        resolved_id = job_id or uuid.uuid4().hex
+        resolved_id = validate_job_id(job_id) if job_id is not None else uuid.uuid4().hex
         fingerprint = compute_source_fingerprint(src)
         settings_hash = compute_settings_hash(settings)
         jdir = self.job_dir(resolved_id)
@@ -307,7 +323,8 @@ class BatchJobManager:
             thread.join(timeout=15.0)
 
         if delete_cache:
-            shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+            target_dir = self.job_dir(job_id)
+            shutil.rmtree(target_dir, ignore_errors=True)
             with self._lock:
                 self._manifests.pop(job_id, None)
         return True

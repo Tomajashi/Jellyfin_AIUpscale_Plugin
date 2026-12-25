@@ -304,4 +304,53 @@ public class RealtimeSessionTests
         Assert.True(sub.IsExternal);
         Assert.Equal(SubtitleDeliveryMethod.External, sub.DeliveryMethod);
     }
+
+    [Fact]
+    public async Task RealtimeSessionManager_StrictlyIsolatesSessionsPerUserAndRejectsEmptyUserId()
+    {
+        var worker = new StubRealtimeWorker();
+        var config = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 2 };
+        var mgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid itemId = Guid.NewGuid();
+        Guid userA = Guid.NewGuid();
+        Guid userB = Guid.NewGuid();
+
+        // Starting a session with Guid.Empty must be rejected
+        await Assert.ThrowsAsync<ArgumentException>(() => mgr.StartSessionAsync(
+            itemId,
+            "/media/movie.mkv",
+            Guid.Empty,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest { ItemId = itemId, ModelId = "lanczos_2x" }));
+
+        RealtimeSessionRecord recA = await mgr.StartSessionAsync(
+            itemId,
+            "/media/movie.mkv",
+            userA,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest { ItemId = itemId, ModelId = "lanczos_2x" });
+
+        Assert.Equal(recA.SessionId, mgr.GetActiveSessionForItem(itemId, userA)?.SessionId);
+        Assert.Null(mgr.GetActiveSessionForItem(itemId, userB));
+        Assert.Null(mgr.GetActiveSessionForItem(itemId, Guid.Empty));
+
+        // User B stopping or firing PlaybackStopped cannot stop User A's session
+        recA.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(-1);
+        Assert.Equal(0, await mgr.StopSessionsForItemAsync(itemId, userB));
+        Assert.Equal(0, await mgr.HandlePlaybackStoppedAsync(itemId, userB));
+        Assert.Equal(0, await mgr.StopSessionsForItemAsync(itemId, Guid.Empty));
+        Assert.NotNull(mgr.GetActiveSessionForItem(itemId, userA));
+
+        // User A stopping releases their own session
+        Assert.Equal(1, await mgr.StopSessionsForItemAsync(itemId, userA));
+        Assert.Null(mgr.GetActiveSessionForItem(itemId, userA));
+    }
 }

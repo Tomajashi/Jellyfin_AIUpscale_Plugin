@@ -1,5 +1,6 @@
 using System.Net.Mime;
 using System.Security.Claims;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
@@ -39,6 +40,7 @@ public class AIUpscaleController : ControllerBase
     private readonly ModelRecommender _recommender;
     private readonly MediaScanner _mediaScanner;
     private readonly ILibraryManager _libraryManager;
+    private readonly IUserManager _userManager;
     private readonly ISessionManager _jellyfinSessions;
     private readonly ISubtitleEncoder _subtitleEncoder;
     private readonly IServerApplicationHost _appHost;
@@ -55,6 +57,7 @@ public class AIUpscaleController : ControllerBase
         ModelRecommender recommender,
         MediaScanner mediaScanner,
         ILibraryManager libraryManager,
+        IUserManager userManager,
         ISessionManager jellyfinSessions,
         ISubtitleEncoder subtitleEncoder,
         IServerApplicationHost appHost,
@@ -67,6 +70,7 @@ public class AIUpscaleController : ControllerBase
         _recommender = recommender;
         _mediaScanner = mediaScanner;
         _libraryManager = libraryManager;
+        _userManager = userManager;
         _jellyfinSessions = jellyfinSessions;
         _subtitleEncoder = subtitleEncoder;
         _appHost = appHost;
@@ -81,11 +85,12 @@ public class AIUpscaleController : ControllerBase
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<ActionResult<PluginStatusDto>> GetStatus(CancellationToken cancellationToken)
     {
+        (_, bool isAdmin) = GetCallerIdentity();
         PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var status = new PluginStatusDto
         {
             PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.1.0.0",
-            WorkerUrl = config.WorkerUrl,
+            WorkerUrl = isAdmin ? config.WorkerUrl : string.Empty,
             RealtimeEnabled = config.RealtimeEnabled,
             FileTransformationRegistered = FileTransformationRegistration.IsRegistered,
             MiddlewareInjectionActive = WebClientInjectionStartupFilter.IsActive
@@ -102,7 +107,7 @@ public class AIUpscaleController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Worker health check failed for {WorkerUrl}", config.WorkerUrl);
-            status.WorkerError = ex.Message;
+            status.WorkerError = isAdmin ? ex.Message : null;
         }
 
         return Ok(status);
@@ -234,12 +239,26 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Lists all persisted pre-upscaling jobs.
+    /// Lists persisted pre-upscaling jobs (all jobs for admins; caller's own jobs with redacted paths for non-admins).
     /// </summary>
     [HttpGet("Jobs")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public ActionResult<List<UpscaleJob>> GetJobs() => Ok(_jobManager.GetJobs());
+    public ActionResult<List<UpscaleJob>> GetJobs()
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        List<UpscaleJob> jobs = _jobManager.GetJobs();
+        if (isAdmin)
+        {
+            return Ok(jobs);
+        }
+
+        List<UpscaleJob> own = jobs
+            .Where(j => userId != Guid.Empty && j.RequestedByUserId == userId)
+            .Select(RedactJobForNonAdmin)
+            .ToList();
+        return Ok(own);
+    }
 
     /// <summary>
     /// Returns a single pre-upscaling job by ID.
@@ -247,11 +266,29 @@ public class AIUpscaleController : ControllerBase
     [HttpGet("Jobs/{jobId}")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public ActionResult<UpscaleJob> GetJob([FromRoute] string jobId)
     {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
         UpscaleJob? job = _jobManager.GetJob(jobId);
-        return job is null ? NotFound() : Ok(job);
+        if (job is null)
+        {
+            return NotFound();
+        }
+
+        if (!isAdmin && (userId == Guid.Empty || job.RequestedByUserId != userId))
+        {
+            return Forbid();
+        }
+
+        return Ok(isAdmin ? job : RedactJobForNonAdmin(job));
     }
 
     /// <summary>
@@ -273,7 +310,7 @@ public class AIUpscaleController : ControllerBase
         }
 
         BaseItem? item = _libraryManager.GetItemById(request.ItemId);
-        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        if (item is null || string.IsNullOrWhiteSpace(item.Path) || !IsItemVisibleToCaller(item, userId, isAdmin))
         {
             return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
         }
@@ -301,7 +338,7 @@ public class AIUpscaleController : ControllerBase
             _logger.LogWarning(ex, "Immediate dispatch after queueing job {JobId} failed; scheduled task will retry.", job.Id);
         }
 
-        return Accepted(job);
+        return Accepted(isAdmin ? job : RedactJobForNonAdmin(job));
     }
 
     /// <summary>
@@ -311,14 +348,30 @@ public class AIUpscaleController : ControllerBase
     [Authorize]
     public async Task<ActionResult<UpscaleJob>> PauseJob([FromRoute] string jobId, CancellationToken cancellationToken)
     {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
         (Guid userId, bool isAdmin) = GetCallerIdentity();
         if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
         {
             return Forbid();
         }
 
+        UpscaleJob? existing = _jobManager.GetJob(jobId);
+        if (existing is null)
+        {
+            return NotFound();
+        }
+
+        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
+        {
+            return Forbid();
+        }
+
         UpscaleJob? job = await _jobManager.PauseJobAsync(jobId, cancellationToken).ConfigureAwait(false);
-        return job is null ? NotFound() : Ok(job);
+        return job is null ? NotFound() : Ok(isAdmin ? job : RedactJobForNonAdmin(job));
     }
 
     /// <summary>
@@ -328,14 +381,30 @@ public class AIUpscaleController : ControllerBase
     [Authorize]
     public async Task<ActionResult<UpscaleJob>> ResumeJob([FromRoute] string jobId, CancellationToken cancellationToken)
     {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
         (Guid userId, bool isAdmin) = GetCallerIdentity();
         if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
         {
             return Forbid();
         }
 
+        UpscaleJob? existing = _jobManager.GetJob(jobId);
+        if (existing is null)
+        {
+            return NotFound();
+        }
+
+        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
+        {
+            return Forbid();
+        }
+
         UpscaleJob? job = await _jobManager.ResumeJobAsync(jobId, cancellationToken).ConfigureAwait(false);
-        return job is null ? NotFound() : Ok(job);
+        return job is null ? NotFound() : Ok(isAdmin ? job : RedactJobForNonAdmin(job));
     }
 
     /// <summary>
@@ -345,8 +414,24 @@ public class AIUpscaleController : ControllerBase
     [Authorize]
     public async Task<ActionResult<UpscaleJob>> RetryJob([FromRoute] string jobId, CancellationToken cancellationToken)
     {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
         (Guid userId, bool isAdmin) = GetCallerIdentity();
         if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        UpscaleJob? existing = _jobManager.GetJob(jobId);
+        if (existing is null)
+        {
+            return NotFound();
+        }
+
+        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
         {
             return Forbid();
         }
@@ -358,7 +443,8 @@ public class AIUpscaleController : ControllerBase
         }
 
         await _jobManager.ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
-        return Ok(_jobManager.GetJob(jobId) ?? job);
+        UpscaleJob resolved = _jobManager.GetJob(jobId) ?? job;
+        return Ok(isAdmin ? resolved : RedactJobForNonAdmin(resolved));
     }
 
     /// <summary>
@@ -371,8 +457,24 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] bool deleteCache = false,
         CancellationToken cancellationToken = default)
     {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
         (Guid userId, bool isAdmin) = GetCallerIdentity();
         if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        UpscaleJob? existing = _jobManager.GetJob(jobId);
+        if (existing is null)
+        {
+            return NotFound();
+        }
+
+        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
         {
             return Forbid();
         }
@@ -383,10 +485,10 @@ public class AIUpscaleController : ControllerBase
 
     /// <summary>
     /// Scans Jellyfin video libraries to report present media, resolutions, content classes,
-    /// existing upscaled versions, and active queue state.
+    /// existing upscaled versions, and active queue state (Admin only).
     /// </summary>
     [HttpGet("Scanner")]
-    [Authorize]
+    [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<ActionResult<MediaScanResultDto>> ScanMediaLibrary(
         [FromQuery] string? library = null,
@@ -498,7 +600,7 @@ public class AIUpscaleController : ControllerBase
             }
 
             BaseItem? item = _libraryManager.GetItemById(itemId);
-            if (item is null || string.IsNullOrWhiteSpace(item.Path))
+            if (item is null || string.IsNullOrWhiteSpace(item.Path) || !IsItemVisibleToCaller(item, userId, isAdmin))
             {
                 response.Skipped.Add(new SkippedScanItemDto
                 {
@@ -560,7 +662,7 @@ public class AIUpscaleController : ControllerBase
 
             UpscaleJob job = _jobManager.EnqueueJob(item.Id, displayName, item.Path, userId, jobReq);
             activeItemIds.Add(itemId);
-            response.Queued.Add(job);
+            response.Queued.Add(isAdmin ? job : RedactJobForNonAdmin(job));
         }
 
         if (response.Queued.Count > 0)
@@ -592,8 +694,9 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] bool allowVisualCheck = true,
         CancellationToken cancellationToken = default)
     {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
         BaseItem? item = _libraryManager.GetItemById(itemId);
-        if (item is null)
+        if (item is null || !IsItemVisibleToCaller(item, userId, isAdmin))
         {
             return NotFound(new { error = $"Library item {itemId} not found." });
         }
@@ -616,19 +719,25 @@ public class AIUpscaleController : ControllerBase
     [HttpPost("Sessions")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
-    public async Task<ActionResult<RealtimeSessionRecord>> StartRealtimeSession(
+    public async Task<ActionResult<StartRealtimeSessionResultDto>> StartRealtimeSession(
         [FromBody] StartRealtimeUpscaleRequest request,
         CancellationToken cancellationToken)
     {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
         BaseItem? item = _libraryManager.GetItemById(request.ItemId);
-        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        if (item is null || string.IsNullOrWhiteSpace(item.Path) || !IsItemVisibleToCaller(item, userId, isAdmin))
         {
             return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
         }
 
-        (Guid userId, _) = GetCallerIdentity();
         try
         {
             RealtimeSessionRecord session = await _sessionManager.StartSessionAsync(
@@ -639,7 +748,7 @@ public class AIUpscaleController : ControllerBase
                 ExtractSourceMetrics(item),
                 request,
                 cancellationToken).ConfigureAwait(false);
-            return Created(session.PlaylistUrl, session);
+            return Created(session.PlaylistUrl, StartRealtimeSessionResultDto.FromRecord(session));
         }
         catch (InvalidOperationException ex)
         {
@@ -652,23 +761,47 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Lists active real-time AI upscaling sessions.
+    /// Lists active real-time AI upscaling sessions (all sessions for admins; caller's own sessions for non-admins).
     /// </summary>
     [HttpGet("Sessions")]
     [Authorize]
     public ActionResult<IReadOnlyList<RealtimeSessionRecord>> GetRealtimeSessions()
-        => Ok(_sessionManager.GetActiveSessions());
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        IReadOnlyList<RealtimeSessionRecord> sessions = _sessionManager.GetActiveSessions();
+        if (isAdmin)
+        {
+            return Ok(sessions);
+        }
+
+        return Ok(sessions.Where(s => userId != Guid.Empty && s.UserId == userId).ToList());
+    }
 
     /// <summary>
     /// Seeks an active real-time AI upscaling session to a new timestamp.
     /// </summary>
     [HttpPost("Sessions/{sessionId}/Seek")]
     [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult<RealtimeSessionRecord>> SeekRealtimeSession(
         [FromRoute] string sessionId,
         [FromBody] SeekRealtimeRequest request,
         CancellationToken cancellationToken)
     {
+        RealtimeSessionRecord? existing = _sessionManager.GetSession(sessionId);
+        if (existing is null)
+        {
+            return NotFound();
+        }
+
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!isAdmin && (userId == Guid.Empty || existing.UserId != userId))
+        {
+            return Forbid();
+        }
+
         double posSeconds = request.PositionSeconds
             ?? (request.PositionTicks.HasValue ? request.PositionTicks.Value / (double)TimeSpan.TicksPerSecond : 0.0);
 
@@ -683,10 +816,25 @@ public class AIUpscaleController : ControllerBase
     /// </summary>
     [HttpDelete("Sessions/{sessionId}")]
     [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> StopRealtimeSession(
         [FromRoute] string sessionId,
         CancellationToken cancellationToken)
     {
+        RealtimeSessionRecord? existing = _sessionManager.GetSession(sessionId);
+        if (existing is null)
+        {
+            return NotFound();
+        }
+
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!isAdmin && (userId == Guid.Empty || existing.UserId != userId))
+        {
+            return Forbid();
+        }
+
         bool stopped = await _sessionManager.StopSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
         return stopped ? Ok(new { sessionId, stopped = true }) : NotFound();
     }
@@ -766,7 +914,12 @@ public class AIUpscaleController : ControllerBase
         [FromBody] SwitchRealtimePlaybackRequest request,
         CancellationToken cancellationToken)
     {
-        (Guid userId, _) = GetCallerIdentity();
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
         SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId);
 
         Guid itemId = request.ItemId != Guid.Empty
@@ -778,7 +931,7 @@ public class AIUpscaleController : ControllerBase
         }
 
         BaseItem? item = _libraryManager.GetItemById(itemId);
-        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        if (item is null || string.IsNullOrWhiteSpace(item.Path) || !IsItemVisibleToCaller(item, userId, isAdmin))
         {
             return NotFound(new { error = $"Library item {itemId} not found or has no media path." });
         }
@@ -1035,11 +1188,10 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] string? st = null,
         CancellationToken cancellationToken = default)
     {
-        bool authorized = (User.Identity?.IsAuthenticated == true)
-            || _sessionManager.ValidateStreamToken(sessionId, st);
-        if (!authorized)
+        IActionResult? authFailure = AuthorizeStreamAccess(sessionId, st, out _);
+        if (authFailure is not null)
         {
-            return Unauthorized();
+            return authFailure;
         }
 
         WorkerStreamAsset? asset = await _sessionManager
@@ -1071,14 +1223,12 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] string? st = null,
         CancellationToken cancellationToken = default)
     {
-        bool authorized = (User.Identity?.IsAuthenticated == true)
-            || _sessionManager.ValidateStreamToken(sessionId, st);
-        if (!authorized)
+        IActionResult? authFailure = AuthorizeStreamAccess(sessionId, st, out RealtimeSessionRecord? record);
+        if (authFailure is not null)
         {
-            return Unauthorized();
+            return authFailure;
         }
 
-        RealtimeSessionRecord? record = _sessionManager.GetSession(sessionId);
         if (record is null)
         {
             return NotFound();
@@ -1307,6 +1457,78 @@ public class AIUpscaleController : ControllerBase
         return $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
     }
 
+    private bool IsItemVisibleToCaller(BaseItem item, Guid userId, bool isAdmin)
+    {
+        if (userId != Guid.Empty)
+        {
+            User? user = _userManager.GetUserById(userId);
+            return user is not null && item.IsVisible(user);
+        }
+
+        return isAdmin;
+    }
+
+    private IActionResult? AuthorizeStreamAccess(
+        string sessionId,
+        string? streamToken,
+        out RealtimeSessionRecord? record)
+    {
+        record = _sessionManager.GetSession(sessionId);
+        if (_sessionManager.ValidateStreamToken(sessionId, streamToken))
+        {
+            return null;
+        }
+
+        if (User.Identity?.IsAuthenticated != true)
+        {
+            return Unauthorized();
+        }
+
+        if (record is null)
+        {
+            return NotFound();
+        }
+
+        (Guid callerUserId, bool isAdmin) = GetCallerIdentity();
+        if (isAdmin || (callerUserId != Guid.Empty && record.UserId == callerUserId))
+        {
+            return null;
+        }
+
+        return Forbid();
+    }
+
+    private static UpscaleJob RedactJobForNonAdmin(UpscaleJob job) => new()
+    {
+        Id = job.Id,
+        ItemId = job.ItemId,
+        ItemName = job.ItemName,
+        RequestedByUserId = job.RequestedByUserId,
+        SourcePath = string.Empty,
+        OutputPath = string.Empty,
+        ModelId = job.ModelId,
+        Backend = job.Backend,
+        Precision = job.Precision,
+        TargetHeight = job.TargetHeight,
+        TargetWidth = job.TargetWidth,
+        Codec = job.Codec,
+        Cq = job.Cq,
+        Preset = job.Preset,
+        ChunkSeconds = job.ChunkSeconds,
+        GpuIndex = job.GpuIndex,
+        State = job.State,
+        ProgressPercent = job.ProgressPercent,
+        CompletedChunks = job.CompletedChunks,
+        TotalChunks = job.TotalChunks,
+        AvgFps = job.AvgFps,
+        EtaSeconds = job.EtaSeconds,
+        Error = job.Error,
+        LibraryRefreshed = job.LibraryRefreshed,
+        CreatedAtUtc = job.CreatedAtUtc,
+        UpdatedAtUtc = job.UpdatedAtUtc,
+        CompletedAtUtc = job.CompletedAtUtc
+    };
+
     private (Guid UserId, bool IsAdmin) GetCallerIdentity()
     {
         string? rawId = User.FindFirstValue("Jellyfin-UserId")
@@ -1316,6 +1538,65 @@ public class AIUpscaleController : ControllerBase
             || string.Equals(User.FindFirstValue("Jellyfin-IsAdministrator"), "true", StringComparison.OrdinalIgnoreCase);
         return (userId, isAdmin);
     }
+}
+
+/// <summary>
+/// Direct start response returned by <c>POST /AIUpscale/Sessions</c> to the owning user,
+/// including the authenticated <see cref="PlaylistUrl"/> without exposing the raw stream token separately.
+/// </summary>
+public sealed class StartRealtimeSessionResultDto
+{
+    public string SessionId { get; init; } = string.Empty;
+
+    public Guid ItemId { get; init; }
+
+    public Guid UserId { get; init; }
+
+    public string ModelId { get; init; } = string.Empty;
+
+    public string ModelExplanation { get; init; } = string.Empty;
+
+    public string Codec { get; init; } = "h264_nvenc";
+
+    public string Precision { get; init; } = "auto";
+
+    public string? MediaSourceId { get; init; }
+
+    public int? SubtitleStreamIndex { get; init; }
+
+    public int? BurnedSubtitleStreamIndex { get; init; }
+
+    public int OutputWidth { get; init; }
+
+    public int OutputHeight { get; init; }
+
+    public double StartSeconds { get; set; }
+
+    public string PlaylistUrl { get; init; } = string.Empty;
+
+    public DateTime StartedAtUtc { get; init; } = DateTime.UtcNow;
+
+    public DateTime LastAccessUtc { get; set; } = DateTime.UtcNow;
+
+    public static StartRealtimeSessionResultDto FromRecord(RealtimeSessionRecord record) => new()
+    {
+        SessionId = record.SessionId,
+        ItemId = record.ItemId,
+        UserId = record.UserId,
+        ModelId = record.ModelId,
+        ModelExplanation = record.ModelExplanation,
+        Codec = record.Codec,
+        Precision = record.Precision,
+        MediaSourceId = record.MediaSourceId,
+        SubtitleStreamIndex = record.SubtitleStreamIndex,
+        BurnedSubtitleStreamIndex = record.BurnedSubtitleStreamIndex,
+        OutputWidth = record.OutputWidth,
+        OutputHeight = record.OutputHeight,
+        StartSeconds = record.StartSeconds,
+        PlaylistUrl = record.PlaylistUrl,
+        StartedAtUtc = record.StartedAtUtc,
+        LastAccessUtc = record.LastAccessUtc
+    };
 }
 
 /// <summary>

@@ -1,4 +1,5 @@
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Jobs;
@@ -281,7 +282,8 @@ public sealed class MediaScanner
         IReadOnlyList<UpscaleJob> existingJobs,
         IReadOnlyList<WorkerModelStatus> catalog,
         IReadOnlyList<WorkerBenchmarkResult> benchmarks,
-        PluginConfiguration config)
+        PluginConfiguration config,
+        User? user = null)
     {
         if (_libraryManager is null)
         {
@@ -290,7 +292,7 @@ public sealed class MediaScanner
 
         List<(string LibraryName, string RootPath)> folderMap = BuildVirtualFolderMap(_libraryManager);
 
-        IReadOnlyList<BaseItem> rawItems = _libraryManager.GetItemList(new InternalItemsQuery
+        IReadOnlyList<BaseItem> rawItems = _libraryManager.GetItemList(new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode, BaseItemKind.Video],
             Recursive = true,

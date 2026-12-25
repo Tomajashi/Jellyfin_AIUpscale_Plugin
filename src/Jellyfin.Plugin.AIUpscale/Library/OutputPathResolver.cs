@@ -19,8 +19,6 @@ public static class OutputPathResolver
         string? modelId = null,
         string? codec = null,
         OutputMode? overrideMode = null,
-        string? overrideOutputFolder = null,
-        string? overrideTemplate = null,
         string containerExtension = ".mkv")
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
@@ -32,16 +30,12 @@ public static class OutputPathResolver
             : (containerExtension.StartsWith('.') ? containerExtension : "." + containerExtension);
 
         OutputMode mode = overrideMode ?? config.OutputMode;
-        string template = string.IsNullOrWhiteSpace(overrideTemplate)
-            ? config.NamingTemplate
-            : overrideTemplate;
+        string template = config.NamingTemplate;
 
         string targetDir = sourceDir;
         if (mode == OutputMode.SeparateFolder)
         {
-            string configuredRoot = !string.IsNullOrWhiteSpace(overrideOutputFolder)
-                ? overrideOutputFolder
-                : config.OutputFolder;
+            string configuredRoot = config.OutputFolder;
 
             if (string.IsNullOrWhiteSpace(configuredRoot))
             {

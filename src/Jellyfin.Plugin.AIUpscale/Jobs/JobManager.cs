@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Library;
 using Jellyfin.Plugin.AIUpscale.Worker;
@@ -32,10 +33,6 @@ public sealed class EnqueueJobRequest
 
     public OutputMode? OutputMode { get; set; }
 
-    public string? OutputFolder { get; set; }
-
-    public string? NamingTemplate { get; set; }
-
     public int? GpuIndex { get; set; }
 }
 
@@ -44,6 +41,10 @@ public sealed class EnqueueJobRequest
 /// </summary>
 public sealed class JobManager
 {
+    private static readonly Regex ValidJobIdRegex = new(
+        @"^[A-Za-z0-9_-]{1,64}$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private readonly JobStore _store;
     private readonly IWorkerClient _worker;
     private readonly Func<PluginConfiguration> _configProvider;
@@ -84,6 +85,12 @@ public sealed class JobManager
         _refreshItemCallback = refreshItemCallback;
         _logger = logger;
     }
+
+    /// <summary>
+    /// Validates that a job identifier contains only safe alphanumeric, hyphen, or underscore characters (1-64 chars).
+    /// </summary>
+    public static bool IsValidJobId(string? jobId)
+        => !string.IsNullOrWhiteSpace(jobId) && ValidJobIdRegex.IsMatch(jobId);
 
     /// <summary>
     /// Checks whether a user is allowed to enqueue or manage pre-upscaling jobs.
@@ -129,9 +136,7 @@ public sealed class JobManager
             targetWidth: request.TargetWidth,
             modelId: modelId,
             codec: codec,
-            overrideMode: request.OutputMode,
-            overrideOutputFolder: request.OutputFolder,
-            overrideTemplate: request.NamingTemplate);
+            overrideMode: request.OutputMode);
 
         var job = new UpscaleJob
         {

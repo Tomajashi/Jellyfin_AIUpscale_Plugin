@@ -63,13 +63,13 @@ def test_realtime_safety_margin() -> None:
 
 def test_api_models_and_benchmark_endpoints(tmp_path: Path) -> None:
     settings = WorkerSettings(
-        api_key="test-key",
+        api_key="test-benchmark-secret-key-1234",
         data_dir=tmp_path / "data",
         cache_dir=tmp_path / "cache",
         runtime_tier="cpu-dev",
     )
     client = TestClient(create_app(settings))
-    headers = {"X-API-Key": "test-key"}
+    headers = {"X-API-Key": "test-benchmark-secret-key-1234"}
 
     models_resp = client.get("/models", headers=headers)
     assert models_resp.status_code == 200

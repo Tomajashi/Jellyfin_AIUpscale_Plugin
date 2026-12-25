@@ -24,11 +24,18 @@ jobs:
       - name: Determine release version
         id: ver
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           else
             VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version '$VERSION': expected SemVer X.Y.Z" >&2
+            exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "assembly_version=${VERSION}.0" >> "$GITHUB_OUTPUT"
@@ -39,19 +46,24 @@ jobs:
           dotnet-version: "10.0.x"
 
       - name: Build and test plugin
+        shell: bash
+        env:
+          ASSEMBLY_VERSION: ${{ steps.ver.outputs.assembly_version }}
         run: |
           dotnet restore Jellyfin.Plugin.AIUpscale.sln
-          dotnet build Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-restore -p:Version=${{ steps.ver.outputs.assembly_version }}
+          dotnet build Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-restore "-p:Version=${ASSEMBLY_VERSION}"
           dotnet test Jellyfin.Plugin.AIUpscale.sln --configuration Release --no-build
 
       - name: Package plugin zip and compute MD5 checksum
         id: pkg
         shell: bash
+        env:
+          ASSEMBLY_VERSION: ${{ steps.ver.outputs.assembly_version }}
         run: |
           mkdir -p dist/plugin
           cp src/Jellyfin.Plugin.AIUpscale/bin/Release/net10.0/Jellyfin.Plugin.AIUpscale.dll dist/plugin/
           cp build.yaml dist/plugin/meta.yaml
-          ZIP_NAME="Jellyfin.Plugin.AIUpscale_${{ steps.ver.outputs.assembly_version }}.zip"
+          ZIP_NAME="Jellyfin.Plugin.AIUpscale_${ASSEMBLY_VERSION}.zip"
           (cd dist/plugin && zip -r "../${ZIP_NAME}" .)
           MD5=$(md5sum "dist/${ZIP_NAME}" | awk '{print $1}')
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
@@ -60,18 +72,28 @@ jobs:
 
       - name: Update manifest.json with release checksum
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          ASSEMBLY_VERSION: ${{ steps.ver.outputs.assembly_version }}
+          REPO_SLUG: ${{ github.repository }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+          ZIP_MD5: ${{ steps.pkg.outputs.md5 }}
         run: |
           python3 - <<'PY'
           import json
+          import os
           from datetime import datetime, timezone
           from pathlib import Path
 
           p = Path("manifest.json")
           data = json.loads(p.read_text(encoding="utf-8"))
           v = data[0]["versions"][0]
-          v["version"] = "${{ steps.ver.outputs.assembly_version }}"
-          v["sourceUrl"] = "https://github.com/${{ github.repository }}/releases/download/v${{ steps.ver.outputs.version }}/${{ steps.pkg.outputs.zip_name }}"
-          v["checksum"] = "${{ steps.pkg.outputs.md5 }}"
+          v["version"] = os.environ["ASSEMBLY_VERSION"]
+          v["sourceUrl"] = (
+              f"https://github.com/{os.environ['REPO_SLUG']}/releases/download/"
+              f"v{os.environ['RELEASE_VERSION']}/{os.environ['ZIP_NAME']}"
+          )
+          v["checksum"] = os.environ["ZIP_MD5"]
           v["timestamp"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
           PY

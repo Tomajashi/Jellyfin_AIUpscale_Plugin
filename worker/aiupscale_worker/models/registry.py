@@ -30,6 +30,7 @@ class ModelSpec(BaseModel):
     filename: str = ""
     download_url: str = ""
     sha256: str | None = None
+    allow_unverified: bool = False
     builtin: bool = False
     description: str = ""
 
@@ -72,6 +73,9 @@ class ModelRegistry:
         entries: dict[str, ModelSpec] = {}
         for item in raw:
             spec = ModelSpec.model_validate(item)
+            # Built-in catalog models must never bypass SHA256 verification.
+            if spec.allow_unverified:
+                spec = spec.model_copy(update={"allow_unverified": False})
             entries[spec.id] = spec
 
         if self._custom_catalog_path.exists():
