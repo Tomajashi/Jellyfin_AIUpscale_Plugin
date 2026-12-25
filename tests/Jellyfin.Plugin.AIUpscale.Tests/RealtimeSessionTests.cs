@@ -1,13 +1,19 @@
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.MediaSources;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Reflection;
 using Xunit;
 
 namespace Jellyfin.Plugin.AIUpscale.Tests;
@@ -360,5 +366,172 @@ public class RealtimeSessionTests
         // User A stopping releases their own session
         Assert.Equal(1, await mgr.StopSessionsForItemAsync(itemId, userA));
         Assert.Null(mgr.GetActiveSessionForItem(itemId, userA));
+    }
+
+    private class ProxyStub : DispatchProxy
+    {
+        private Func<MethodInfo, object?[]?, object?> _handler = (_, _) => null;
+
+        public static T Create<T>(Func<MethodInfo, object?[]?, object?> handler) where T : class
+        {
+            object proxy = Create<T, ProxyStub>();
+            ((ProxyStub)proxy)._handler = handler;
+            return (T)proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            ArgumentNullException.ThrowIfNull(targetMethod);
+            return _handler(targetMethod, args);
+        }
+    }
+
+    [Fact]
+    public async Task TimelinePreservation_ComputesAbsoluteTicksAndSyncsOffsetWatchProgress()
+    {
+        var worker = new StubRealtimeWorker();
+        var config = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 2 };
+        var mgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid itemId = Guid.NewGuid();
+        var user = new User("viewer", "DefaultAuth", "DefaultReset");
+        long runTimeTicks = TimeSpan.FromMinutes(24).Ticks;
+        long startTicks = TimeSpan.FromMinutes(14).Ticks;
+
+        // 1. Session-switched stream (JMP / mpv): HLS starts at t=0 relative to StartSeconds
+        RealtimeSessionRecord jmpSession = await mgr.StartSessionAsync(
+            itemId,
+            "/media/anime/ep1.mkv",
+            user.Id,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                ModelId = "lanczos_2x",
+                PositionTicks = startTicks,
+                RunTimeTicks = runTimeTicks,
+                UsesInPlacePlayer = false
+            });
+
+        Assert.False(jmpSession.UsesInPlacePlayer);
+        Assert.Equal(startTicks, jmpSession.StartPositionTicks);
+        Assert.Equal(TimeSpan.FromMinutes(15).Ticks, jmpSession.ComputeAbsolutePositionTicks(TimeSpan.FromMinutes(1).Ticks));
+        // Clamped to RunTimeTicks
+        Assert.Equal(runTimeTicks, jmpSession.ComputeAbsolutePositionTicks(TimeSpan.FromMinutes(30).Ticks));
+
+        var savedPositions = new List<(long PositionTicks, UserDataSaveReason Reason)>();
+        var userData = new UserItemData { Key = itemId.ToString("N") };
+        var movie = new Movie { Id = itemId, Name = "Ep 1", RunTimeTicks = runTimeTicks };
+
+        ISessionManager sessionMgrProxy = ProxyStub.Create<ISessionManager>((_, _) => null);
+        IUserManager userMgrProxy = ProxyStub.Create<IUserManager>((m, args) =>
+            m.Name == nameof(IUserManager.GetUserById) && args?[0] is Guid g && g == user.Id ? user : null);
+        IUserDataManager userDataMgrProxy = ProxyStub.Create<IUserDataManager>((m, args) =>
+        {
+            if (m.Name == nameof(IUserDataManager.GetUserData))
+            {
+                return userData;
+            }
+
+            if (m.Name == nameof(IUserDataManager.UpdatePlayState) && args?.Length == 3 && args[2] is long pos)
+            {
+                userData.PlaybackPositionTicks = pos;
+                return false;
+            }
+
+            if (m.Name == nameof(IUserDataManager.SaveUserData) && args?.Length >= 4 && args[3] is UserDataSaveReason reason)
+            {
+                savedPositions.Add((userData.PlaybackPositionTicks, reason));
+                return null;
+            }
+
+            return null;
+        });
+
+        var listener = new PlaybackLifecycleListener(
+            sessionMgrProxy,
+            mgr,
+            userMgrProxy,
+            userDataMgrProxy,
+            NullLogger<PlaybackLifecycleListener>.Instance);
+
+        var playState = new PlayerStateInfo { PositionTicks = 0 };
+        DateTime now = jmpSession.StartedAtUtc.AddSeconds(2);
+
+        // Late pre-switch progress tick (near 14:00) during SwitchGraceUntilUtc must be ignored (no 14m + 14m double-add!)
+        long? ignored = listener.SyncOffsetWatchProgress(
+            jmpSession,
+            movie,
+            user.Id,
+            startTicks,
+            playState,
+            isFinalStop: false,
+            now);
+        Assert.Null(ignored);
+        Assert.Empty(savedPositions);
+
+        // Genuine relative progress from new HLS stream (0:20 elapsed) -> resolves to 14:20 and persists to UserData
+        long? synced = listener.SyncOffsetWatchProgress(
+            jmpSession,
+            movie,
+            user.Id,
+            TimeSpan.FromSeconds(20).Ticks,
+            playState,
+            isFinalStop: false,
+            now.AddSeconds(18));
+        long expected1420 = startTicks + TimeSpan.FromSeconds(20).Ticks;
+        Assert.Equal(expected1420, synced);
+        Assert.Equal(expected1420, playState.PositionTicks);
+        Assert.Equal(expected1420, jmpSession.LastReportedAbsoluteTicks);
+        Assert.Single(savedPositions);
+        Assert.Equal((expected1420, UserDataSaveReason.PlaybackProgress), savedPositions[0]);
+
+        // Final stop at 2:00 elapsed -> resolves to 16:00 and persists immediately with PlaybackFinished
+        long? finalPos = listener.SyncOffsetWatchProgress(
+            jmpSession,
+            movie,
+            user.Id,
+            TimeSpan.FromMinutes(2).Ticks,
+            playState,
+            isFinalStop: true,
+            now.AddSeconds(120));
+        long expected1600 = startTicks + TimeSpan.FromMinutes(2).Ticks;
+        Assert.Equal(expected1600, finalPos);
+        Assert.Equal(2, savedPositions.Count);
+        Assert.Equal((expected1600, UserDataSaveReason.PlaybackFinished), savedPositions[1]);
+
+        // 2. In-place MSE session (Jellyfin Web): video.currentTime is already timeline-aligned via timestampOffset
+        RealtimeSessionRecord webSession = await mgr.StartSessionAsync(
+            Guid.NewGuid(),
+            "/media/anime/ep2.mkv",
+            user.Id,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = Guid.NewGuid(),
+                ModelId = "lanczos_2x",
+                PositionTicks = startTicks,
+                RunTimeTicks = runTimeTicks,
+                UsesInPlacePlayer = true
+            });
+
+        Assert.True(webSession.UsesInPlacePlayer);
+        // Must NOT add startTicks a second time for in-place sessions
+        long webReported = TimeSpan.FromMinutes(15).Ticks;
+        Assert.Equal(webReported, webSession.ComputeAbsolutePositionTicks(webReported));
+
+        // Seeking updates StartSeconds and resets relative offset cleanly
+        RealtimeSessionRecord? sought = await mgr.SeekSessionAsync(webSession.SessionId, 300.0);
+        Assert.NotNull(sought);
+        Assert.Equal(300.0, sought!.StartSeconds);
+        Assert.Equal(TimeSpan.FromSeconds(300).Ticks, sought.LastReportedAbsoluteTicks);
+        Assert.Equal(0, sought.LastReportedRelativeTicks);
     }
 }

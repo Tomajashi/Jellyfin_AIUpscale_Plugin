@@ -1000,6 +1000,14 @@ public class AIUpscaleController : ControllerBase
                 Height = session.NowPlayingItem.Height ?? 0
             };
 
+        long runTimeTicks = libraryItem?.RunTimeTicks ?? session.NowPlayingItem.RunTimeTicks ?? 0;
+        long rawSessionTicks = session.PlayState?.PositionTicks ?? 0;
+        long absolutePositionTicks = activeRt is not null
+            ? (activeRt.LastReportedAbsoluteTicks > 0
+                ? activeRt.LastReportedAbsoluteTicks
+                : activeRt.ComputeAbsolutePositionTicks(rawSessionTicks, positionIsAbsolute: activeRt.UsesInPlacePlayer))
+            : rawSessionTicks;
+
         return Ok(new CurrentPlaybackStateDto
         {
             HasActivePlayback = true,
@@ -1011,12 +1019,15 @@ public class AIUpscaleController : ControllerBase
             ItemName = session.NowPlayingItem.Name ?? libraryItem?.Name ?? string.Empty,
             SourceWidth = metrics.Width,
             SourceHeight = metrics.Height,
-            PositionTicks = session.PlayState?.PositionTicks ?? 0,
+            RunTimeTicks = runTimeTicks,
+            PositionTicks = rawSessionTicks,
+            AbsolutePositionTicks = absolutePositionTicks,
             IsPaused = session.PlayState?.IsPaused ?? false,
             MediaSourceId = mediaSourceId,
             AudioStreamIndex = session.PlayState?.AudioStreamIndex,
             SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
             IsAiUpscaleActive = isAiActive,
+            UsesInPlacePlayer = activeRt?.UsesInPlacePlayer ?? false,
             ActiveRealtimeSession = activeRt,
             OriginalMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId)
         });
@@ -1075,14 +1086,33 @@ public class AIUpscaleController : ControllerBase
         long absoluteSourceTicks;
         if (priorSession is not null)
         {
-            long elapsedTicks = clientTicks > 0 ? clientTicks : sessionTicks;
-            absoluteSourceTicks = (long)(priorSession.StartSeconds * TimeSpan.TicksPerSecond) + elapsedTicks;
+            if (request.PositionIsAbsolute || priorSession.UsesInPlacePlayer)
+            {
+                absoluteSourceTicks = clientTicks > 0
+                    ? clientTicks
+                    : (priorSession.LastReportedAbsoluteTicks > 0
+                        ? priorSession.LastReportedAbsoluteTicks
+                        : priorSession.StartPositionTicks);
+            }
+            else if (clientTicks > 0)
+            {
+                absoluteSourceTicks = priorSession.ComputeAbsolutePositionTicks(clientTicks, positionIsAbsolute: false);
+            }
+            else if (priorSession.LastReportedAbsoluteTicks > 0)
+            {
+                absoluteSourceTicks = priorSession.LastReportedAbsoluteTicks;
+            }
+            else
+            {
+                absoluteSourceTicks = priorSession.ComputeAbsolutePositionTicks(sessionTicks, positionIsAbsolute: false);
+            }
         }
         else if (clientTicks <= 0)
         {
             absoluteSourceTicks = sessionTicks;
         }
-        else if (clientTicks <= TimeSpan.FromSeconds(10).Ticks &&
+        else if (!request.PositionIsAbsolute &&
+                 clientTicks <= TimeSpan.FromSeconds(10).Ticks &&
                  sessionTicks > clientTicks + TimeSpan.FromSeconds(15).Ticks)
         {
             // Protect against transcoded HTML5 <video>.currentTime resetting near 0s mid-video.
@@ -1093,10 +1123,17 @@ public class AIUpscaleController : ControllerBase
             absoluteSourceTicks = clientTicks;
         }
 
+        if (item.RunTimeTicks is > 0 && absoluteSourceTicks > item.RunTimeTicks.Value)
+        {
+            absoluteSourceTicks = item.RunTimeTicks.Value;
+        }
+
         _logger.LogInformation(
-            "Switching item {ItemId} to real-time AI upscale at {StartSeconds:0.1f}s (clientTicks={ClientTicks}, sessionTicks={SessionTicks}, priorSession={HasPrior}).",
+            "Switching item {ItemId} to real-time AI upscale at {StartSeconds:0.1f}s (preferInPlace={PreferInPlace}, posAbsolute={PosAbs}, clientTicks={ClientTicks}, sessionTicks={SessionTicks}, priorSession={HasPrior}).",
             itemId,
             absoluteSourceTicks / (double)TimeSpan.TicksPerSecond,
+            request.PreferInPlaceSwap,
+            request.PositionIsAbsolute,
             clientTicks,
             sessionTicks,
             priorSession is not null);
@@ -1111,6 +1148,7 @@ public class AIUpscaleController : ControllerBase
         int? activeSubIndex = session?.PlayState?.SubtitleStreamIndex;
 
         IReadOnlyList<MediaStream> itemStreams = item.GetMediaStreams();
+        bool hasAudio = itemStreams.Any(s => s.Type == MediaStreamType.Audio);
         int? audioOrdinal = ResolveEmbeddedStreamOrdinal(itemStreams, MediaStreamType.Audio, activeAudioIndex);
         int? burnSubOrdinal = null;
         int? burnedSubStreamIndex = null;
@@ -1131,6 +1169,8 @@ public class AIUpscaleController : ControllerBase
                 }
             }
         }
+
+        long runTimeTicks = item.RunTimeTicks ?? session?.NowPlayingItem?.RunTimeTicks ?? 0;
 
         RealtimeSessionRecord rtRecord;
         try
@@ -1155,7 +1195,9 @@ public class AIUpscaleController : ControllerBase
                     AudioStreamOrdinal = audioOrdinal,
                     SubtitleStreamIndex = activeSubIndex,
                     BurnSubtitleOrdinal = burnSubOrdinal,
-                    BurnedSubtitleStreamIndex = burnedSubStreamIndex
+                    BurnedSubtitleStreamIndex = burnedSubStreamIndex,
+                    RunTimeTicks = runTimeTicks,
+                    UsesInPlacePlayer = request.PreferInPlaceSwap
                 },
                 cancellationToken).ConfigureAwait(false);
         }
@@ -1168,12 +1210,13 @@ public class AIUpscaleController : ControllerBase
             return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
         }
 
-        rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
-
         bool switchedViaSession = false;
 
-        if (session is not null)
+        if (!request.PreferInPlaceSwap && session is not null)
         {
+            rtRecord.UsesInPlacePlayer = false;
+            rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
+
             try
             {
                 // Send the REAL item GUID (never a synthetic non-GUID MediaSourceId!) with StartPositionTicks = 0
@@ -1205,6 +1248,7 @@ public class AIUpscaleController : ControllerBase
         return Ok(new SwitchPlaybackResultDto
         {
             SwitchedViaSession = switchedViaSession,
+            InPlaceSwapReady = request.PreferInPlaceSwap,
             JellyfinSessionId = session?.Id,
             Client = session?.Client,
             ItemId = itemId,
@@ -1212,6 +1256,101 @@ public class AIUpscaleController : ControllerBase
             PlaylistUrl = rtRecord.PlaylistUrl,
             MediaSourceId = realMediaSourceId ?? itemId.ToString("N"),
             PositionTicks = absoluteSourceTicks,
+            StartSeconds = rtRecord.StartSeconds,
+            RunTimeTicks = rtRecord.RunTimeTicks,
+            HasAudio = hasAudio,
+            TargetWidth = rtRecord.OutputWidth,
+            TargetHeight = rtRecord.OutputHeight,
+            ModelId = rtRecord.ModelId,
+            ModelExplanation = rtRecord.ModelExplanation,
+            Codec = rtRecord.Codec,
+            Precision = rtRecord.Precision
+        });
+    }
+
+    /// <summary>
+    /// Transitions an already-started in-place AI upscale session to a standard Jellyfin
+    /// <c>PlayNow</c> session switch without restarting the GPU worker pipeline (used when
+    /// the browser cannot decode the chosen codec via MSE in-place).
+    /// </summary>
+    [HttpPost("Playback/FallbackSwitch")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<SwitchPlaybackResultDto>> FallbackSwitchRealtimePlayback(
+        [FromBody] FallbackSwitchRequest request,
+        CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
+        RealtimeSessionRecord? rtRecord = !string.IsNullOrWhiteSpace(request.SessionId)
+            ? _sessionManager.GetSession(request.SessionId)
+            : (request.ItemId != Guid.Empty ? _sessionManager.GetActiveSessionForItem(request.ItemId, userId) : null);
+
+        if (rtRecord is null)
+        {
+            return NotFound(new { error = "Active real-time AI upscale session not found." });
+        }
+
+        if (!isAdmin && rtRecord.UserId != userId)
+        {
+            return Forbid();
+        }
+
+        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId);
+        if (session is null)
+        {
+            return NotFound(new { error = "No active Jellyfin playback session found for fallback switch." });
+        }
+
+        rtRecord.UsesInPlacePlayer = false;
+        rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
+
+        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, rtRecord.ItemId)
+            ?? rtRecord.MediaSourceId;
+
+        bool switchedViaSession = false;
+        try
+        {
+            await _jellyfinSessions.SendPlayCommand(
+                session.Id,
+                session.Id,
+                new PlayRequest
+                {
+                    PlayCommand = PlayCommand.PlayNow,
+                    ItemIds = [rtRecord.ItemId],
+                    MediaSourceId = realMediaSourceId,
+                    StartPositionTicks = 0,
+                    AudioStreamIndex = session.PlayState?.AudioStreamIndex,
+                    SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
+                    ControllingUserId = userId
+                },
+                cancellationToken).ConfigureAwait(false);
+            switchedViaSession = true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Fallback SendPlayCommand failed for session {SessionId}.", session.Id);
+        }
+
+        return Ok(new SwitchPlaybackResultDto
+        {
+            SwitchedViaSession = switchedViaSession,
+            InPlaceSwapReady = false,
+            JellyfinSessionId = session.Id,
+            Client = session.Client,
+            ItemId = rtRecord.ItemId,
+            SessionId = rtRecord.SessionId,
+            PlaylistUrl = rtRecord.PlaylistUrl,
+            MediaSourceId = realMediaSourceId ?? rtRecord.ItemId.ToString("N"),
+            PositionTicks = rtRecord.StartPositionTicks,
+            StartSeconds = rtRecord.StartSeconds,
+            RunTimeTicks = rtRecord.RunTimeTicks,
             TargetWidth = rtRecord.OutputWidth,
             TargetHeight = rtRecord.OutputHeight,
             ModelId = rtRecord.ModelId,
@@ -1243,12 +1382,37 @@ public class AIUpscaleController : ControllerBase
             ? _sessionManager.GetActiveSessionForItem(itemId, userId)
             : null;
 
-        long reportedTicks = request.PositionTicks is > 0
-            ? request.PositionTicks.Value
-            : (session?.PlayState?.PositionTicks ?? 0);
-        long restoredTicks = activeRt is not null
-            ? (long)(activeRt.StartSeconds * TimeSpan.TicksPerSecond) + reportedTicks
-            : reportedTicks;
+        long clientTicks = request.PositionTicks is > 0 ? request.PositionTicks.Value : 0;
+        long restoredTicks;
+        if (activeRt is not null)
+        {
+            if (request.PositionIsAbsolute || activeRt.UsesInPlacePlayer)
+            {
+                restoredTicks = clientTicks > 0
+                    ? clientTicks
+                    : (activeRt.LastReportedAbsoluteTicks > 0
+                        ? activeRt.LastReportedAbsoluteTicks
+                        : activeRt.StartPositionTicks);
+            }
+            else if (clientTicks > 0)
+            {
+                restoredTicks = activeRt.ComputeAbsolutePositionTicks(clientTicks, positionIsAbsolute: false);
+            }
+            else if (activeRt.LastReportedAbsoluteTicks > 0)
+            {
+                restoredTicks = activeRt.LastReportedAbsoluteTicks;
+            }
+            else
+            {
+                restoredTicks = activeRt.ComputeAbsolutePositionTicks(
+                    session?.PlayState?.PositionTicks ?? 0,
+                    positionIsAbsolute: false);
+            }
+        }
+        else
+        {
+            restoredTicks = clientTicks > 0 ? clientTicks : (session?.PlayState?.PositionTicks ?? 0);
+        }
 
         if (itemId != Guid.Empty)
         {
@@ -1262,7 +1426,7 @@ public class AIUpscaleController : ControllerBase
             : null;
 
         bool restoredViaSession = false;
-        if (session is not null && itemId != Guid.Empty)
+        if (!request.SkipSessionCommand && session is not null && itemId != Guid.Empty)
         {
             try
             {
@@ -1821,7 +1985,11 @@ public sealed class CurrentPlaybackStateDto
 
     public int SourceHeight { get; set; }
 
+    public long RunTimeTicks { get; set; }
+
     public long PositionTicks { get; set; }
+
+    public long AbsolutePositionTicks { get; set; }
 
     public bool IsPaused { get; set; }
 
@@ -1832,6 +2000,8 @@ public sealed class CurrentPlaybackStateDto
     public int? SubtitleStreamIndex { get; set; }
 
     public bool IsAiUpscaleActive { get; set; }
+
+    public bool UsesInPlacePlayer { get; set; }
 
     public RealtimeSessionRecord? ActiveRealtimeSession { get; set; }
 
@@ -1849,6 +2019,10 @@ public sealed class SwitchRealtimePlaybackRequest
 
     public long? PositionTicks { get; set; }
 
+    public bool PositionIsAbsolute { get; set; }
+
+    public bool PreferInPlaceSwap { get; set; }
+
     public int? TargetWidth { get; set; }
 
     public int? TargetHeight { get; set; }
@@ -1863,11 +2037,25 @@ public sealed class SwitchRealtimePlaybackRequest
 }
 
 /// <summary>
+/// Request payload for <c>POST /AIUpscale/Playback/FallbackSwitch</c>.
+/// </summary>
+public sealed class FallbackSwitchRequest
+{
+    public string? DeviceId { get; set; }
+
+    public Guid ItemId { get; set; }
+
+    public string? SessionId { get; set; }
+}
+
+/// <summary>
 /// Result returned by <c>POST /AIUpscale/Playback/Switch</c>.
 /// </summary>
 public sealed class SwitchPlaybackResultDto
 {
     public bool SwitchedViaSession { get; set; }
+
+    public bool InPlaceSwapReady { get; set; }
 
     public string? JellyfinSessionId { get; set; }
 
@@ -1882,6 +2070,12 @@ public sealed class SwitchPlaybackResultDto
     public string MediaSourceId { get; set; } = string.Empty;
 
     public long PositionTicks { get; set; }
+
+    public double StartSeconds { get; set; }
+
+    public long RunTimeTicks { get; set; }
+
+    public bool HasAudio { get; set; }
 
     public int? TargetWidth { get; set; }
 
@@ -1908,4 +2102,8 @@ public sealed class RestorePlaybackRequest
     public Guid ItemId { get; set; }
 
     public long? PositionTicks { get; set; }
+
+    public bool PositionIsAbsolute { get; set; }
+
+    public bool SkipSessionCommand { get; set; }
 }

@@ -26,6 +26,12 @@ public class WebAssetsTests
         Assert.Contains("btnVideoOsdSettings", jsText);
         Assert.Contains("parseClockToSeconds", jsText);
         Assert.Contains("osdPositionText", jsText);
+        Assert.Contains("MseHlsPlayer", jsText);
+        Assert.Contains("timestampOffset", jsText);
+        Assert.Contains("PreferInPlaceSwap", jsText);
+        Assert.Contains("AIUpscale/Playback/FallbackSwitch", jsText);
+        Assert.Contains("detectInitMp4MimeCodec", jsText);
+        Assert.Contains("aiu-rt-timeline", jsText);
 
         (byte[] Content, string ContentType)? css = WebAssetProvider.ReadEmbeddedAsset("aiupscale.css");
         Assert.NotNull(css);
@@ -33,6 +39,7 @@ public class WebAssetsTests
         string cssText = Encoding.UTF8.GetString(css.Value.Content);
         Assert.Contains(".aiu-osd-btn", cssText);
         Assert.Contains(".aiu-rt-popover", cssText);
+        Assert.Contains(".aiu-rt-timeline", cssText);
         Assert.Contains(".aiu-modal", cssText);
     }
 

@@ -315,7 +315,7 @@ public sealed class WebClientInjectionMiddleware
                 ? _realtimeSessions.GetActiveSessionForItem(itemId, callerUserId.Value)
                 : null;
 
-            if (activeSession is null)
+            if (activeSession is null || activeSession.UsesInPlacePlayer)
             {
                 await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
                 return;
