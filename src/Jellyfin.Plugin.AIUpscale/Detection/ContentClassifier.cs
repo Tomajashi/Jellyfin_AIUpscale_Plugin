@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Model.Entities;
 
 namespace Jellyfin.Plugin.AIUpscale.Detection;
 
@@ -97,6 +98,8 @@ public sealed class ContentMetadataSnapshot
         Collect(item);
         Collect(parentSeries ?? (item is Episode ep ? ep.Series : null));
 
+        string? resolvedLanguage = ResolveOriginalLanguage(item);
+
         return new ContentMetadataSnapshot
         {
             Genres = [.. genres],
@@ -104,8 +107,56 @@ public sealed class ContentMetadataSnapshot
             Studios = [.. studios],
             ProviderIds = providerIds,
             MediaPath = item.Path,
-            OriginalLanguage = item.PreferredMetadataLanguage
+            OriginalLanguage = resolvedLanguage
         };
+    }
+
+    private static string? ResolveOriginalLanguage(BaseItem item)
+    {
+        string? preferred = item.PreferredMetadataLanguage;
+        if (IsJapaneseLanguageTag(preferred))
+        {
+            return preferred;
+        }
+
+        IReadOnlyList<MediaStream> streams;
+        try
+        {
+            streams = item.GetMediaStreams();
+        }
+        catch
+        {
+            return preferred;
+        }
+
+        List<MediaStream> audioStreams = streams
+            .Where(s => s.Type == MediaStreamType.Audio && !string.IsNullOrWhiteSpace(s.Language))
+            .ToList();
+
+        MediaStream? japaneseAudio = audioStreams.FirstOrDefault(s => IsJapaneseLanguageTag(s.Language));
+        if (japaneseAudio is not null)
+        {
+            return japaneseAudio.Language;
+        }
+
+        if (!string.IsNullOrWhiteSpace(preferred))
+        {
+            return preferred;
+        }
+
+        return (audioStreams.FirstOrDefault(s => s.IsDefault) ?? audioStreams.FirstOrDefault())?.Language;
+    }
+
+    private static bool IsJapaneseLanguageTag(string? language)
+    {
+        if (string.IsNullOrWhiteSpace(language))
+        {
+            return false;
+        }
+
+        string trimmed = language.Trim();
+        return trimmed.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "jpn", StringComparison.OrdinalIgnoreCase);
     }
 }
 

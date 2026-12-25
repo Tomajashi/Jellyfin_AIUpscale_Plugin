@@ -24,6 +24,8 @@ from aiupscale_worker.pipeline.decoder import (
     VideoMetadata,
     iter_decoded_frames_with_nvdec_fallback,
     probe_video,
+    resolve_color_metadata,
+    swscale_matrix_name,
 )
 from aiupscale_worker.pipeline.encoder import (
     ALLOWED_PRESETS,
@@ -92,12 +94,16 @@ def build_hls_encoder_command(
     preset: str,
     audio_policy: str,
     source_audio_codecs: list[str],
+    source_audio_channels: list[int] | None = None,
     audio_stream_index: int | None = None,
     burn_subtitle_index: int | None = None,
     segment_seconds: float,
     gpu: GpuCapabilities | None,
     allow_cpu_fallback: bool,
     ffmpeg_path: str,
+    color_space: str | None = None,
+    color_primaries: str | None = None,
+    color_transfer: str | None = None,
 ) -> list[str]:
     """Build FFmpeg command ingesting raw RGB24 video on stdin + source audio into HLS fMP4."""
     resolved_codec, is_nvenc = resolve_encoder_codec(
@@ -138,16 +144,27 @@ def build_hls_encoder_command(
             cmd.extend(["-ss", f"{start_seconds:.6f}"])
         cmd.extend(["-i", source_path])
 
+    matrix = swscale_matrix_name(color_space)
     if burn_subs:
         # Overlay bitmap subtitles (PGS / DVD VobSub) scaled onto the already-upscaled video.
+        post_matrix = (
+            f",scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"
+            if matrix is not None
+            else ""
+        )
         filter_expr = (
             f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=lanczos[sub];"
-            "[0:v:0][sub]overlay=shortest=1:eof_action=pass[vout]"
+            f"[0:v:0][sub]overlay=shortest=1:eof_action=pass{post_matrix}[vout]"
         )
         cmd.extend(["-filter_complex", filter_expr, "-map", "[vout]"])
     else:
         cmd.extend(["-map", "0:v:0"])
+        if matrix is not None:
+            cmd.extend(
+                ["-vf", f"scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"]
+            )
 
+    audio_idx = 0
     if has_audio:
         audio_idx = (
             audio_stream_index
@@ -160,6 +177,12 @@ def build_hls_encoder_command(
         cmd.extend(["-map", f"1:a:{audio_idx}?"])
 
     cmd.extend(["-c:v", resolved_codec, "-pix_fmt", "yuv420p"])
+    if color_space:
+        cmd.extend(["-colorspace", color_space])
+    if color_primaries:
+        cmd.extend(["-color_primaries", color_primaries])
+    if color_transfer:
+        cmd.extend(["-color_trc", color_transfer])
     if is_nvenc:
         if gpu is not None:
             cmd.extend(["-gpu", str(gpu.index)])
@@ -186,7 +209,16 @@ def build_hls_encoder_command(
         if audio_policy == "copy" and selected_audio in ("aac", "mp3"):
             cmd.extend(["-c:a", "copy"])
         else:
-            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+            src_channels = (
+                source_audio_channels[audio_idx]
+                if (source_audio_channels and 0 <= audio_idx < len(source_audio_channels))
+                else 2
+            )
+            target_channels = min(max(src_channels, 1), 6)
+            audio_bitrate = (
+                "512k" if target_channels >= 5 else ("384k" if target_channels >= 3 else "192k")
+            )
+            cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ac", str(target_channels)])
 
     cmd.extend(
         [
@@ -422,6 +454,7 @@ class HlsSession:
 
     def _stream_loop(self, start_seconds: float, stop_flag: threading.Event) -> None:
         assert self._backend is not None
+        color_space, color_primaries, color_transfer = resolve_color_metadata(self._meta)
         enc_cmd = build_hls_encoder_command(
             self.session_dir,
             source_path=self._request.source_path,
@@ -434,12 +467,16 @@ class HlsSession:
             preset=self._request.preset,
             audio_policy=self._request.audio_policy,
             source_audio_codecs=self._meta.audio_codecs,
+            source_audio_channels=self._meta.audio_channels,
             audio_stream_index=self._request.audio_stream_index,
             burn_subtitle_index=self._request.burn_subtitle_index,
             segment_seconds=self._request.segment_seconds,
             gpu=self._gpu,
             allow_cpu_fallback=self._request.allow_cpu_fallback,
             ffmpeg_path=self._ffmpeg_path,
+            color_space=color_space,
+            color_primaries=color_primaries,
+            color_transfer=color_transfer,
         )
 
         decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=8)
@@ -458,6 +495,9 @@ class HlsSession:
                     use_hwaccel_cuda=use_hwaccel,
                     gpu_index=gpu_idx,
                     start_seconds=start_seconds if start_seconds > 0 else None,
+                    color_space=color_space,
+                    is_vfr=self._meta.is_vfr,
+                    fps_rational=self._meta.fps_rational,
                     stop_event=stop_flag,
                 ):
                     if stop_flag.is_set():

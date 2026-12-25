@@ -418,3 +418,37 @@ def test_hls_session_lookahead_throttling_and_old_segment_pruning(
     assert not (session_dir / "seg_00004.m4s").exists()
     assert (session_dir / "seg_00005.m4s").exists()
     assert (session_dir / "seg_00008.m4s").exists()
+
+
+def test_hls_encoder_preserves_multichannel_audio_and_color_metadata(tmp_path: Path) -> None:
+    cmd = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/movie.mkv",
+        start_seconds=0.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="libx264",
+        cq=22,
+        preset="veryfast",
+        audio_policy="copy",
+        source_audio_codecs=["dts", "ac3"],
+        source_audio_channels=[8, 6],
+        audio_stream_index=0,
+        segment_seconds=2.0,
+        gpu=None,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+        color_space="bt709",
+        color_primaries="bt709",
+        color_transfer="bt709",
+    )
+
+    # 7.1 DTS transcoded to 5.1 AAC (capped at 6 channels, 512k bitrate) instead of stereo -ac 2
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-ac") + 1] == "6"
+    assert cmd[cmd.index("-b:a") + 1] == "512k"
+    assert cmd[cmd.index("-colorspace") + 1] == "bt709"
+    assert cmd[cmd.index("-color_primaries") + 1] == "bt709"
+    assert cmd[cmd.index("-color_trc") + 1] == "bt709"
+    assert "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int" in cmd

@@ -14,5 +14,9 @@ owner: "Tomajashi"
 category: "General"
 artifacts:
   - "Jellyfin.Plugin.AIUpscale.dll"
+  - "Microsoft.Data.Sqlite.dll"
+  - "SQLitePCLRaw.batteries_v2.dll"
+  - "SQLitePCLRaw.core.dll"
+  - "SQLitePCLRaw.provider.e_sqlite3.dll"
 changelog: |-
   - v1.0.0: Full release for Jellyfin 12.4 (.NET 10) with real-time HLS upscaling, crash-safe chunked pre-upscaling, metadata + visual content classification, Jellyfin Web UI OSD toggle & Upscale modal, modern/legacy NVIDIA GPU Docker worker images, and multi-GPU scheduling.

@@ -286,7 +286,8 @@ public class RealtimeSessionTests
         List<MediaStream> streams =
         [
             new() { Type = MediaStreamType.Video, Width = 854, Height = 480, AverageFrameRate = 24f },
-            new() { Type = MediaStreamType.Audio, Codec = "dts", Language = "jpn", Channels = 6 },
+            new() { Type = MediaStreamType.Audio, Codec = "dts", Language = "jpn", Title = "Japanese 5.1", Channels = 6, IsDefault = true },
+            new() { Type = MediaStreamType.Audio, Codec = "ac3", Language = "eng", Title = "English 7.1", Channels = 8, IsDefault = false },
             new() { Type = MediaStreamType.Subtitle, Codec = "ass", Language = "eng", Title = "English", IsDefault = true }
         ];
 
@@ -300,6 +301,13 @@ public class RealtimeSessionTests
         Assert.Equal("hls", ms.Container);
         MediaStream video = Assert.Single(ms.MediaStreams, s => s.Type == MediaStreamType.Video);
         Assert.Equal(1080, video.Height);
+        List<MediaStream> audioTracks = ms.MediaStreams.Where(s => s.Type == MediaStreamType.Audio).ToList();
+        Assert.Equal(2, audioTracks.Count);
+        Assert.Equal("jpn", audioTracks[0].Language);
+        Assert.Equal(6, audioTracks[0].Channels);
+        Assert.True(audioTracks[0].IsDefault);
+        Assert.Equal("eng", audioTracks[1].Language);
+        Assert.Equal(6, audioTracks[1].Channels);
         MediaStream sub = Assert.Single(ms.MediaStreams, s => s.Type == MediaStreamType.Subtitle);
         Assert.True(sub.IsExternal);
         Assert.Equal(SubtitleDeliveryMethod.External, sub.DeliveryMethod);

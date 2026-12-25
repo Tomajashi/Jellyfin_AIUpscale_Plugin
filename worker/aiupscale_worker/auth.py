@@ -5,17 +5,21 @@ from __future__ import annotations
 import secrets
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Header, HTTPException, Request, status
 
 from aiupscale_worker.config import WorkerSettings, get_settings
 
 
 def verify_api_key(
-    settings: Annotated[WorkerSettings, Depends(get_settings)],
+    request: Request,
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> None:
-    """Fail-closed API key authentication using X-API-Key or Bearer token."""
+    """Fail-closed API key authentication using cached app settings (no per-request .env reads)."""
+    settings: WorkerSettings | None = getattr(request.app.state, "settings", None)
+    if settings is None:
+        settings = get_settings()
+
     try:
         settings.validate_api_key_security()
     except ValueError as exc:

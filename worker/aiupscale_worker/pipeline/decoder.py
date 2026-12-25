@@ -14,6 +14,67 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
+_VALID_COLOR_SPACES: frozenset[str] = frozenset(
+    {"bt709", "smpte170m", "bt470bg", "bt2020nc", "bt2020c", "fcc", "smpte240m"}
+)
+_VALID_COLOR_PRIMARIES: frozenset[str] = frozenset(
+    {"bt709", "smpte170m", "bt470bg", "bt470m", "bt2020", "smpte240m"}
+)
+_VALID_COLOR_TRANSFERS: frozenset[str] = frozenset(
+    {
+        "bt709",
+        "smpte170m",
+        "bt470bg",
+        "bt470m",
+        "smpte240m",
+        "linear",
+        "iec61966-2-1",
+        "bt2020-10",
+        "bt2020-12",
+        "smpte2084",
+        "arib-std-b67",
+    }
+)
+
+
+def _clean_color_tag(raw: object, allowed: frozenset[str]) -> str | None:
+    if not raw:
+        return None
+    val = str(raw).strip().lower()
+    if not val or val in ("unknown", "reserved", "unspecified"):
+        return None
+    return val if val in allowed else None
+
+
+def swscale_matrix_name(color_space: str | None) -> str | None:
+    """Map FFmpeg color_space name to an swscale in/out_color_matrix identifier."""
+    if not color_space:
+        return None
+    cs = color_space.strip().lower()
+    if cs == "bt709":
+        return "bt709"
+    if cs in ("smpte170m", "bt470bg", "fcc", "bt601"):
+        return "bt601"
+    if cs in ("bt2020nc", "bt2020c", "bt2020"):
+        return "bt2020"
+    if cs == "smpte240m":
+        return "smpte240m"
+    return None
+
+
+def resolve_color_metadata(meta: VideoMetadata) -> tuple[str, str, str]:
+    """Return validated (color_space, color_primaries, color_transfer) tags for a video."""
+    is_hd = meta.height >= 720 or meta.width >= 1280
+    default_cs = "bt709" if is_hd else "smpte170m"
+    cs = _clean_color_tag(meta.color_space, _VALID_COLOR_SPACES) or default_cs
+    cp = _clean_color_tag(meta.color_primaries, _VALID_COLOR_PRIMARIES) or (
+        "bt2020" if cs.startswith("bt2020") else default_cs
+    )
+    trc = _clean_color_tag(meta.color_transfer, _VALID_COLOR_TRANSFERS) or (
+        "bt709" if is_hd else "smpte170m"
+    )
+    return cs, cp, trc
+
 
 class VideoMetadata(BaseModel):
     """Probed media stream details returned by ffprobe."""
@@ -28,7 +89,13 @@ class VideoMetadata(BaseModel):
     video_codec: str = ""
     pix_fmt: str = ""
     bitrate_bps: int = 0
+    color_space: str | None = None
+    color_primaries: str | None = None
+    color_transfer: str | None = None
+    color_range: str | None = None
+    is_vfr: bool = False
     audio_codecs: list[str] = Field(default_factory=list)
+    audio_channels: list[int] = Field(default_factory=list)
     subtitle_count: int = 0
 
 
@@ -66,10 +133,19 @@ def probe_video(video_path: Path | str, ffprobe_path: str = "ffprobe") -> VideoM
     if vstream is None:
         raise ValueError(f"No video stream found in {video_path}")
 
-    fps_rat = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or "24/1"
+    avg_rat = str(vstream.get("avg_frame_rate") or "")
+    r_rat = str(vstream.get("r_frame_rate") or "")
+    fps_rat = avg_rat if (avg_rat and avg_rat != "0/0") else (r_rat or "24/1")
     if fps_rat == "0/0":
-        fps_rat = vstream.get("r_frame_rate") or "24/1"
+        fps_rat = "24/1"
     fps = _parse_fps_rational(fps_rat)
+
+    is_vfr = False
+    if avg_rat and r_rat and avg_rat != "0/0" and r_rat != "0/0":
+        avg_fps = _parse_fps_rational(avg_rat)
+        r_fps = _parse_fps_rational(r_rat)
+        if avg_fps > 0 and r_fps > 0:
+            is_vfr = abs(r_fps - avg_fps) / max(r_fps, avg_fps) > 0.02
 
     duration = float(vstream.get("duration") or fmt.get("duration") or 0.0)
     nb_frames_raw = vstream.get("nb_frames")
@@ -78,12 +154,19 @@ def probe_video(video_path: Path | str, ffprobe_path: str = "ffprobe") -> VideoM
         frame_count = int(round(duration * fps))
 
     bitrate_raw = vstream.get("bit_rate") or fmt.get("bit_rate") or 0
-    audio_codecs = [
-        str(s.get("codec_name", ""))
-        for s in streams
-        if s.get("codec_type") == "audio"
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    audio_codecs = [str(s.get("codec_name", "")) for s in audio_streams]
+    audio_channels = [
+        int(s["channels"]) if str(s.get("channels", "")).isdigit() else 2
+        for s in audio_streams
     ]
     subtitle_count = sum(1 for s in streams if s.get("codec_type") == "subtitle")
+
+    color_space = _clean_color_tag(vstream.get("color_space"), _VALID_COLOR_SPACES)
+    color_primaries = _clean_color_tag(vstream.get("color_primaries"), _VALID_COLOR_PRIMARIES)
+    color_transfer = _clean_color_tag(vstream.get("color_transfer"), _VALID_COLOR_TRANSFERS)
+    raw_range = str(vstream.get("color_range") or "").strip().lower()
+    color_range = raw_range if raw_range in ("tv", "pc") else None
 
     return VideoMetadata(
         path=str(video_path),
@@ -96,7 +179,13 @@ def probe_video(video_path: Path | str, ffprobe_path: str = "ffprobe") -> VideoM
         video_codec=str(vstream.get("codec_name", "")),
         pix_fmt=str(vstream.get("pix_fmt", "")),
         bitrate_bps=int(bitrate_raw) if str(bitrate_raw).isdigit() else 0,
+        color_space=color_space,
+        color_primaries=color_primaries,
+        color_transfer=color_transfer,
+        color_range=color_range,
+        is_vfr=is_vfr,
         audio_codecs=audio_codecs,
+        audio_channels=audio_channels,
         subtitle_count=subtitle_count,
     )
 
@@ -132,6 +221,9 @@ def build_decoder_command(
     start_seconds: float | None = None,
     duration_seconds: float | None = None,
     max_frames: int | None = None,
+    color_space: str | None = None,
+    is_vfr: bool = False,
+    fps_rational: str | None = None,
 ) -> list[str]:
     """Build FFmpeg command streaming raw RGB24 frames to stdout."""
     cmd = [ffmpeg_path, "-hide_banner", "-loglevel", "error"]
@@ -144,20 +236,17 @@ def build_decoder_command(
         cmd.extend(["-t", f"{duration_seconds:.6f}"])
     if max_frames is not None and max_frames > 0:
         cmd.extend(["-frames:v", str(max_frames)])
-    cmd.extend(
-        [
-            "-an",
-            "-sn",
-            "-dn",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ]
-    )
+
+    matrix = swscale_matrix_name(color_space)
+    if matrix is not None:
+        cmd.extend(["-vf", f"scale=in_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"])
+
+    cmd.extend(["-an", "-sn", "-dn"])
+    if is_vfr and fps_rational:
+        cmd.extend(["-fps_mode", "cfr", "-r", fps_rational])
+    else:
+        cmd.extend(["-fps_mode", "passthrough"])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
     return cmd
 
 
@@ -176,6 +265,9 @@ class FrameDecoder:
         start_seconds: float | None = None,
         duration_seconds: float | None = None,
         max_frames: int | None = None,
+        color_space: str | None = None,
+        is_vfr: bool = False,
+        fps_rational: str | None = None,
     ) -> None:
         self._cmd = build_decoder_command(
             video_path,
@@ -185,6 +277,9 @@ class FrameDecoder:
             start_seconds=start_seconds,
             duration_seconds=duration_seconds,
             max_frames=max_frames,
+            color_space=color_space,
+            is_vfr=is_vfr,
+            fps_rational=fps_rational,
         )
         self._width = width
         self._height = height
@@ -245,6 +340,9 @@ def iter_decoded_frames_with_nvdec_fallback(
     start_seconds: float | None = None,
     duration_seconds: float | None = None,
     max_frames: int | None = None,
+    color_space: str | None = None,
+    is_vfr: bool = False,
+    fps_rational: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> Iterator[np.ndarray]:
     """Decode RGB24 frames, retrying with software decode if NVDEC fails before frame 1."""
@@ -262,6 +360,9 @@ def iter_decoded_frames_with_nvdec_fallback(
                 start_seconds=start_seconds,
                 duration_seconds=duration_seconds,
                 max_frames=max_frames,
+                color_space=color_space,
+                is_vfr=is_vfr,
+                fps_rational=fps_rational,
             ) as dec:
                 for frame in dec.frames():
                     if stop_event is not None and stop_event.is_set():

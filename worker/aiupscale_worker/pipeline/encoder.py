@@ -10,6 +10,7 @@ from typing import Literal
 import numpy as np
 
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
+from aiupscale_worker.pipeline.decoder import swscale_matrix_name
 
 AllowedCodec = Literal[
     "h264_nvenc",
@@ -106,6 +107,9 @@ def build_encoder_command(
     allow_cpu_fallback: bool = True,
     ffmpeg_path: str = "ffmpeg",
     extra_output_args: list[str] | None = None,
+    color_space: str | None = None,
+    color_primaries: str | None = None,
+    color_transfer: str | None = None,
 ) -> list[str]:
     """Build FFmpeg command accepting raw RGB24 frames on stdin and writing video."""
     resolved_codec, is_nvenc = resolve_encoder_codec(
@@ -137,11 +141,19 @@ def build_encoder_command(
         fps_rational,
         "-i",
         "pipe:0",
-        "-c:v",
-        resolved_codec,
-        "-pix_fmt",
-        "yuv420p",
     ]
+
+    matrix = swscale_matrix_name(color_space)
+    if matrix is not None:
+        cmd.extend(["-vf", f"scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"])
+
+    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", "yuv420p"])
+    if color_space:
+        cmd.extend(["-colorspace", color_space])
+    if color_primaries:
+        cmd.extend(["-color_primaries", color_primaries])
+    if color_transfer:
+        cmd.extend(["-color_trc", color_transfer])
 
     if is_nvenc:
         if gpu is not None:

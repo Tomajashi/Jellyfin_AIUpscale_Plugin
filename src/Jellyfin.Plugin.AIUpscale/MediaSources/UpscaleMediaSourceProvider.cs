@@ -126,17 +126,24 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         };
 
         int nextIdx = 1;
-        MediaStream? firstAudio = originalStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio);
-        if (firstAudio is not null)
+        List<MediaStream> audioStreams = originalStreams
+            .Where(s => s.Type == MediaStreamType.Audio)
+            .ToList();
+        bool hasDefaultAudio = audioStreams.Any(s => s.IsDefault);
+        for (int i = 0; i < audioStreams.Count; i++)
         {
+            MediaStream audio = audioStreams[i];
+            int channels = audio.Channels is > 0 ? Math.Min(audio.Channels.Value, 6) : 2;
             streams.Add(new MediaStream
             {
                 Index = nextIdx++,
                 Type = MediaStreamType.Audio,
                 Codec = "aac",
-                Language = firstAudio.Language,
-                Channels = firstAudio.Channels ?? 2,
-                IsDefault = true
+                Language = audio.Language,
+                Title = audio.Title,
+                Channels = channels,
+                IsDefault = audio.IsDefault || (!hasDefaultAudio && i == 0),
+                IsForced = audio.IsForced
             });
         }
 

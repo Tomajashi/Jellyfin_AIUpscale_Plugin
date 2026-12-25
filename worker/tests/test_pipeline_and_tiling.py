@@ -192,3 +192,60 @@ def test_nvdec_decoder_falls_back_to_software_when_hwaccel_fails_before_frame_on
     assert seen_hwaccel == [True, False]
     assert len(frames) == 1
     assert np.array_equal(frames[0], expected_frame)
+
+
+def test_color_metadata_and_vfr_cfr_flags_in_decoder_and_encoder_commands(tmp_path: Path) -> None:
+    from aiupscale_worker.pipeline.decoder import (
+        VideoMetadata,
+        build_decoder_command,
+        resolve_color_metadata,
+    )
+    from aiupscale_worker.pipeline.encoder import build_encoder_command
+
+    hd_meta = VideoMetadata(
+        path="hd.mkv",
+        width=1280,
+        height=720,
+        fps=23.976,
+        fps_rational="24000/1001",
+        color_space="bt709",
+        color_primaries="bt709",
+        color_transfer="bt709",
+        is_vfr=True,
+    )
+    cs, cp, trc = resolve_color_metadata(hd_meta)
+    assert (cs, cp, trc) == ("bt709", "bt709", "bt709")
+
+    sd_untagged = VideoMetadata(
+        path="dvd.mkv",
+        width=720,
+        height=480,
+        fps=29.97,
+        fps_rational="30000/1001",
+    )
+    assert resolve_color_metadata(sd_untagged) == ("smpte170m", "smpte170m", "smpte170m")
+
+    dec_cmd = build_decoder_command(
+        "hd.mkv",
+        color_space=cs,
+        is_vfr=True,
+        fps_rational="24000/1001",
+    )
+    assert "scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int" in dec_cmd
+    assert dec_cmd[dec_cmd.index("-fps_mode") + 1] == "cfr"
+    assert dec_cmd[dec_cmd.index("-r") + 1] == "24000/1001"
+
+    enc_cmd = build_encoder_command(
+        tmp_path / "out.mkv",
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="libx265",
+        color_space=cs,
+        color_primaries=cp,
+        color_transfer=trc,
+    )
+    assert "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int" in enc_cmd
+    assert enc_cmd[enc_cmd.index("-colorspace") + 1] == "bt709"
+    assert enc_cmd[enc_cmd.index("-color_primaries") + 1] == "bt709"
+    assert enc_cmd[enc_cmd.index("-color_trc") + 1] == "bt709"

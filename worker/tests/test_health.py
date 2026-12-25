@@ -101,3 +101,17 @@ def test_allowed_media_roots_parses_comma_string_and_json() -> None:
 
     from_json = WorkerSettings(allowed_media_roots='["/srv/movies","/srv/anime"]')  # type: ignore[arg-type]
     assert from_json.allowed_media_roots == [Path("/srv/movies"), Path("/srv/anime")]
+
+
+def test_get_settings_is_cached_and_verify_api_key_reads_app_state() -> None:
+    from aiupscale_worker.config import get_settings
+
+    get_settings.cache_clear()
+    s1 = get_settings()
+    s2 = get_settings()
+    assert s1 is s2
+
+    settings = WorkerSettings(api_key=STRONG_KEY, runtime_tier="modern")
+    app = create_app(settings)
+    client = TestClient(app)
+    assert client.get("/gpu", headers={"X-API-Key": STRONG_KEY}).status_code == 200

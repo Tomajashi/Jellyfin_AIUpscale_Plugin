@@ -69,10 +69,24 @@ def test_release_workflow_uses_checkout_v6_and_safe_env_inputs() -> None:
     release_wf = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     )
-    for step in release_wf["jobs"]["plugin-package"]["steps"]:
-        run_block = step.get("run", "")
-        if not run_block:
-            continue
-        assert "${{" not in run_block, (
-            f"Direct expression interpolation found in release.yml step '{step.get('name')}'"
-        )
+    for job_name, job in release_wf["jobs"].items():
+        for step in job["steps"]:
+            run_block = step.get("run", "")
+            if not run_block:
+                continue
+            assert "${{" not in run_block, (
+                f"Direct expression interpolation found in release.yml "
+                f"job '{job_name}' step '{step.get('name')}'"
+            )
+
+    plugin_steps = release_wf["jobs"]["plugin-package"]["steps"]
+    combined_plugin_run = "\n".join(s.get("run", "") for s in plugin_steps)
+    assert "dotnet publish" in combined_plugin_run
+    assert "gh release create" in combined_plugin_run
+    assert "manifest" in combined_plugin_run
+
+    docker_steps = release_wf["jobs"]["worker-docker-images"]["steps"]
+    combined_docker_run = "\n".join(s.get("run", "") for s in docker_steps)
+    assert "${IMAGE}:${VERSION}-modern" in combined_docker_run
+    assert "${IMAGE}:${VERSION}-legacy" in combined_docker_run
+    assert "${IMAGE}:latest" in combined_docker_run
