@@ -554,3 +554,313 @@ def test_create_session_returns_504_on_readiness_timeout(
         assert "upscaling_first_frame" in resp.json()["detail"]
     finally:
         app.state.session_manager.shutdown()
+
+
+def test_frame_deduplicator_reuses_held_anime_frames_and_preserves_localized_lip_motion() -> None:
+    import numpy as np
+
+    from aiupscale_worker.realtime.frame_dedup import FrameDeduplicator
+
+    rng = np.random.default_rng(42)
+    base = rng.integers(30, 220, size=(360, 640, 3), dtype=np.uint8)
+
+    # Slight codec noise (+/-1) on a held anime frame should be reused in anime mode
+    noise = rng.integers(-1, 2, size=base.shape)
+    held_noisy = np.clip(base.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+
+    # Localized lip-flap / eye-blink patch (only ~2% of frame pixels changed dramatically)
+    lip_flap = base.copy()
+    lip_flap[160:220, 280:360] = 255 - lip_flap[160:220, 280:360]
+
+    dedup_anime = FrameDeduplicator(mode="auto", is_anime=True)
+    assert dedup_anime.effective_mode == "anime"
+    assert dedup_anime.is_duplicate(base) is False
+    assert dedup_anime.is_duplicate(held_noisy) is True
+    assert dedup_anime.is_duplicate(held_noisy) is True
+    # Localized mouth movement must NOT be treated as a duplicate despite low global MAD
+    assert dedup_anime.is_duplicate(lip_flap) is False
+    assert dedup_anime.reused_frames == 2
+
+    # Safety cap prevents unbounded consecutive reuse across slow fades
+    dedup_cap = FrameDeduplicator(mode="anime")
+    assert dedup_cap.is_duplicate(base) is False
+    reuses = [dedup_cap.is_duplicate(base) for _ in range(10)]
+    assert reuses[:8] == [True] * 8
+    assert reuses[8] is False  # forced refresh after max_consecutive_reuses=8
+
+    # Live-action strict mode reuses exact duplicates but rejects moderate noise
+    dedup_strict = FrameDeduplicator(mode="auto", is_anime=False)
+    assert dedup_strict.effective_mode == "strict"
+    assert dedup_strict.is_duplicate(base) is False
+    assert dedup_strict.is_duplicate(base.copy()) is True
+    moderate_motion = np.clip(base.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+    assert dedup_strict.is_duplicate(moderate_motion) is False
+
+    # Off mode never skips any frame
+    dedup_off = FrameDeduplicator(mode="off", is_anime=True)
+    assert dedup_off.is_duplicate(base) is False
+    assert dedup_off.is_duplicate(base.copy()) is False
+
+
+def test_hls_encoder_command_supports_gpu_nv12_pipe_and_skips_cpu_swscale(tmp_path: Path) -> None:
+    from aiupscale_worker.gpu.capabilities import build_gpu_capabilities
+
+    rtx4070 = build_gpu_capabilities(
+        index=0,
+        name="NVIDIA GeForce RTX 4070",
+        uuid="GPU-4070",
+        compute_major=8,
+        compute_minor=9,
+        total_vram_mb=12288,
+        free_vram_mb=10000,
+        runtime_tier="modern",
+    )
+
+    cmd_nvenc = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=0.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="h264_nvenc",
+        cq=22,
+        preset="p2",
+        audio_policy="copy",
+        source_audio_codecs=["aac"],
+        segment_seconds=2.0,
+        gpu=rtx4070,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+        color_space="bt709",
+        color_primaries="bt709",
+        color_transfer="bt709",
+        input_pix_fmt="nv12",
+    )
+    in_pix_idx = cmd_nvenc.index("-pix_fmt")
+    out_pix_idx = len(cmd_nvenc) - 1 - cmd_nvenc[::-1].index("-pix_fmt")
+    assert cmd_nvenc[in_pix_idx + 1] == "nv12"
+    assert cmd_nvenc[out_pix_idx + 1] == "nv12"
+    assert "-vf" not in cmd_nvenc
+
+    cmd_cpu = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=0.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="libx264",
+        cq=22,
+        preset="veryfast",
+        audio_policy="copy",
+        source_audio_codecs=["aac"],
+        segment_seconds=2.0,
+        gpu=None,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+        color_space="bt709",
+        input_pix_fmt="nv12",
+    )
+    out_cpu_pix = len(cmd_cpu) - 1 - cmd_cpu[::-1].index("-pix_fmt")
+    assert cmd_cpu[cmd_cpu.index("-pix_fmt") + 1] == "nv12"
+    assert cmd_cpu[out_cpu_pix + 1] == "yuv420p"
+    assert "-vf" not in cmd_cpu
+
+
+def test_rgb_to_nv12_and_realtime_pipeline_with_dedup_nv12_and_micro_batching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    from aiupscale_worker.backends.base import OutputPixelFormat, UpscaleBackend, rgb_to_nv12_np
+    from aiupscale_worker.pipeline.decoder import VideoMetadata
+    from aiupscale_worker.realtime import hls_session as hls_mod
+
+    # 1. Verify BT.709 limited-range NV12 luma/chroma values on pure white and black
+    white = np.full((16, 16, 3), 255, dtype=np.uint8)
+    nv12_w = rgb_to_nv12_np(white, color_space="bt709")
+    assert nv12_w.shape == (24, 16)
+    assert np.all(nv12_w[:16, :] == 235)
+    assert np.all(nv12_w[16:, :] == 128)
+
+    black = np.zeros((16, 16, 3), dtype=np.uint8)
+    nv12_b = rgb_to_nv12_np(black, color_space="bt709")
+    assert np.all(nv12_b[:16, :] == 16)
+    assert np.all(nv12_b[16:, :] == 128)
+
+    # 2. Simulate an anime clip with 12 frames (4 unique frames repeated 3x each)
+    #    through HlsSession with a GPU-capable batched NV12 mock backend.
+    frame_a = np.full((64, 64, 3), 20, dtype=np.uint8)
+    frame_b = np.full((64, 64, 3), 100, dtype=np.uint8)
+    frame_c = np.full((64, 64, 3), 180, dtype=np.uint8)
+    frame_d = np.full((64, 64, 3), 240, dtype=np.uint8)
+    stream_frames = [
+        frame_a, frame_a.copy(), frame_a.copy(),
+        frame_b, frame_b.copy(), frame_b.copy(),
+        frame_c, frame_c.copy(), frame_c.copy(),
+        frame_d, frame_d.copy(), frame_d.copy(),
+    ]
+
+    class _BatchedNv12StubBackend(UpscaleBackend):
+        def __init__(self) -> None:
+            self.single_calls = 0
+            self.batch_calls: list[int] = []
+            self.seen_formats: list[str] = []
+
+        @property
+        def name(self) -> str:
+            return "tensorrt"
+
+        @property
+        def precision(self) -> str:
+            return "fp16"
+
+        @property
+        def scale(self) -> int:
+            return 2
+
+        @property
+        def supports_nv12_output(self) -> bool:
+            return True
+
+        @property
+        def max_batch_size(self) -> int:
+            return 4
+
+        def load_model(self, model_path: Path | None, scale: int) -> None:
+            return None
+
+        def upscale_frame(
+            self,
+            frame_rgb: np.ndarray,
+            *,
+            target_size: tuple[int, int] | None = None,
+            output_format: OutputPixelFormat = "rgb24",
+            color_space: str | None = None,
+        ) -> np.ndarray:
+            self.single_calls += 1
+            self.seen_formats.append(output_format)
+            w, h = target_size or (128, 128)
+            rgb = np.full((h, w, 3), int(frame_rgb[0, 0, 0]), dtype=np.uint8)
+            return rgb_to_nv12_np(rgb, color_space=color_space) if output_format == "nv12" else rgb
+
+        def upscale_batch(
+            self,
+            frames_rgb: list[np.ndarray],
+            *,
+            target_size: tuple[int, int] | None = None,
+            output_format: OutputPixelFormat = "rgb24",
+            color_space: str | None = None,
+        ) -> list[np.ndarray]:
+            self.batch_calls.append(len(frames_rgb))
+            self.seen_formats.append(output_format)
+            w, h = target_size or (128, 128)
+            outs = []
+            for fr in frames_rgb:
+                rgb = np.full((h, w, 3), int(fr[0, 0, 0]), dtype=np.uint8)
+                outs.append(
+                    rgb_to_nv12_np(rgb, color_space=color_space)
+                    if output_format == "nv12"
+                    else rgb
+                )
+            return outs
+
+    written_chunks: list[bytes] = []
+
+    class _RecordingEncoderProc:
+        def __init__(
+            self, cmd: list[str], *_a: object, cwd: str | None = None, **_kw: object
+        ) -> None:
+            self.cmd = cmd
+            self.cwd = Path(cwd) if cwd else tmp_path
+            self.stdin = MagicMock()
+            self.stdin.write.side_effect = self._on_write
+            self.stderr = MagicMock()
+            self.stderr.read.return_value = b""
+            self._rc: int | None = None
+
+        def _on_write(self, data: object) -> int:
+            raw = bytes(data)  # type: ignore[arg-type]
+            written_chunks.append(raw)
+            if len(written_chunks) == 1:
+                (self.cwd / "init.mp4").write_bytes(b"ftyp")
+                (self.cwd / "seg_00000.m4s").write_bytes(b"moof")
+                (self.cwd / "index.m3u8").write_text(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_00000.m4s\n#EXT-X-ENDLIST\n",
+                    encoding="utf-8",
+                )
+            return len(raw)
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = 0
+
+        def kill(self) -> None:
+            self._rc = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._rc = 0 if self._rc is None else self._rc
+            return self._rc
+
+    stub_backend = _BatchedNv12StubBackend()
+    monkeypatch.setattr(
+        hls_mod,
+        "probe_video",
+        lambda *_a, **_kw: VideoMetadata(
+            path="anime.mkv",
+            width=64,
+            height=64,
+            fps=24.0,
+            fps_rational="24/1",
+            duration_seconds=0.5,
+        ),
+    )
+    monkeypatch.setattr(
+        hls_mod,
+        "iter_decoded_frames_with_nvdec_fallback",
+        lambda *_a, **_kw: iter(stream_frames),
+    )
+    monkeypatch.setattr(hls_mod, "create_backend", lambda **_kw: stub_backend)
+    monkeypatch.setattr(hls_mod.subprocess, "Popen", _RecordingEncoderProc)
+
+    session = hls_mod.HlsSession(
+        session_id="perf-test",
+        session_dir=tmp_path / "sess",
+        request=RealtimeSessionRequest(
+            source_path="anime.mkv",
+            model_id="lanczos_2x",
+            target_height=240,
+            target_width=320,
+            codec="libx264",
+            dedup_mode="anime",
+            batch_size=4,
+            lookahead_segments=1,
+        ),
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        gpu=None,
+    )
+    try:
+        session.start(ready_timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and session.info().state != "completed":
+            time.sleep(0.05)
+
+        info = session.info()
+        assert info.state == "completed"
+        assert info.frames_processed == 12
+        assert info.frames_reused == 8
+        assert info.output_pix_fmt == "nv12"
+        assert info.effective_batch_size == 4
+        assert len(written_chunks) == 12
+        expected_nv12_bytes = info.output_width * info.output_height * 3 // 2
+        assert all(len(c) == expected_nv12_bytes for c in written_chunks)
+        assert all(fmt == "nv12" for fmt in stub_backend.seen_formats)
+        total_gpu_frames = stub_backend.single_calls + sum(stub_backend.batch_calls)
+        assert total_gpu_frames == 4
+    finally:
+        session.stop()

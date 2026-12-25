@@ -10,13 +10,71 @@ from typing import Any
 import numpy as np
 
 from aiupscale_worker.backends.base import (
+    OutputPixelFormat,
     TileConfig,
     UpscaleBackend,
+    rgb_to_nv12_np,
     run_tiled_inference,
+    ycbcr_matrix_coeffs,
 )
 from aiupscale_worker.pipeline.resize import resize_frame
 
 logger = logging.getLogger(__name__)
+
+
+def _rgb_nchw_to_nv12_on_device(
+    tensor_nchw: Any,
+    color_space: str | None,
+    torch_mod: Any,
+) -> Any | None:
+    """Convert a (B, 3, H, W) float [0,1] GPU tensor to limited-range NV12 (B, H*3//2, W) uint8.
+
+    Returns None when running under minimal test stub tensors lacking tensor arithmetic ops,
+    allowing callers to fall back transparently to RGB24 -> CPU NV12 conversion.
+    """
+    if len(tensor_nchw.shape) != 4:
+        return None
+    b_dim, _c, h_dim, w_dim = (int(d) for d in tensor_nchw.shape)
+    if h_dim <= 0 or w_dim <= 0 or (h_dim % 2 != 0) or (w_dim % 2 != 0):
+        return None
+    if not (
+        hasattr(tensor_nchw, "__getitem__")
+        and hasattr(torch_mod, "stack")
+        and hasattr(torch_mod, "cat")
+    ):
+        return None
+
+    kr, kg, kb = ycbcr_matrix_coeffs(color_space)
+    rgb = tensor_nchw.to(dtype=torch_mod.float32).clamp(0.0, 1.0)
+    r = rgb[:, 0, :, :]
+    g = rgb[:, 1, :, :]
+    b = rgb[:, 2, :, :]
+
+    y_norm = (r * kr) + (g * kg) + (b * kb)
+    y_u8 = (y_norm * 219.0 + 16.0).round().clamp(16.0, 235.0).to(dtype=torch_mod.uint8)
+
+    # 2x2 box-averaged 4:2:0 chroma subsampling directly on GPU
+    half_h = h_dim // 2
+    half_w = w_dim // 2
+    r_ds = r.reshape(b_dim, half_h, 2, half_w, 2).mean(dim=(2, 4))
+    b_ds = b.reshape(b_dim, half_h, 2, half_w, 2).mean(dim=(2, 4))
+    y_ds = y_norm.reshape(b_dim, half_h, 2, half_w, 2).mean(dim=(2, 4))
+
+    u_u8 = (
+        ((b_ds - y_ds) * (224.0 / (2.0 * (1.0 - kb))) + 128.0)
+        .round()
+        .clamp(16.0, 240.0)
+        .to(dtype=torch_mod.uint8)
+    )
+    v_u8 = (
+        ((r_ds - y_ds) * (224.0 / (2.0 * (1.0 - kr))) + 128.0)
+        .round()
+        .clamp(16.0, 240.0)
+        .to(dtype=torch_mod.uint8)
+    )
+
+    uv_u8 = torch_mod.stack((u_u8, v_u8), dim=-1).reshape(b_dim, half_h, w_dim)
+    return torch_mod.cat((y_u8, uv_u8), dim=1).contiguous()
 
 
 def _resize_tensor_nchw_on_device(
@@ -92,6 +150,18 @@ class PyTorchBackend(UpscaleBackend):
         return self._scale
 
     @property
+    def supports_nv12_output(self) -> bool:
+        return self._device is not None and getattr(self._device, "type", "cpu") == "cuda"
+
+    @property
+    def max_batch_size(self) -> int:
+        if self._tile_config.tile_size > 0:
+            return 1
+        if self._device is not None and getattr(self._device, "type", "cpu") == "cuda":
+            return 4
+        return 1
+
+    @property
     def spandrel_descriptor(self) -> Any:
         return self._model
 
@@ -135,6 +205,8 @@ class PyTorchBackend(UpscaleBackend):
         frame_rgb: np.ndarray,
         *,
         target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
     ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
@@ -157,6 +229,10 @@ class PyTorchBackend(UpscaleBackend):
             with torch.inference_mode():
                 out = self._model(tensor)
                 out = _resize_tensor_nchw_on_device(out, target_size, torch)
+                if output_format == "nv12":
+                    nv12_t = _rgb_nchw_to_nv12_on_device(out, color_space, torch)
+                    if nv12_t is not None:
+                        return np.ascontiguousarray(nv12_t.squeeze(0).cpu().numpy())
             out_np = (
                 out.squeeze(0)
                 .to(dtype=torch.float32)
@@ -168,13 +244,18 @@ class PyTorchBackend(UpscaleBackend):
                 .cpu()
                 .numpy()
             )
-            return np.ascontiguousarray(out_np)
+            out_rgb = np.ascontiguousarray(out_np)
+            if output_format == "nv12":
+                return rgb_to_nv12_np(out_rgb, color_space=color_space)
+            return out_rgb
 
     def upscale_frame(
         self,
         frame_rgb: np.ndarray,
         *,
         target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
     ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
@@ -186,7 +267,14 @@ class PyTorchBackend(UpscaleBackend):
 
         try:
             if not needs_tiling:
-                out = self._infer_single_tensor(frame_rgb, target_size=target_size)
+                out = self._infer_single_tensor(
+                    frame_rgb,
+                    target_size=target_size,
+                    output_format=output_format,
+                    color_space=color_space,
+                )
+                if output_format == "nv12":
+                    return out
             else:
                 out = run_tiled_inference(
                     frame_rgb,
@@ -209,7 +297,9 @@ class PyTorchBackend(UpscaleBackend):
         if target_size is not None and (
             out.shape[1] != target_size[0] or out.shape[0] != target_size[1]
         ):
-            return resize_frame(out, target_size[0], target_size[1])
+            out = resize_frame(out, target_size[0], target_size[1])
+        if output_format == "nv12":
+            return rgb_to_nv12_np(out, color_space=color_space)
         return out
 
     def upscale_batch(
@@ -217,48 +307,84 @@ class PyTorchBackend(UpscaleBackend):
         frames_rgb: list[np.ndarray],
         *,
         target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
     ) -> list[np.ndarray]:
         if not frames_rgb:
             return []
         if self._tile_config.tile_size > 0 or len(frames_rgb) == 1:
-            return [self.upscale_frame(f, target_size=target_size) for f in frames_rgb]
+            return [
+                self.upscale_frame(
+                    f,
+                    target_size=target_size,
+                    output_format=output_format,
+                    color_space=color_space,
+                )
+                for f in frames_rgb
+            ]
 
         import torch  # type: ignore[import-untyped]
 
-        stacked = np.stack(frames_rgb, axis=0)
-        tensor = (
-            torch.from_numpy(np.ascontiguousarray(stacked))
-            .permute(0, 3, 1, 2)
-            .to(device=self._device, dtype=self._dtype, non_blocking=True)
-            .div_(255.0)
-        )
-        try:
-            with torch.inference_mode():
-                out = self._model(tensor)
-                out = _resize_tensor_nchw_on_device(out, target_size, torch)
-            out_np = (
-                out.to(dtype=torch.float32)
-                .clamp_(0.0, 1.0)
-                .mul_(255.0)
-                .round_()
-                .to(dtype=torch.uint8)
-                .permute(0, 2, 3, 1)
-                .cpu()
-                .numpy()
+        with self._infer_lock:
+            if self._model is None:
+                raise RuntimeError("PyTorchBackend.load_model must be called before inference.")
+            if self._device.type == "cuda":
+                torch.cuda.set_device(self._device)
+
+            stacked = np.stack(frames_rgb, axis=0)
+            tensor = (
+                torch.from_numpy(np.ascontiguousarray(stacked))
+                .to(device=self._device)
+                .permute(0, 3, 1, 2)
+                .to(dtype=self._dtype)
+                .div_(255.0)
+                .contiguous()
             )
-            results = [np.ascontiguousarray(out_np[i]) for i in range(out_np.shape[0])]
-            if target_size is not None:
-                out_w, out_h = target_size
-                results = [
-                    resize_frame(f, out_w, out_h)
-                    if (f.shape[1] != out_w or f.shape[0] != out_h)
-                    else f
-                    for f in results
+            try:
+                with torch.inference_mode():
+                    out = self._model(tensor)
+                    out = _resize_tensor_nchw_on_device(out, target_size, torch)
+                    if output_format == "nv12":
+                        nv12_t = _rgb_nchw_to_nv12_on_device(out, color_space, torch)
+                        if nv12_t is not None:
+                            nv12_np = nv12_t.cpu().numpy()
+                            return [
+                                np.ascontiguousarray(nv12_np[i]) for i in range(nv12_np.shape[0])
+                            ]
+                out_np = (
+                    out.to(dtype=torch.float32)
+                    .clamp_(0.0, 1.0)
+                    .mul_(255.0)
+                    .round_()
+                    .to(dtype=torch.uint8)
+                    .permute(0, 2, 3, 1)
+                    .cpu()
+                    .numpy()
+                )
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                return [
+                    self.upscale_frame(
+                        f,
+                        target_size=target_size,
+                        output_format=output_format,
+                        color_space=color_space,
+                    )
+                    for f in frames_rgb
                 ]
-            return results
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            return [self.upscale_frame(f, target_size=target_size) for f in frames_rgb]
+
+        results = [np.ascontiguousarray(out_np[i]) for i in range(out_np.shape[0])]
+        if target_size is not None:
+            out_w, out_h = target_size
+            results = [
+                resize_frame(f, out_w, out_h)
+                if (f.shape[1] != out_w or f.shape[0] != out_h)
+                else f
+                for f in results
+            ]
+        if output_format == "nv12":
+            return [rgb_to_nv12_np(r, color_space=color_space) for r in results]
+        return results
 
     def unload(self) -> None:
         acquired = self._infer_lock.acquire(timeout=5.0)

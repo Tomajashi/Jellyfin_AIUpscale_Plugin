@@ -7,8 +7,59 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
+
+OutputPixelFormat = Literal["rgb24", "nv12"]
+
+
+def ycbcr_matrix_coeffs(color_space: str | None) -> tuple[float, float, float]:
+    """Return ITU-R (Kr, Kg, Kb) luma coefficients matching FFmpeg color_space names."""
+    cs = (color_space or "bt709").strip().lower()
+    if cs in ("smpte170m", "bt470bg", "fcc", "bt601"):
+        return 0.299, 0.587, 0.114
+    if cs in ("bt2020nc", "bt2020c", "bt2020"):
+        return 0.2627, 0.6780, 0.0593
+    return 0.2126, 0.7152, 0.0722
+
+
+def rgb_to_nv12_np(frame_rgb: np.ndarray, color_space: str | None = None) -> np.ndarray:
+    """Convert an even-dimension HxWx3 uint8 RGB frame to limited-range NV12 (H*3//2, W)."""
+    h, w = frame_rgb.shape[:2]
+    if h % 2 != 0 or w % 2 != 0:
+        raise ValueError(f"NV12 requires even frame dimensions, got {w}x{h}.")
+
+    kr, kg, kb = ycbcr_matrix_coeffs(color_space)
+    rgb = frame_rgb.astype(np.float32) * (1.0 / 255.0)
+    r = rgb[:, :, 0]
+    g = rgb[:, :, 1]
+    b = rgb[:, :, 2]
+
+    y_norm = kr * r + kg * g + kb * b
+    y_plane = np.clip(np.rint(16.0 + 219.0 * y_norm), 16.0, 235.0).astype(np.uint8)
+
+    # 2x2 box-averaged chroma subsampling for 4:2:0 NV12
+    r_ds = r.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+    b_ds = b.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+    y_ds = y_norm.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+
+    u_plane = np.clip(
+        np.rint(128.0 + 224.0 * ((b_ds - y_ds) / (2.0 * (1.0 - kb)))),
+        16.0,
+        240.0,
+    ).astype(np.uint8)
+    v_plane = np.clip(
+        np.rint(128.0 + 224.0 * ((r_ds - y_ds) / (2.0 * (1.0 - kr)))),
+        16.0,
+        240.0,
+    ).astype(np.uint8)
+
+    nv12 = np.empty((h * 3 // 2, w), dtype=np.uint8)
+    nv12[:h, :] = y_plane
+    nv12[h:, 0::2] = u_plane
+    nv12[h:, 1::2] = v_plane
+    return nv12
 
 
 @dataclass(frozen=True)
@@ -105,6 +156,16 @@ class UpscaleBackend(abc.ABC):
     def scale(self) -> int:
         """Native upscaling factor of the loaded model."""
 
+    @property
+    def supports_nv12_output(self) -> bool:
+        """Whether this backend can emit NV12 directly on device to halve host pipe bandwidth."""
+        return False
+
+    @property
+    def max_batch_size(self) -> int:
+        """Maximum micro-batch size efficiently supported by this backend instance."""
+        return 1
+
     @abc.abstractmethod
     def load_model(self, model_path: Path | None, scale: int) -> None:
         """Load model weights or initialize runtime resources."""
@@ -115,17 +176,29 @@ class UpscaleBackend(abc.ABC):
         frame_rgb: np.ndarray,
         *,
         target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
     ) -> np.ndarray:
-        """Upscale a single HxWx3 uint8 RGB frame, optionally resizing to (out_w, out_h)."""
+        """Upscale a single HxWx3 uint8 RGB frame, optionally resizing and converting to NV12."""
 
     def upscale_batch(
         self,
         frames_rgb: list[np.ndarray],
         *,
         target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
     ) -> list[np.ndarray]:
         """Upscale a batch of equal-sized HxWx3 uint8 RGB frames."""
-        return [self.upscale_frame(frame, target_size=target_size) for frame in frames_rgb]
+        return [
+            self.upscale_frame(
+                frame,
+                target_size=target_size,
+                output_format=output_format,
+                color_space=color_space,
+            )
+            for frame in frames_rgb
+        ]
 
     def unload(self) -> None:
         """Release GPU/memory resources held by the backend."""
@@ -182,9 +255,15 @@ class LanczosBackend(UpscaleBackend):
         frame_rgb: np.ndarray,
         *,
         target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
     ) -> np.ndarray:
         if target_size is not None:
             out_w, out_h = target_size
-            return _resize_lanczos_np(frame_rgb, out_w, out_h)
-        in_h, in_w = frame_rgb.shape[:2]
-        return _resize_lanczos_np(frame_rgb, in_w * self._scale, in_h * self._scale)
+            out = _resize_lanczos_np(frame_rgb, out_w, out_h)
+        else:
+            in_h, in_w = frame_rgb.shape[:2]
+            out = _resize_lanczos_np(frame_rgb, in_w * self._scale, in_h * self._scale)
+        if output_format == "nv12":
+            return rgb_to_nv12_np(out, color_space=color_space)
+        return out

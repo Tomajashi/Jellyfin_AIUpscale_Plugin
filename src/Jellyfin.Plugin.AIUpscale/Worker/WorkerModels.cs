@@ -427,8 +427,17 @@ public sealed class WorkerRealtimeSessionInfo
     [JsonPropertyName("frames_processed")]
     public int FramesProcessed { get; set; }
 
+    [JsonPropertyName("frames_reused")]
+    public int FramesReused { get; set; }
+
     [JsonPropertyName("avg_fps")]
     public double AvgFps { get; set; }
+
+    [JsonPropertyName("output_pix_fmt")]
+    public string OutputPixFmt { get; set; } = "rgb24";
+
+    [JsonPropertyName("effective_batch_size")]
+    public int EffectiveBatchSize { get; set; } = 1;
 
     [JsonPropertyName("playlist_file")]
     public string PlaylistFile { get; set; } = "index.m3u8";

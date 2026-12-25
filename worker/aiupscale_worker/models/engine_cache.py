@@ -10,16 +10,16 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class DynamicShapeProfile:
-    """Dynamic input height/width optimization profile for TensorRT engines."""
+    """Dynamic input height/width/batch optimization profile for TensorRT engines."""
 
-    name: str = "v2_64_to_1080p"
+    name: str = "v3_64_to_1080p_b4"
     min_height: int = 64
     min_width: int = 64
     opt_height: int = 720
     opt_width: int = 1280
     max_height: int = 1080
     max_width: int = 1920
-    max_batch: int = 1
+    max_batch: int = 4
 
 
 @dataclass(frozen=True)
