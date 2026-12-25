@@ -28,6 +28,13 @@ Upscale low-resolution anime, DVDs, and older movies in **real time** to match y
 
 ---
 
+> [!WARNING]
+> **Pre-Production Notice — Unfinished & Home Use Only**
+>
+> This project is **pre-production**, **unfinished**, and **non-commercial**. It is intended **only for personal home use** — **use it at your own risk**. Features may be incomplete, change without notice, or fail unexpectedly. The project is **open for adaptation** (see [License](#-license)).
+
+---
+
 ## 🎯 What Is Jellyfin AI Upscale?
 
 Many media libraries contain older 480p DVDs, 720p broadcasts, or classic anime that look soft, blocky, or noisy on modern 1080p and 4K screens. Most client devices (smart TVs, streaming sticks, mobile browsers) cannot run modern neural super-resolution models locally.
