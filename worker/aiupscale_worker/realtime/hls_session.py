@@ -15,7 +15,11 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from aiupscale_worker.backends.base import UpscaleBackend, choose_tile_size
+from aiupscale_worker.backends.base import (
+    OutputPixelFormat,
+    UpscaleBackend,
+    choose_tile_size,
+)
 from aiupscale_worker.backends.tensorrt_backend import create_backend
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.models.engine_cache import EngineCache
@@ -36,6 +40,7 @@ from aiupscale_worker.pipeline.encoder import (
     resolve_encoder_codec,
 )
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
+from aiupscale_worker.realtime.frame_dedup import FrameDeduplicator, FrameDedupMode
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +66,8 @@ class RealtimeSessionRequest(BaseModel):
     gpu_index: int = Field(default=0, ge=0)
     allow_cpu_fallback: bool = True
     deinterlace: DeinterlaceMode = "auto"
+    dedup_mode: FrameDedupMode = "auto"
+    batch_size: int = Field(default=0, ge=0, le=8)
 
 
 class RealtimeSessionInfo(BaseModel):
@@ -79,7 +86,10 @@ class RealtimeSessionInfo(BaseModel):
     output_height: int
     fps: float
     frames_processed: int
+    frames_reused: int = 0
     avg_fps: float
+    output_pix_fmt: str = "rgb24"
+    effective_batch_size: int = 1
     playlist_file: str = "index.m3u8"
     error: str | None = None
 
@@ -107,8 +117,9 @@ def build_hls_encoder_command(
     color_space: str | None = None,
     color_primaries: str | None = None,
     color_transfer: str | None = None,
+    input_pix_fmt: OutputPixelFormat = "rgb24",
 ) -> list[str]:
-    """Build FFmpeg command ingesting raw RGB24 video on stdin + source audio into HLS fMP4."""
+    """Build FFmpeg command ingesting RGB24/NV12 stdin + source audio into HLS fMP4."""
     resolved_codec, is_nvenc = resolve_encoder_codec(
         codec,
         gpu,
@@ -131,7 +142,7 @@ def build_hls_encoder_command(
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgb24",
+        input_pix_fmt,
         "-s",
         f"{width}x{height}",
         "-r",
@@ -152,7 +163,7 @@ def build_hls_encoder_command(
         # Overlay bitmap subtitles (PGS / DVD VobSub) scaled onto the already-upscaled video.
         post_matrix = (
             f",scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"
-            if matrix is not None
+            if (matrix is not None and input_pix_fmt == "rgb24")
             else ""
         )
         filter_expr = (
@@ -162,7 +173,8 @@ def build_hls_encoder_command(
         cmd.extend(["-filter_complex", filter_expr, "-map", "[vout]"])
     else:
         cmd.extend(["-map", "0:v:0"])
-        if matrix is not None:
+        # When stdin is already limited-range GPU NV12 in the target matrix, skip CPU swscale!
+        if input_pix_fmt == "rgb24" and matrix is not None:
             cmd.extend(
                 ["-vf", f"scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"]
             )
@@ -179,7 +191,8 @@ def build_hls_encoder_command(
         )
         cmd.extend(["-map", f"1:a:{audio_idx}?"])
 
-    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", "yuv420p"])
+    enc_pix_fmt = "nv12" if (input_pix_fmt == "nv12" and is_nvenc) else "yuv420p"
+    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", enc_pix_fmt])
     if color_space:
         cmd.extend(["-colorspace", color_space])
     if color_primaries:
@@ -288,6 +301,7 @@ class HlsSession:
         self._error: str | None = None
         self._start_seconds = request.start_seconds
         self._frames_processed = 0
+        self._frames_reused = 0
         self._avg_fps = 0.0
         self._last_access = time.monotonic()
         self._last_requested_segment_index = -1
@@ -299,6 +313,9 @@ class HlsSession:
         self._backend_name = request.backend
         self._precision = request.precision
         self._tile_size = 0
+        self._is_anime_model = False
+        self._pipe_pix_fmt: OutputPixelFormat = "rgb24"
+        self._effective_batch_size = 1
 
     @property
     def last_access_monotonic(self) -> float:
@@ -355,9 +372,34 @@ class HlsSession:
                 output_height=self._out_h,
                 fps=self._meta.fps,
                 frames_processed=self._frames_processed,
+                frames_reused=self._frames_reused,
                 avg_fps=self._avg_fps,
+                output_pix_fmt=self._pipe_pix_fmt,
+                effective_batch_size=self._effective_batch_size,
                 error=self._error,
             )
+
+    def _resolve_effective_batch_size(self) -> int:
+        if self._backend is None or self._tile_size > 0:
+            return 1
+        backend_max = max(1, self._backend.max_batch_size)
+        if self._request.batch_size > 0:
+            return min(self._request.batch_size, backend_max)
+        if backend_max <= 1:
+            return 1
+
+        # Auto micro-batch sizing bounded by VRAM and source resolution to avoid OOM spikes.
+        pixels = self._meta.width * self._meta.height
+        free_vram = self._gpu.free_vram_mb if self._gpu is not None else 0
+        if free_vram >= 12000 and pixels <= 1280 * 720:
+            auto_batch = 4
+        elif free_vram >= 8000 and pixels <= 1920 * 1080:
+            auto_batch = 2
+        elif free_vram <= 0:
+            auto_batch = min(2, backend_max)
+        else:
+            auto_batch = 1
+        return min(auto_batch, backend_max)
 
     def start(self, ready_timeout: float = 20.0) -> RealtimeSessionInfo:
         """Load the AI backend, launch the streaming pipeline, and wait for lookahead readiness."""
@@ -366,6 +408,8 @@ class HlsSession:
             raise ValueError(f"Unknown model ID: {self._request.model_id}")
         if not self._registry.is_installed(spec.id):
             raise RuntimeError(f"Model '{spec.id}' is not installed.")
+
+        self._is_anime_model = spec.content_type == "animation"
 
         if self._backend is None:
             tile_cfg = (
@@ -460,6 +504,7 @@ class HlsSession:
             self._stage = "launching"
             self._error = None
             self._frames_processed = 0
+            self._frames_reused = 0
             self._avg_fps = 0.0
             self._last_requested_segment_index = -1
             self._pruned_up_to = -1
@@ -480,6 +525,20 @@ class HlsSession:
             self._meta.fps_rational,
             self._request.deinterlace == "ivtc",
         )
+        pipe_pix_fmt: OutputPixelFormat = (
+            "nv12"
+            if (self._backend.supports_nv12_output and self._request.burn_subtitle_index is None)
+            else "rgb24"
+        )
+        eff_batch = self._resolve_effective_batch_size()
+        dedup = FrameDeduplicator(
+            mode=self._request.dedup_mode,
+            is_anime=self._is_anime_model,
+        )
+        with self._lock:
+            self._pipe_pix_fmt = pipe_pix_fmt
+            self._effective_batch_size = eff_batch
+
         enc_cmd = build_hls_encoder_command(
             self.session_dir,
             source_path=self._request.source_path,
@@ -502,11 +561,14 @@ class HlsSession:
             color_space=color_space,
             color_primaries=color_primaries,
             color_transfer=color_transfer,
+            input_pix_fmt=pipe_pix_fmt,
         )
 
-        decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=8)
+        decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(12, eff_batch * 4))
+        encode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(12, eff_batch * 4))
         errors: list[BaseException] = []
         decode_abort = threading.Event()
+        encode_abort = threading.Event()
 
         use_hwaccel = bool(self._gpu is not None and self._gpu.nvdec_supported)
         gpu_idx = self._gpu.index if self._gpu is not None else 0
@@ -544,11 +606,50 @@ class HlsSession:
                 with contextlib.suppress(queue.Full):
                     decode_q.put(None, timeout=0.5)
 
+        enc_proc: subprocess.Popen[bytes] | None = None
+
+        def encode_worker() -> None:
+            try:
+                assert enc_proc is not None and enc_proc.stdin is not None
+                while True:
+                    if (stop_flag.is_set() or encode_abort.is_set()) and encode_q.empty():
+                        break
+                    try:
+                        out_frame = encode_q.get(timeout=0.1)
+                    except queue.Empty:
+                        if stop_flag.is_set() or encode_abort.is_set():
+                            break
+                        continue
+                    if out_frame is None:
+                        break
+                    enc_proc.stdin.write(memoryview(np.ascontiguousarray(out_frame)))
+            except BaseException as exc:
+                if not stop_flag.is_set():
+                    errors.append(exc)
+                    decode_abort.set()
+                    encode_abort.set()
+            finally:
+                if enc_proc is not None and enc_proc.stdin is not None:
+                    with contextlib.suppress(OSError):
+                        enc_proc.stdin.close()
+
+        def put_encode(out_frame: np.ndarray) -> bool:
+            while not stop_flag.is_set() and not encode_abort.is_set():
+                try:
+                    encode_q.put(out_frame, timeout=0.1)
+                    return True
+                except queue.Full:
+                    if errors:
+                        return False
+                    continue
+            return False
+
         dec_thread = threading.Thread(target=decode_worker, daemon=True)
         dec_thread.start()
 
-        enc_proc: subprocess.Popen[bytes] | None = None
+        enc_thread: threading.Thread | None = None
         started = time.perf_counter()
+        last_upscaled: np.ndarray | None = None
         try:
             with self._lock:
                 self._stage = "spawning_encoder"
@@ -559,63 +660,140 @@ class HlsSession:
                 cwd=str(self.session_dir),
             )
             assert enc_proc.stdin is not None
-            while not stop_flag.is_set():
-                while not stop_flag.is_set() and self._should_throttle_lookahead():
+            enc_thread = threading.Thread(
+                target=encode_worker,
+                name=f"aiupscale-rt-enc-{self.session_id[:8]}",
+                daemon=True,
+            )
+            enc_thread.start()
+
+            eof = False
+            while not stop_flag.is_set() and not encode_abort.is_set() and not eof:
+                while (
+                    not stop_flag.is_set()
+                    and not encode_abort.is_set()
+                    and self._should_throttle_lookahead()
+                ):
                     time.sleep(0.2)
-                if stop_flag.is_set():
+                if stop_flag.is_set() or encode_abort.is_set():
                     break
                 with self._lock:
                     if self._frames_processed == 0:
                         self._stage = "waiting_first_decoded_frame"
                 try:
-                    frame = decode_q.get(timeout=0.1)
+                    first_frame = decode_q.get(timeout=0.1)
                 except queue.Empty:
                     if errors:
                         raise errors[0] from None
                     continue
-                if frame is None:
+                if first_frame is None:
                     break
-                if self._frames_processed == 0:
-                    logger.info(
-                        "HLS session %s received first decoded frame (%dx%d); starting %s upscale.",
-                        self.session_id,
-                        frame.shape[1],
-                        frame.shape[0],
-                        self._backend_name,
-                    )
-                    with self._lock:
-                        self._stage = "upscaling_first_frame"
-                t_up = time.perf_counter()
-                upscaled = self._backend.upscale_frame(
-                    frame, target_size=(self._out_w, self._out_h)
-                )
-                if self._frames_processed == 0:
-                    logger.info(
-                        "HLS session %s completed first %s upscale in %.1f ms -> %dx%d.",
-                        self.session_id,
-                        self._backend_name,
-                        (time.perf_counter() - t_up) * 1000.0,
-                        upscaled.shape[1],
-                        upscaled.shape[0],
-                    )
-                    with self._lock:
-                        self._stage = "encoding"
-                resized = (
-                    upscaled
-                    if (upscaled.shape[1] == self._out_w and upscaled.shape[0] == self._out_h)
-                    else resize_frame(upscaled, self._out_w, self._out_h)
-                )
-                enc_proc.stdin.write(memoryview(np.ascontiguousarray(resized)))
-                with self._lock:
-                    self._frames_processed += 1
-                    elapsed = max(time.perf_counter() - started, 1e-6)
-                    self._avg_fps = round(self._frames_processed / elapsed, 2)
-                    if self._state == "starting":
-                        self._state = "streaming"
-                        self._stage = "streaming"
 
-            with contextlib.suppress(OSError):
-                enc_proc.stdin.close()
+                # Flush frame 0 immediately for minimal time-to-first-frame; thereafter
+                # opportunistically coalesce up to eff_batch already-decoded frames.
+                raw_batch: list[np.ndarray] = [first_frame]
+                target_batch = 1 if self._frames_processed == 0 else eff_batch
+                while len(raw_batch) < target_batch:
+                    try:
+                        nxt = decode_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        eof = True
+                        break
+                    raw_batch.append(nxt)
+
+                # Deduplicate near-identical frames BEFORE GPU inference (huge win for anime).
+                slots: list[tuple[bool, int]] = []
+                unique_frames: list[np.ndarray] = []
+                for frame in raw_batch:
+                    if last_upscaled is not None and dedup.is_duplicate(frame):
+                        slots.append((True, -1))
+                    else:
+                        if last_upscaled is None:
+                            # Register frame 0 as the initial dedup reference without skipping it.
+                            dedup.is_duplicate(frame)
+                        slots.append((False, len(unique_frames)))
+                        unique_frames.append(frame)
+
+                upscaled_unique: list[np.ndarray] = []
+                if unique_frames:
+                    is_first = self._frames_processed == 0
+                    if is_first:
+                        logger.info(
+                            "HLS session %s got first decoded frame (%dx%d); starting %s upscale "
+                            "(pix_fmt=%s, batch=%d, dedup=%s).",
+                            self.session_id,
+                            unique_frames[0].shape[1],
+                            unique_frames[0].shape[0],
+                            self._backend_name,
+                            pipe_pix_fmt,
+                            eff_batch,
+                            dedup.effective_mode,
+                        )
+                        with self._lock:
+                            self._stage = "upscaling_first_frame"
+                    t_up = time.perf_counter()
+                    if len(unique_frames) == 1:
+                        upscaled_unique = [
+                            self._backend.upscale_frame(
+                                unique_frames[0],
+                                target_size=(self._out_w, self._out_h),
+                                output_format=pipe_pix_fmt,
+                                color_space=color_space,
+                            )
+                        ]
+                    else:
+                        upscaled_unique = self._backend.upscale_batch(
+                            unique_frames,
+                            target_size=(self._out_w, self._out_h),
+                            output_format=pipe_pix_fmt,
+                            color_space=color_space,
+                        )
+                    if is_first:
+                        logger.info(
+                            "HLS session %s completed first %s upscale in %.1f ms -> %dx%d (%s).",
+                            self.session_id,
+                            self._backend_name,
+                            (time.perf_counter() - t_up) * 1000.0,
+                            self._out_w,
+                            self._out_h,
+                            pipe_pix_fmt,
+                        )
+                        with self._lock:
+                            self._stage = "encoding"
+
+                # Normalize RGB24 dimensions if a backend ignored target_size, and emit in order.
+                for is_dup, uniq_idx in slots:
+                    if is_dup and last_upscaled is not None:
+                        out_frame = last_upscaled
+                    else:
+                        candidate = upscaled_unique[uniq_idx]
+                        if pipe_pix_fmt == "rgb24" and (
+                            candidate.shape[1] != self._out_w or candidate.shape[0] != self._out_h
+                        ):
+                            candidate = resize_frame(candidate, self._out_w, self._out_h)
+                        out_frame = np.ascontiguousarray(candidate)
+                        last_upscaled = out_frame
+
+                    if not put_encode(out_frame):
+                        break
+                    with self._lock:
+                        self._frames_processed += 1
+                        self._frames_reused = dedup.reused_frames
+                        elapsed = max(time.perf_counter() - started, 1e-6)
+                        self._avg_fps = round(self._frames_processed / elapsed, 2)
+                        if self._state == "starting":
+                            self._state = "streaming"
+                            self._stage = "streaming"
+
+                if errors:
+                    raise errors[0]
+
+            with contextlib.suppress(queue.Full):
+                encode_q.put(None, timeout=1.0)
+            if enc_thread is not None:
+                enc_thread.join(timeout=10.0)
 
             if errors:
                 raise errors[0]
@@ -636,6 +814,19 @@ class HlsSession:
                 if not stop_flag.is_set():
                     self._state = "completed"
                     self._stage = "completed"
+                    if self._frames_processed > 0:
+                        reuse_pct = (self._frames_reused / self._frames_processed) * 100.0
+                        logger.info(
+                            "HLS session %s completed %d frames at %.1f fps "
+                            "(%d reused / %.1f%% dedup, pix_fmt=%s, batch=%d).",
+                            self.session_id,
+                            self._frames_processed,
+                            self._avg_fps,
+                            self._frames_reused,
+                            reuse_pct,
+                            pipe_pix_fmt,
+                            eff_batch,
+                        )
         except BaseException as exc:
             if errors or not stop_flag.is_set():
                 logger.exception("HLS session %s failed: %s", self.session_id, exc)
@@ -645,11 +836,16 @@ class HlsSession:
                     self._error = str(exc)
         finally:
             decode_abort.set()
+            encode_abort.set()
             stop_flag.set()
+            with contextlib.suppress(queue.Full):
+                encode_q.put(None, timeout=0.2)
             if enc_proc is not None and enc_proc.poll() is None:
                 enc_proc.kill()
                 with contextlib.suppress(Exception):
                     enc_proc.wait(timeout=3)
+            if enc_thread is not None:
+                enc_thread.join(timeout=5.0)
             dec_thread.join(timeout=5.0)
 
     def _stop_pipeline_only(self) -> None:

@@ -147,6 +147,20 @@ public sealed class ModelRecommender
                 {
                     rank += 15;
                 }
+
+                // For real-time HD+ playback (720p/1080p), prefer native 2x models over 4x models
+                // since 4x models compute 4x as many output pixels only to downscale them back down.
+                if (!item.Spec.Builtin && source.Height >= 720)
+                {
+                    if (item.Spec.Scale <= 2)
+                    {
+                        rank += 15;
+                    }
+                    else if (item.Spec.Scale >= 4)
+                    {
+                        rank -= 10;
+                    }
+                }
             }
             else
             {

@@ -317,3 +317,253 @@ def test_tensorrt_10_backend_queries_actual_scale_uses_nonzero_stream_and_pads_s
     assert interpolate_calls[0][3] is True
 
     backend.unload()
+
+
+def test_tensorrt_10_backend_supports_micro_batching_and_nv12_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify TensorRTBackend runs batched (B=2) inference in one TRT call and emits NV12."""
+    recorded_shapes: list[tuple[int, ...]] = []
+    exec_count = 0
+
+    class FakeTensor:
+        def __init__(self, arr: np.ndarray, dtype: str = "float32") -> None:
+            self._arr = np.ascontiguousarray(arr)
+            self.dtype = dtype
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        def __getitem__(self, sl: Any) -> FakeTensor:
+            return FakeTensor(self._arr[sl], self.dtype)
+
+        def __mul__(self, other: Any) -> FakeTensor:
+            val = other._arr if isinstance(other, FakeTensor) else other
+            return FakeTensor(self._arr * val, self.dtype)
+
+        def __add__(self, other: Any) -> FakeTensor:
+            val = other._arr if isinstance(other, FakeTensor) else other
+            return FakeTensor(self._arr + val, self.dtype)
+
+        def __sub__(self, other: Any) -> FakeTensor:
+            val = other._arr if isinstance(other, FakeTensor) else other
+            return FakeTensor(self._arr - val, self.dtype)
+
+        def permute(self, *dims: int) -> FakeTensor:
+            return FakeTensor(np.transpose(self._arr, dims), self.dtype)
+
+        def unsqueeze(self, axis: int) -> FakeTensor:
+            return FakeTensor(np.expand_dims(self._arr, axis=axis), self.dtype)
+
+        def squeeze(self, axis: int) -> FakeTensor:
+            return FakeTensor(np.squeeze(self._arr, axis=axis), self.dtype)
+
+        def reshape(self, *dims: int) -> FakeTensor:
+            return FakeTensor(self._arr.reshape(dims), self.dtype)
+
+        def mean(self, dim: tuple[int, ...] | int) -> FakeTensor:
+            return FakeTensor(self._arr.mean(axis=dim), self.dtype)
+
+        def contiguous(self) -> FakeTensor:
+            return FakeTensor(np.ascontiguousarray(self._arr), self.dtype)
+
+        def to(self, device: Any = None, dtype: Any = None) -> FakeTensor:
+            dt = dtype or self.dtype
+            np_dt = np.uint8 if dt == "uint8" else np.float32
+            return FakeTensor(self._arr.astype(np_dt), dt)
+
+        def div_(self, val: float) -> FakeTensor:
+            self._arr = self._arr / val
+            return self
+
+        def clamp(self, lo: float, hi: float) -> FakeTensor:
+            return FakeTensor(np.clip(self._arr, lo, hi), self.dtype)
+
+        def clamp_(self, lo: float, hi: float) -> FakeTensor:
+            self._arr = np.clip(self._arr, lo, hi)
+            return self
+
+        def mul_(self, val: float) -> FakeTensor:
+            self._arr = self._arr * val
+            return self
+
+        def round(self) -> FakeTensor:
+            return FakeTensor(np.rint(self._arr), self.dtype)
+
+        def round_(self) -> FakeTensor:
+            self._arr = np.rint(self._arr)
+            return self
+
+        def cpu(self) -> FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+        def data_ptr(self) -> int:
+            return id(self._arr)
+
+    class FakeStream:
+        cuda_stream = 0xCAFEBABE
+
+        def __init__(self, device: Any = None) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            pass
+
+    class FakeStreamCtx:
+        def __init__(self, s: FakeStream) -> None:
+            self._s = s
+
+        def __enter__(self) -> FakeStream:
+            return self._s
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.float16 = "float16"  # type: ignore[attr-defined]
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.int32 = "int32"  # type: ignore[attr-defined]
+    fake_torch.int64 = "int64"  # type: ignore[attr-defined]
+    fake_torch.uint8 = "uint8"  # type: ignore[attr-defined]
+    fake_torch.device = lambda s: s  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: FakeTensor(arr)  # type: ignore[attr-defined]
+    fake_torch.empty = lambda shape, device=None, dtype="float32": FakeTensor(  # type: ignore[attr-defined]
+        np.ones(shape, dtype=np.float32), dtype
+    )
+    fake_torch.stack = lambda tensors, dim=-1: FakeTensor(  # type: ignore[attr-defined]
+        np.stack([t._arr for t in tensors], axis=dim), tensors[0].dtype
+    )
+    fake_torch.cat = lambda tensors, dim=1: FakeTensor(  # type: ignore[attr-defined]
+        np.concatenate([t._arr for t in tensors], axis=dim), tensors[0].dtype
+    )
+    fake_torch.nn = types.SimpleNamespace(  # type: ignore[attr-defined]
+        functional=types.SimpleNamespace(
+            interpolate=lambda t, size, **_kw: FakeTensor(
+                np.ones((t.shape[0], t.shape[1], size[0], size[1]), dtype=np.float32),
+                "float32",
+            )
+        )
+    )
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        set_device=lambda _idx: None,
+        Stream=FakeStream,
+        stream=lambda s: FakeStreamCtx(s),
+        synchronize=lambda _idx=0: None,
+        empty_cache=lambda: None,
+    )
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self._in_shape: tuple[int, ...] = (1, 3, 720, 1280)
+
+        def set_input_shape(self, name: str, shape: tuple[int, ...]) -> bool:
+            self._in_shape = shape
+            recorded_shapes.append(shape)
+            return True
+
+        def get_tensor_shape(self, name: str) -> tuple[int, ...]:
+            b, c, h, w = self._in_shape
+            return (b, c, h * 2, w * 2)
+
+        def set_tensor_address(self, name: str, ptr: int) -> bool:
+            return True
+
+        def execute_async_v3(self, stream_ptr: int) -> bool:
+            nonlocal exec_count
+            exec_count += 1
+            return True
+
+    class FakeEngine:
+        num_io_tensors = 2
+
+        def get_tensor_name(self, idx: int) -> str:
+            return "input" if idx == 0 else "output"
+
+        def get_tensor_mode(self, name: str) -> str:
+            return "INPUT" if name == "input" else "OUTPUT"
+
+        def get_tensor_dtype(self, name: str) -> str:
+            return "DataType.FLOAT"
+
+        def get_tensor_profile_shape(self, name: str, prof: int) -> tuple[tuple[int, ...], ...]:
+            return ((1, 3, 64, 64), (1, 3, 720, 1280), (4, 3, 1080, 1920))
+
+        def create_execution_context(self) -> FakeContext:
+            return FakeContext()
+
+    fake_trt = types.ModuleType("tensorrt")
+    fake_trt.__version__ = "10.16.1.11"  # type: ignore[attr-defined]
+    fake_trt.Logger = type("Logger", (), {"WARNING": 1, "__init__": lambda self, lvl: None})  # type: ignore[attr-defined]
+    fake_trt.TensorIOMode = types.SimpleNamespace(INPUT="INPUT", OUTPUT="OUTPUT")  # type: ignore[attr-defined]
+    fake_trt.Runtime = type(  # type: ignore[attr-defined]
+        "Runtime",
+        (),
+        {
+            "__init__": lambda self, logger: None,
+            "deserialize_cuda_engine": lambda self, data: FakeEngine(),
+        },
+    )
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    weight = tmp_path / "2x_span.pth"
+    weight.write_bytes(b"fake-weights")
+    gpu = GpuCapabilities(
+        index=0,
+        name="NVIDIA GeForce RTX 4070",
+        uuid="GPU-TEST",
+        compute_major=8,
+        compute_minor=9,
+        architecture="ada",
+        required_runtime_tier="modern",
+        tier_compatible=True,
+        total_vram_mb=12288,
+        free_vram_mb=10000,
+        recommended_precision="fp16",
+        supports_fp16_fast=True,
+        supports_bf16=True,
+        supports_hevc_bframes=True,
+    )
+
+    backend = TensorRTBackend(
+        engine_cache=EngineCache(tmp_path / "data"),
+        model_id="2x_animejanai_v2_span",
+        gpu=gpu,
+        precision="fp16",
+    )
+    engine_file = tmp_path / "cached_b4.engine"
+    engine_file.write_bytes(b"fake-engine")
+    monkeypatch.setattr(backend, "ensure_engine", lambda _p, _s: engine_file)
+
+    backend.load_model(weight, scale=2)
+    assert backend.max_batch_size == 4
+    assert backend.supports_nv12_output is True
+
+    frames = [
+        np.full((64, 64, 3), 255, dtype=np.uint8),
+        np.full((64, 64, 3), 255, dtype=np.uint8),
+    ]
+    outputs = backend.upscale_batch(
+        frames,
+        target_size=(120, 90),
+        output_format="nv12",
+        color_space="bt709",
+    )
+    assert len(outputs) == 2
+    assert exec_count == 1  # Single batched TRT invocation for both frames!
+    assert recorded_shapes[-1] == (2, 3, 64, 64)
+    # 90p NV12 has shape (90 * 3 // 2, 120) = (135, 120), pure white -> Y=235, UV=128
+    for nv12 in outputs:
+        assert nv12.shape == (135, 120)
+        assert nv12.dtype == np.uint8
+        assert np.all(nv12[:90, :] == 235)
+        assert np.all(nv12[90:, :] == 128)
+
+    backend.unload()

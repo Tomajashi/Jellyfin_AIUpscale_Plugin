@@ -202,4 +202,57 @@ public class ModelRecommenderTests
         Assert.Equal("4x_animesharp", rec.RecommendedModelId);
         Assert.Contains("configured admin default", rec.Explanation);
     }
+
+    [Fact]
+    public void Recommend_RealtimeHdPrefersNative2xOver4xModelWhenUnbenchmarked()
+    {
+        var cls = new ContentClassificationResult
+        {
+            ContentClass = ContentClass.Animation,
+            Score = 60,
+            Reasons = ["genre Anime (+60)"]
+        };
+
+        List<WorkerModelStatus> catalog =
+        [
+            new()
+            {
+                Installed = true,
+                EngineReady = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "2x_realesr_animevideo_v3",
+                    Name = "RealESR-AnimeVideo v3 (4x Compact)",
+                    Scale = 4,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["compressed", "noisy"]
+                }
+            },
+            new()
+            {
+                Installed = true,
+                EngineReady = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "2x_animejanai_v2_span",
+                    Name = "2x ModernSpanimation V1 (SPAN)",
+                    Scale = 2,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["compressed", "clean"]
+                }
+            }
+        ];
+
+        ModelRecommendationResult rec = _recommender.Recommend(
+            cls,
+            new SourceVideoMetrics { Width = 1280, Height = 720, Fps = 24.0, BitrateBps = 1_000_000 },
+            UpscaleMode.Realtime,
+            catalog,
+            [],
+            new PluginConfiguration());
+
+        Assert.Equal("2x_animejanai_v2_span", rec.RecommendedModelId);
+    }
 }
