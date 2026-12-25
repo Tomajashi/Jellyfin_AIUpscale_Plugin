@@ -249,6 +249,7 @@ def test_jobs_rest_api_and_websocket_events(tmp_path: Path) -> None:
         data_dir=tmp_path / "data",
         cache_dir=tmp_path / "cache",
         allowed_media_roots=[tmp_path],
+        min_free_gb=0.0,
         runtime_tier="cpu-dev",
     )
     app = create_app(settings)
@@ -380,3 +381,112 @@ def test_batch_api_rejects_job_id_traversal_disallowed_paths_and_invalid_codec_p
         },
     )
     assert resp_bad_preset.status_code == 422
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for disk circuit breaker test",
+)
+def test_disk_space_circuit_breaker_pauses_job_and_emits_event(tmp_path: Path) -> None:
+    from aiupscale_worker.batch.job_runner import EventBus
+
+    src = tmp_path / "clip.mkv"
+    out = tmp_path / "clip_up.mkv"
+    _generate_av_sample(src, duration=2, fps=24)
+
+    events: list[dict] = []
+
+    class CaptureBus(EventBus):
+        def publish(self, event: dict) -> None:
+            events.append(event)
+            super().publish(event)
+
+    mgr = BatchJobManager(
+        cache_dir=tmp_path / "cache",
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        runtime_tier="cpu-dev",
+        min_free_gb=999999.0,  # Guaranteed to trip circuit breaker
+        event_bus=CaptureBus(),
+    )
+    mgr.submit_job(
+        job_id="disk-guard-job",
+        source_path=str(src),
+        output_path=str(out),
+        settings=JobSettings(model_id="lanczos_2x", backend="lanczos", target_height=360),
+        auto_start=False,
+    )
+    paused = mgr.run_job_sync("disk-guard-job")
+    assert paused.state == "paused"
+    assert paused.error is not None and "low disk space" in paused.error.lower()
+    assert any(e.get("event") == "disk_space_low" for e in events)
+    assert not out.exists()
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for replace-original integration test",
+)
+def test_replace_original_verifies_parity_archives_to_trash_and_prunes_expired(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from aiupscale_worker.batch.finalize import prune_trash_folder
+
+    src = tmp_path / "show_s01e01.mkv"
+    staged = tmp_path / "show_s01e01 - AI 360p.mkv"
+    _generate_av_sample(src, duration=2, fps=24)
+    src_frames = count_video_frames(src)
+
+    mgr = BatchJobManager(
+        cache_dir=tmp_path / "cache",
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        runtime_tier="cpu-dev",
+        min_free_gb=0.0,
+    )
+    mgr.submit_job(
+        job_id="replace-orig-job",
+        source_path=str(src),
+        output_path=str(staged),
+        settings=JobSettings(
+            model_id="lanczos_2x",
+            backend="lanczos",
+            target_height=360,
+            codec="libx264",
+            chunk_seconds=1,
+            replace_original=True,
+            trash_folder_name=".aiupscale-trash",
+            trash_retention_days=7,
+        ),
+        auto_start=False,
+    )
+    done = mgr.run_job_sync("replace-orig-job")
+    assert done.state == "completed"
+
+    # Original path is now the verified 640x360 upscaled file with identical frame count & audio
+    assert src.is_file()
+    replaced_meta = probe_video(src)
+    assert replaced_meta.width == 640
+    assert replaced_meta.height == 360
+    assert len(replaced_meta.audio_codecs) == 1
+    assert count_video_frames(src) == src_frames
+
+    # Original 320x180 file was safely archived into .aiupscale-trash/ with metadata sidecar
+    trash_dir = tmp_path / ".aiupscale-trash"
+    assert trash_dir.is_dir()
+    sidecars = list(trash_dir.glob("*.trash.json"))
+    assert len(sidecars) == 1
+    archived_meta_json = json.loads(sidecars[0].read_text(encoding="utf-8"))
+    archived_file = trash_dir / archived_meta_json["trashed_file"]
+    assert archived_file.is_file()
+    assert probe_video(archived_file).height == 180
+
+    # Backdate trashed_at_utc past retention_days and verify prune_trash_folder removes both
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    archived_meta_json["trashed_at_utc"] = old_ts
+    sidecars[0].write_text(json.dumps(archived_meta_json), encoding="utf-8")
+    assert prune_trash_folder(trash_dir, retention_days=7) == 1
+    assert not archived_file.exists()
+    assert not sidecars[0].exists()

@@ -11,7 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from aiupscale_worker.pipeline.encoder import AllowedCodec, AllowedPreset
+from aiupscale_worker.pipeline.decoder import DeinterlaceMode
+from aiupscale_worker.pipeline.encoder import AllowedCodec, AllowedPreset, BitDepthMode
 
 JobState = Literal[
     "queued",
@@ -55,6 +56,11 @@ class JobSettings(BaseModel):
     chunk_seconds: int = Field(default=45, ge=1, le=600)
     allow_cpu_fallback: bool = True
     gpu_index: int = Field(default=0, ge=0)
+    deinterlace: DeinterlaceMode = "auto"
+    bit_depth: BitDepthMode = "auto"
+    replace_original: bool = False
+    trash_folder_name: str = ".aiupscale-trash"
+    trash_retention_days: int = Field(default=7, ge=1, le=365)
 
 
 class ChunkSpec(BaseModel):

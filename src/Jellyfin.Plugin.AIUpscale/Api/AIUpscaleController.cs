@@ -45,6 +45,7 @@ public class AIUpscaleController : ControllerBase
     private readonly ISubtitleEncoder _subtitleEncoder;
     private readonly IServerApplicationHost _appHost;
     private readonly ILogger<AIUpscaleController> _logger;
+    private readonly WorkerPoolRouter? _poolRouter;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AIUpscaleController"/> class.
@@ -61,7 +62,8 @@ public class AIUpscaleController : ControllerBase
         ISessionManager jellyfinSessions,
         ISubtitleEncoder subtitleEncoder,
         IServerApplicationHost appHost,
-        ILogger<AIUpscaleController> logger)
+        ILogger<AIUpscaleController> logger,
+        WorkerPoolRouter? poolRouter = null)
     {
         _worker = worker;
         _jobManager = jobManager;
@@ -75,6 +77,7 @@ public class AIUpscaleController : ControllerBase
         _subtitleEncoder = subtitleEncoder;
         _appHost = appHost;
         _logger = logger;
+        _poolRouter = poolRouter;
     }
 
     /// <summary>
@@ -103,6 +106,9 @@ public class AIUpscaleController : ControllerBase
             status.WorkerVersion = health.Version;
             status.WorkerTier = health.RuntimeTier;
             status.TensorRtVersion = health.TensorRtVersion;
+            status.MinFreeGb = health.MinFreeGb ?? 0.0;
+            status.CacheFreeGb = health.CacheFreeGb;
+            status.DiskSpaceLow = status.MinFreeGb > 0 && health.CacheFreeGb.HasValue && health.CacheFreeGb.Value < status.MinFreeGb;
         }
         catch (Exception ex)
         {
@@ -111,6 +117,120 @@ public class AIUpscaleController : ControllerBase
         }
 
         return Ok(status);
+    }
+
+    /// <summary>
+    /// Returns live health and latency status for all configured GPU worker nodes in the pool (Admin only).
+    /// </summary>
+    [HttpGet("Workers")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<WorkerPoolNodeStatus>>> GetWorkerPoolStatus(CancellationToken cancellationToken)
+    {
+        if (_poolRouter is not null)
+        {
+            return Ok(await _poolRouter.GetPoolStatusAsync(forceRefresh: false, cancellationToken).ConfigureAwait(false));
+        }
+
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            WorkerHealthResponse health = await _worker.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+            sw.Stop();
+            return Ok(new List<WorkerPoolNodeStatus>
+            {
+                new()
+                {
+                    Name = "Primary Worker",
+                    Url = config.WorkerUrl,
+                    Online = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase),
+                    LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                    AllowRealtime = true,
+                    AllowBatch = true,
+                    Priority = 0,
+                    RuntimeTier = health.RuntimeTier,
+                    CacheFreeGb = health.CacheFreeGb
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return Ok(new List<WorkerPoolNodeStatus>
+            {
+                new()
+                {
+                    Name = "Primary Worker",
+                    Url = config.WorkerUrl,
+                    Online = false,
+                    LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                    AllowRealtime = true,
+                    AllowBatch = true,
+                    Priority = 0,
+                    Error = ex.Message
+                }
+            });
+        }
+    }
+
+    /// <summary>
+    /// Generates an interactive Before/After frame preview pair (original vs upscaled) for a library item.
+    /// </summary>
+    [HttpPost("Preview")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status502BadGateway)]
+    public async Task<ActionResult<WorkerPreviewResult>> PreviewFrame(
+        [FromBody] PreviewFrameRequest request,
+        CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        BaseItem? item = _libraryManager.GetItemById(request.ItemId);
+        if (item is null || string.IsNullOrWhiteSpace(item.Path) || !IsItemVisibleToCaller(item, userId, isAdmin))
+        {
+            return NotFound(new { error = $"Library item {request.ItemId} not found or has no media path." });
+        }
+
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        string modelId = request.ModelId ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(modelId) ||
+            string.Equals(modelId, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            ModelRecommendationResult rec = await RecommendForItemAsync(
+                item,
+                UpscaleMode.PreUpscale,
+                allowVisualCheck: false,
+                cancellationToken).ConfigureAwait(false);
+            modelId = rec.RecommendedModelId;
+        }
+
+        int targetHeight = request.TargetHeight is > 0 ? request.TargetHeight.Value : config.DefaultTargetHeight;
+        int gpuIndex = config.GpuIndices.Length > 0 ? config.GpuIndices[0] : 0;
+
+        try
+        {
+            WorkerPreviewResult result = await _worker.PreviewFrameAsync(
+                new WorkerPreviewRequest
+                {
+                    SourcePath = item.Path,
+                    ModelId = modelId,
+                    TimestampSeconds = Math.Max(0.0, request.TimestampSeconds ?? 30.0),
+                    TargetHeight = targetHeight,
+                    TargetWidth = request.TargetWidth,
+                    Precision = string.IsNullOrWhiteSpace(request.Precision) ? config.Precision : request.Precision.Trim(),
+                    Deinterlace = string.IsNullOrWhiteSpace(request.Deinterlace) ? config.DeinterlaceMode : request.Deinterlace.Trim(),
+                    GpuIndex = gpuIndex,
+                    ImageFormat = string.IsNullOrWhiteSpace(request.Format) ? "png" : request.Format.Trim().ToLowerInvariant()
+                },
+                cancellationToken).ConfigureAwait(false);
+            return Ok(result);
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
     }
 
     /// <summary>
@@ -657,7 +777,10 @@ public class AIUpscaleController : ControllerBase
                 TargetHeight = targetHeight,
                 Codec = request.Codec,
                 Cq = request.Cq,
-                OutputMode = request.OutputMode
+                OutputMode = request.OutputMode,
+                Deinterlace = request.Deinterlace,
+                BitDepth = request.BitDepth,
+                BypassScheduleWindow = request.BypassScheduleWindow ?? true
             };
 
             UpscaleJob job = _jobManager.EnqueueJob(item.Id, displayName, item.Path, userId, jobReq);
@@ -1027,6 +1150,7 @@ public class AIUpscaleController : ControllerBase
                     ModelId = request.ModelId,
                     Codec = request.Codec,
                     Precision = request.Precision,
+                    Deinterlace = request.Deinterlace,
                     MediaSourceId = realMediaSourceId ?? item.Id.ToString("N"),
                     AudioStreamOrdinal = audioOrdinal,
                     SubtitleStreamIndex = activeSubIndex,
@@ -1522,6 +1646,10 @@ public class AIUpscaleController : ControllerBase
         Preset = job.Preset,
         ChunkSeconds = job.ChunkSeconds,
         GpuIndex = job.GpuIndex,
+        Deinterlace = job.Deinterlace,
+        BitDepth = job.BitDepth,
+        ReplaceOriginal = job.ReplaceOriginal,
+        BypassScheduleWindow = job.BypassScheduleWindow,
         State = job.State,
         ProgressPercent = job.ProgressPercent,
         CompletedChunks = job.CompletedChunks,
@@ -1630,6 +1758,34 @@ public sealed class PluginStatusDto
     public string? TensorRtVersion { get; set; }
 
     public string? WorkerError { get; set; }
+
+    public double MinFreeGb { get; set; }
+
+    public double? CacheFreeGb { get; set; }
+
+    public bool DiskSpaceLow { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Preview</c> interactive before/after frame comparison.
+/// </summary>
+public sealed class PreviewFrameRequest
+{
+    public Guid ItemId { get; set; }
+
+    public string? ModelId { get; set; }
+
+    public double? TimestampSeconds { get; set; }
+
+    public int? TargetHeight { get; set; }
+
+    public int? TargetWidth { get; set; }
+
+    public string? Precision { get; set; }
+
+    public string? Deinterlace { get; set; }
+
+    public string? Format { get; set; }
 }
 
 /// <summary>
@@ -1702,6 +1858,8 @@ public sealed class SwitchRealtimePlaybackRequest
     public string? Codec { get; set; }
 
     public string? Precision { get; set; }
+
+    public string? Deinterlace { get; set; }
 }
 
 /// <summary>
@@ -1736,6 +1894,8 @@ public sealed class SwitchPlaybackResultDto
     public string? Codec { get; set; }
 
     public string? Precision { get; set; }
+
+    public string? Deinterlace { get; set; }
 }
 
 /// <summary>

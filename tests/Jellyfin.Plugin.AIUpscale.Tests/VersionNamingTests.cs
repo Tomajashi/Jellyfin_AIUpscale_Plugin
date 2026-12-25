@@ -55,4 +55,20 @@ public class VersionNamingTests
 
         Assert.NotEqual(Path.GetFullPath(source), Path.GetFullPath(output));
     }
+
+    [Fact]
+    public void ReplaceOriginalWithTrash_ProducesDistinctSiblingStagingPath()
+    {
+        var config = new PluginConfiguration
+        {
+            OutputMode = OutputMode.ReplaceOriginalWithTrash,
+            NamingTemplate = "{name} - AI {height}p"
+        };
+
+        string source = Path.Combine("media", "movies", "Classic (1995)", "Classic (1995).mkv");
+        string staged = OutputPathResolver.Resolve(source, config, targetHeight: 1080);
+
+        Assert.Equal(Path.GetDirectoryName(source), Path.GetDirectoryName(staged));
+        Assert.NotEqual(Path.GetFullPath(source), Path.GetFullPath(staged));
+    }
 }

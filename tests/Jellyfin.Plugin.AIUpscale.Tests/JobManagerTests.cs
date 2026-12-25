@@ -243,6 +243,63 @@ public class JobManagerTests : IDisposable
         Assert.Equal(job2.Id, worker.SubmittedRequests[1].JobId);
     }
 
+    [Fact]
+    public async Task BatchScheduleWindow_DefersScheduledJobsOutsideWindowWhileAllowingManualRunNow()
+    {
+        string dbPath = Path.Combine(_tempDir, "schedule.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration
+        {
+            MaxConcurrentJobs = 4,
+            BatchScheduleWindow = new BatchScheduleWindow
+            {
+                Enabled = true,
+                StartHour = 23,
+                EndHour = 6
+            }
+        };
+
+        // Daytime (14:00) is outside overnight 23:00..06:00 window
+        DateTime fakeLocalNow = new(2026, 6, 1, 14, 0, 0);
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance,
+            localNowProvider: () => fakeLocalNow);
+
+        UpscaleJob scheduledJob = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Watch Rule Episode",
+            "/media/watch_ep.mkv",
+            Guid.Empty,
+            new EnqueueJobRequest { TargetHeight = 1080, BypassScheduleWindow = false });
+
+        UpscaleJob manualJob = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Manual Run Now Movie",
+            "/media/manual_movie.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest { TargetHeight = 1080, BypassScheduleWindow = true });
+
+        await manager.ReconcileAndDispatchAsync();
+
+        // Only the manual "Run Now" job runs during daytime; scheduled watch-rule job stays queued
+        Assert.Single(worker.SubmittedRequests);
+        Assert.Equal(manualJob.Id, worker.SubmittedRequests[0].JobId);
+        Assert.Equal(UpscaleJobState.Queued, manager.GetJob(scheduledJob.Id)!.State);
+
+        // Once server clock enters overnight window (02:00), scheduled job dispatches
+        fakeLocalNow = new DateTime(2026, 6, 2, 2, 0, 0);
+        await manager.ReconcileAndDispatchAsync();
+
+        Assert.Equal(2, worker.SubmittedRequests.Count);
+        Assert.Equal(scheduledJob.Id, worker.SubmittedRequests[1].JobId);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(scheduledJob.Id)!.State);
+    }
+
     public void Dispose()
     {
         try

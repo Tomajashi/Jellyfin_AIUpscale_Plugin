@@ -54,6 +54,14 @@ public sealed class UpscaleJob
 
     public int GpuIndex { get; set; }
 
+    public string Deinterlace { get; set; } = "auto";
+
+    public string BitDepth { get; set; } = "auto";
+
+    public bool ReplaceOriginal { get; set; }
+
+    public bool BypassScheduleWindow { get; set; } = true;
+
     public UpscaleJobState State { get; set; } = UpscaleJobState.Queued;
 
     public double ProgressPercent { get; set; }

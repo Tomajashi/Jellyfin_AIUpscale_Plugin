@@ -112,6 +112,20 @@ public class AIUpscaleControllerSecurityTests : IDisposable
                 Content = "#EXTM3U\n"u8.ToArray(),
                 ContentType = "application/vnd.apple.mpegurl"
             });
+
+        public Task<WorkerPreviewResult> PreviewFrameAsync(WorkerPreviewRequest request, CancellationToken ct = default)
+            => Task.FromResult(new WorkerPreviewResult
+            {
+                ModelId = request.ModelId,
+                SourceWidth = 1280,
+                SourceHeight = 720,
+                OutputWidth = 1920,
+                OutputHeight = request.TargetHeight,
+                MimeType = "image/png",
+                OriginalBase64 = "iVBORw0KGgo=",
+                UpscaledBase64 = "iVBORw0KGgo=",
+                InferenceMs = 12.5
+            });
     }
 
     private class SimpleDispatchProxy : DispatchProxy
@@ -428,6 +442,43 @@ public class AIUpscaleControllerSecurityTests : IDisposable
         SetUser(controller, admin.Id, isAdmin: true);
         Assert.IsType<FileStreamResult>(await controller.ProxyRealtimeStream(stored.SessionId, "index.m3u8", st: null));
         Assert.IsType<OkObjectResult>(await controller.StopRealtimeSession(stored.SessionId, CancellationToken.None));
+    }
+
+    [Fact]
+    public void WorkersPoolEndpoint_RequiresElevationPolicy()
+    {
+        MethodInfo? method = typeof(AIUpscaleController).GetMethod(nameof(AIUpscaleController.GetWorkerPoolStatus));
+        Assert.NotNull(method);
+        AuthorizeAttribute? auth = method!.GetCustomAttribute<AuthorizeAttribute>();
+        Assert.NotNull(auth);
+        Assert.Equal("RequiresElevation", auth!.Policy);
+    }
+
+    [Fact]
+    public async Task PreviewEndpoint_EnforcesItemVisibilityAndReturnsPreviewForAllowedUser()
+    {
+        User adult = CreateTestUser("adult");
+        User child = CreateTestUser("child");
+        Guid movieId = Guid.NewGuid();
+        var restricted = new TestMovie(movieId, "Restricted Preview", "/media/adult/movie.mkv", adult.Id);
+
+        var (controller, _, _, _) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = restricted },
+            new Dictionary<Guid, User> { [adult.Id] = adult, [child.Id] = child });
+
+        SetUser(controller, child.Id, isAdmin: false);
+        ActionResult<WorkerPreviewResult> denied = await controller.PreviewFrame(
+            new PreviewFrameRequest { ItemId = movieId, ModelId = "lanczos_2x", TargetHeight = 1080 },
+            CancellationToken.None);
+        Assert.IsType<NotFoundObjectResult>(denied.Result);
+
+        SetUser(controller, adult.Id, isAdmin: false);
+        ActionResult<WorkerPreviewResult> allowed = await controller.PreviewFrame(
+            new PreviewFrameRequest { ItemId = movieId, ModelId = "lanczos_2x", TargetHeight = 1080 },
+            CancellationToken.None);
+        WorkerPreviewResult dto = Assert.IsType<WorkerPreviewResult>(Assert.IsType<OkObjectResult>(allowed.Result).Value);
+        Assert.Equal("lanczos_2x", dto.ModelId);
+        Assert.Equal(1080, dto.OutputHeight);
     }
 
     public void Dispose()

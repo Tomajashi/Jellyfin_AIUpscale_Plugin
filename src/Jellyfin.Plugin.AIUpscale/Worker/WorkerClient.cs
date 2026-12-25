@@ -18,6 +18,7 @@ public sealed class WorkerClient : IWorkerClient
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly Func<PluginConfiguration> _configProvider;
+    private readonly WorkerPoolRouter? _poolRouter;
     private readonly ILogger<WorkerClient> _logger;
 
     /// <summary>
@@ -25,18 +26,25 @@ public sealed class WorkerClient : IWorkerClient
     /// </summary>
     public WorkerClient(
         IHttpClientFactory httpClientFactory,
+        WorkerPoolRouter poolRouter,
         ILogger<WorkerClient> logger)
-        : this(httpClientFactory, () => Plugin.Instance?.Configuration ?? new PluginConfiguration(), logger)
+        : this(
+            httpClientFactory,
+            () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
+            logger,
+            poolRouter)
     {
     }
 
     internal WorkerClient(
         IHttpClientFactory httpClientFactory,
         Func<PluginConfiguration> configProvider,
-        ILogger<WorkerClient> logger)
+        ILogger<WorkerClient> logger,
+        WorkerPoolRouter? poolRouter = null)
     {
         _httpClientFactory = httpClientFactory;
         _configProvider = configProvider;
+        _poolRouter = poolRouter;
         _logger = logger;
     }
 
@@ -48,18 +56,27 @@ public sealed class WorkerClient : IWorkerClient
         return client;
     }
 
-    private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath, object? jsonBody = null)
+    private HttpRequestMessage CreateRequest(
+        HttpMethod method,
+        string relativePath,
+        object? jsonBody = null,
+        WorkerNodeConfig? targetNode = null)
     {
         PluginConfiguration config = _configProvider();
-        string baseUrl = string.IsNullOrWhiteSpace(config.WorkerUrl)
-            ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
-            : config.WorkerUrl.TrimEnd('/');
+        string baseUrl = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.Url)
+            ? targetNode.Url.TrimEnd('/')
+            : (string.IsNullOrWhiteSpace(config.WorkerUrl)
+                ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
+                : config.WorkerUrl.TrimEnd('/'));
+        string apiKey = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.ApiKey)
+            ? targetNode.ApiKey
+            : config.WorkerApiKey;
 
         Uri uri = new(new Uri(baseUrl + "/"), relativePath.TrimStart('/'));
         var req = new HttpRequestMessage(method, uri);
-        if (!string.IsNullOrWhiteSpace(config.WorkerApiKey))
+        if (!string.IsNullOrWhiteSpace(apiKey))
         {
-            req.Headers.Add("X-API-Key", config.WorkerApiKey);
+            req.Headers.Add("X-API-Key", apiKey);
         }
 
         if (jsonBody is not null)
@@ -75,10 +92,11 @@ public sealed class WorkerClient : IWorkerClient
         string relativePath,
         object? body = null,
         TimeSpan? timeout = null,
+        WorkerNodeConfig? targetNode = null,
         CancellationToken cancellationToken = default)
     {
         using HttpClient client = CreateClient(timeout);
-        using HttpRequestMessage request = CreateRequest(method, relativePath, body);
+        using HttpRequestMessage request = CreateRequest(method, relativePath, body, targetNode);
         using HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessWithDetailAsync(response, cancellationToken).ConfigureAwait(false);
 
@@ -205,14 +223,20 @@ public sealed class WorkerClient : IWorkerClient
     }
 
     /// <inheritdoc />
-    public Task<WorkerJobManifest> SubmitBatchJobAsync(
+    public async Task<WorkerJobManifest> SubmitBatchJobAsync(
         WorkerCreateJobRequest request,
         CancellationToken cancellationToken = default)
-        => SendAndReadJsonAsync<WorkerJobManifest>(
+    {
+        WorkerNodeConfig? node = _poolRouter is not null
+            ? await _poolRouter.SelectBatchWorkerAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+        return await SendAndReadJsonAsync<WorkerJobManifest>(
             HttpMethod.Post,
             "jobs",
             request,
-            cancellationToken: cancellationToken);
+            targetNode: node,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
 
     /// <inheritdoc />
     public async Task<List<WorkerJobManifest>> GetBatchJobsAsync(CancellationToken cancellationToken = default)
@@ -307,15 +331,21 @@ public sealed class WorkerClient : IWorkerClient
             cancellationToken: cancellationToken);
 
     /// <inheritdoc />
-    public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
+    public async Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
         WorkerStartSessionRequest request,
         CancellationToken cancellationToken = default)
-        => SendAndReadJsonAsync<WorkerRealtimeSessionInfo>(
+    {
+        WorkerNodeConfig? node = _poolRouter is not null
+            ? await _poolRouter.SelectRealtimeWorkerAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+        return await SendAndReadJsonAsync<WorkerRealtimeSessionInfo>(
             HttpMethod.Post,
             "sessions",
             request,
             timeout: TimeSpan.FromSeconds(120),
-            cancellationToken: cancellationToken);
+            targetNode: node,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
 
     /// <inheritdoc />
     public async Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(
@@ -423,5 +453,22 @@ public sealed class WorkerClient : IWorkerClient
             client.Dispose();
             throw;
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<WorkerPreviewResult> PreviewFrameAsync(
+        WorkerPreviewRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerNodeConfig? node = _poolRouter is not null
+            ? await _poolRouter.SelectRealtimeWorkerAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+        return await SendAndReadJsonAsync<WorkerPreviewResult>(
+            HttpMethod.Post,
+            "preview",
+            request,
+            timeout: TimeSpan.FromSeconds(60),
+            targetNode: node,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 }

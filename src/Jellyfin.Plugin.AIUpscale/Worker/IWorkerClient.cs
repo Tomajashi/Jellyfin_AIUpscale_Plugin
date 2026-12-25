@@ -91,4 +91,13 @@ public interface IWorkerClient
             ? null
             : new WorkerStreamResponse(new MemoryStream(asset.Content, writable: false), asset.ContentType, asset.Content.Length);
     }
+
+    Task<WorkerPreviewResult> PreviewFrameAsync(
+        WorkerPreviewRequest request,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(new WorkerPreviewResult
+        {
+            ModelId = request.ModelId,
+            OutputHeight = request.TargetHeight
+        });
 }

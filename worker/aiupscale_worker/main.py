@@ -46,6 +46,11 @@ from aiupscale_worker.models.downloader import ChecksumMismatchError, download_m
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.frame_pipeline import run_video_pipeline
+from aiupscale_worker.pipeline.preview import (
+    PreviewRequest,
+    PreviewResult,
+    generate_frame_preview,
+)
 from aiupscale_worker.realtime.hls_session import RealtimeSessionInfo, RealtimeSessionRequest
 from aiupscale_worker.realtime.session_manager import (
     RealtimeSessionManager,
@@ -121,6 +126,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         ffprobe_path=resolved.ffprobe_path,
         event_bus=event_bus,
         gpu_scheduler=gpu_scheduler,
+        min_free_gb=resolved.min_free_gb,
     )
     session_manager = RealtimeSessionManager(
         cache_dir=resolved.cache_dir,
@@ -177,6 +183,13 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        cache_free_gb: float | None = None
+        with contextlib.suppress(OSError):
+            probe = resolved.cache_dir
+            while not probe.exists() and probe.parent != probe:
+                probe = probe.parent
+            if probe.exists():
+                cache_free_gb = round(shutil.disk_usage(probe).free / (1024**3), 2)
         return {
             "status": "ok",
             "version": __version__,
@@ -186,6 +199,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             "tensorrt_version": get_tensorrt_version(),
             "ffmpeg_available": shutil.which(resolved.ffmpeg_path) is not None,
             "ffprobe_available": shutil.which(resolved.ffprobe_path) is not None,
+            "min_free_gb": resolved.min_free_gb,
+            "cache_free_gb": cache_free_gb,
         }
 
     @app.get("/gpu", dependencies=[Depends(verify_api_key)])
@@ -490,6 +505,37 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(
                 status_code=500, detail=f"Visual classification failed: {exc}"
+            ) from exc
+
+    @app.post("/preview", dependencies=[Depends(verify_api_key)])
+    def preview_frame(req: PreviewRequest) -> PreviewResult:
+        try:
+            validate_media_path(req.source_path, resolved.allowed_media_roots)
+            gpus = detect_gpus(
+                runtime_tier=resolved.runtime_tier,
+                ffmpeg_path=resolved.ffmpeg_path,
+                probe_encoders=False,
+            )
+            gpu = _select_gpu(gpus, req.gpu_index)
+            return generate_frame_preview(
+                req,
+                registry=registry,
+                engine_cache=engine_cache,
+                gpu=gpu,
+                ffmpeg_path=resolved.ffmpeg_path,
+                ffprobe_path=resolved.ffprobe_path,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"Frame preview generation failed: {exc}"
             ) from exc
 
     @app.post("/sessions", dependencies=[Depends(verify_api_key)], status_code=201)

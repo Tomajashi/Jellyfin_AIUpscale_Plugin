@@ -211,13 +211,14 @@
 
 .aiu-modal {
   width: 100%;
-  max-width: 540px;
+  max-width: 640px;
+  max-height: 92vh;
+  overflow-y: auto;
   background: #141824;
   color: #f1f5f9;
   border: 1px solid rgba(148, 163, 184, 0.25);
   border-radius: 12px;
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-  overflow: hidden;
   font-family: inherit;
 }
 
@@ -389,4 +390,89 @@
   height: 100%;
   background: linear-gradient(90deg, #00a4dc, #4caf50);
   transition: width 250ms ease;
+}
+
+/* Interactive Before/After Frame Preview Wipe Comparator */
+.aiu-preview-panel {
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 8px;
+  background: rgba(11, 15, 25, 0.85);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aiu-preview-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aiu-wipe-stage {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
+  user-select: none;
+}
+
+.aiu-wipe-img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.aiu-wipe-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  clip-path: inset(0 0 0 50%);
+}
+
+.aiu-wipe-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background: #00a4dc;
+  box-shadow: 0 0 8px rgba(0, 164, 220, 0.9);
+  pointer-events: none;
+}
+
+.aiu-wipe-badge {
+  position: absolute;
+  top: 8px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(0, 0, 0, 0.72);
+  color: #f8fafc;
+  pointer-events: none;
+}
+
+.aiu-wipe-badge.is-left {
+  left: 8px;
+}
+
+.aiu-wipe-badge.is-right {
+  right: 8px;
+  background: rgba(0, 164, 220, 0.82);
+}
+
+.aiu-wipe-slider {
+  width: 100%;
+  accent-color: #00a4dc;
+  cursor: ew-resize;
+}
+
+.aiu-preview-meta {
+  font-size: 11.5px;
+  color: #94a3b8;
 }

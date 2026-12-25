@@ -124,4 +124,59 @@ public class WorkerClientTests
     {
         Assert.Equal(expectedWsUri, WorkerEventListener.BuildEventsWebSocketUri(workerUrl).ToString());
     }
+
+    [Fact]
+    public async Task WorkerPoolRouter_RoutesRealtimeToOnlineNodeAndLoadBalancesBatch()
+    {
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            if (host == "offline-node")
+            {
+                throw new HttpRequestException("Connection refused");
+            }
+
+            if (req.RequestUri.AbsolutePath == "/health")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"status":"ok","version":"1.0.0","runtime_tier":"modern","port":7865,"cache_free_gb":120.5}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            Workers =
+            [
+                new WorkerNodeConfig { Name = "Offline", Url = "http://offline-node:7865", Priority = 0, AllowRealtime = true, AllowBatch = true },
+                new WorkerNodeConfig { Name = "RealtimeBox", Url = "http://rt-node:7865", Priority = 1, AllowRealtime = true, AllowBatch = false },
+                new WorkerNodeConfig { Name = "BatchA", Url = "http://batch-a:7865", Priority = 1, AllowRealtime = false, AllowBatch = true },
+                new WorkerNodeConfig { Name = "BatchB", Url = "http://batch-b:7865", Priority = 2, AllowRealtime = false, AllowBatch = true }
+            ]
+        };
+
+        var router = new WorkerPoolRouter(
+            new HandlerClientFactory(handler),
+            () => config,
+            NullLogger<WorkerPoolRouter>.Instance);
+
+        List<WorkerPoolNodeStatus> statuses = await router.GetPoolStatusAsync();
+        Assert.Equal(4, statuses.Count);
+        Assert.False(statuses.Single(s => s.Name == "Offline").Online);
+        Assert.True(statuses.Single(s => s.Name == "RealtimeBox").Online);
+
+        WorkerNodeConfig rtSelected = await router.SelectRealtimeWorkerAsync();
+        Assert.Equal("RealtimeBox", rtSelected.Name);
+
+        WorkerNodeConfig batch1 = await router.SelectBatchWorkerAsync();
+        WorkerNodeConfig batch2 = await router.SelectBatchWorkerAsync();
+        Assert.Equal("BatchA", batch1.Name);
+        Assert.Equal("BatchB", batch2.Name);
+    }
 }

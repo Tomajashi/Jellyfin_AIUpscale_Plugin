@@ -71,6 +71,10 @@ public sealed class JobStore
                 preset TEXT NOT NULL,
                 chunk_seconds INTEGER NOT NULL,
                 gpu_index INTEGER NOT NULL,
+                deinterlace TEXT NOT NULL DEFAULT 'auto',
+                bit_depth TEXT NOT NULL DEFAULT 'auto',
+                replace_original INTEGER NOT NULL DEFAULT 0,
+                bypass_schedule_window INTEGER NOT NULL DEFAULT 1,
                 state INTEGER NOT NULL,
                 progress_percent REAL NOT NULL,
                 completed_chunks INTEGER NOT NULL,
@@ -110,6 +114,34 @@ public sealed class JobStore
             alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN cache_cleaned INTEGER NOT NULL DEFAULT 0;";
             alter.ExecuteNonQuery();
         }
+
+        if (!existingColumns.Contains("deinterlace"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN deinterlace TEXT NOT NULL DEFAULT 'auto';";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("bit_depth"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN bit_depth TEXT NOT NULL DEFAULT 'auto';";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("replace_original"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN replace_original INTEGER NOT NULL DEFAULT 0;";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("bypass_schedule_window"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN bypass_schedule_window INTEGER NOT NULL DEFAULT 1;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public void Upsert(UpscaleJob job)
@@ -123,12 +155,14 @@ public sealed class JobStore
                 INSERT INTO upscale_jobs (
                     id, item_id, item_name, requested_by_user_id, source_path, output_path,
                     model_id, backend, precision, target_height, target_width, codec, cq, preset,
-                    chunk_seconds, gpu_index, state, progress_percent, completed_chunks, total_chunks,
+                    chunk_seconds, gpu_index, deinterlace, bit_depth, replace_original, bypass_schedule_window,
+                    state, progress_percent, completed_chunks, total_chunks,
                     avg_fps, eta_seconds, error, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
                 ) VALUES (
                     $id, $item_id, $item_name, $requested_by_user_id, $source_path, $output_path,
                     $model_id, $backend, $precision, $target_height, $target_width, $codec, $cq, $preset,
-                    $chunk_seconds, $gpu_index, $state, $progress_percent, $completed_chunks, $total_chunks,
+                    $chunk_seconds, $gpu_index, $deinterlace, $bit_depth, $replace_original, $bypass_schedule_window,
+                    $state, $progress_percent, $completed_chunks, $total_chunks,
                     $avg_fps, $eta_seconds, $error, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
                 )
                 ON CONFLICT(id) DO UPDATE SET
@@ -143,6 +177,10 @@ public sealed class JobStore
                     preset = excluded.preset,
                     chunk_seconds = excluded.chunk_seconds,
                     gpu_index = excluded.gpu_index,
+                    deinterlace = excluded.deinterlace,
+                    bit_depth = excluded.bit_depth,
+                    replace_original = excluded.replace_original,
+                    bypass_schedule_window = excluded.bypass_schedule_window,
                     state = excluded.state,
                     progress_percent = excluded.progress_percent,
                     completed_chunks = excluded.completed_chunks,
@@ -261,6 +299,10 @@ public sealed class JobStore
         cmd.Parameters.AddWithValue("$preset", job.Preset);
         cmd.Parameters.AddWithValue("$chunk_seconds", job.ChunkSeconds);
         cmd.Parameters.AddWithValue("$gpu_index", job.GpuIndex);
+        cmd.Parameters.AddWithValue("$deinterlace", string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace);
+        cmd.Parameters.AddWithValue("$bit_depth", string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth);
+        cmd.Parameters.AddWithValue("$replace_original", job.ReplaceOriginal ? 1 : 0);
+        cmd.Parameters.AddWithValue("$bypass_schedule_window", job.BypassScheduleWindow ? 1 : 0);
         cmd.Parameters.AddWithValue("$state", (int)job.State);
         cmd.Parameters.AddWithValue("$progress_percent", job.ProgressPercent);
         cmd.Parameters.AddWithValue("$completed_chunks", job.CompletedChunks);
@@ -297,6 +339,10 @@ public sealed class JobStore
             Preset = r.GetString(r.GetOrdinal("preset")),
             ChunkSeconds = r.GetInt32(r.GetOrdinal("chunk_seconds")),
             GpuIndex = r.GetInt32(r.GetOrdinal("gpu_index")),
+            Deinterlace = r.IsDBNull(r.GetOrdinal("deinterlace")) ? "auto" : r.GetString(r.GetOrdinal("deinterlace")),
+            BitDepth = r.IsDBNull(r.GetOrdinal("bit_depth")) ? "auto" : r.GetString(r.GetOrdinal("bit_depth")),
+            ReplaceOriginal = r.GetInt32(r.GetOrdinal("replace_original")) != 0,
+            BypassScheduleWindow = r.GetInt32(r.GetOrdinal("bypass_schedule_window")) != 0,
             State = (UpscaleJobState)r.GetInt32(r.GetOrdinal("state")),
             ProgressPercent = r.GetDouble(r.GetOrdinal("progress_percent")),
             CompletedChunks = r.GetInt32(r.GetOrdinal("completed_chunks")),

@@ -21,7 +21,9 @@ from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.decoder import (
+    DeinterlaceMode,
     VideoMetadata,
+    adjust_fps_for_deinterlace,
     iter_decoded_frames_with_nvdec_fallback,
     probe_video,
     resolve_color_metadata,
@@ -58,6 +60,7 @@ class RealtimeSessionRequest(BaseModel):
     lookahead_segments: int = Field(default=2, ge=1, le=5)
     gpu_index: int = Field(default=0, ge=0)
     allow_cpu_fallback: bool = True
+    deinterlace: DeinterlaceMode = "auto"
 
 
 class RealtimeSessionInfo(BaseModel):
@@ -455,13 +458,17 @@ class HlsSession:
     def _stream_loop(self, start_seconds: float, stop_flag: threading.Event) -> None:
         assert self._backend is not None
         color_space, color_primaries, color_transfer = resolve_color_metadata(self._meta)
+        effective_fps = adjust_fps_for_deinterlace(
+            self._meta.fps_rational,
+            self._request.deinterlace == "ivtc",
+        )
         enc_cmd = build_hls_encoder_command(
             self.session_dir,
             source_path=self._request.source_path,
             start_seconds=start_seconds,
             width=self._out_w,
             height=self._out_h,
-            fps_rational=self._meta.fps_rational,
+            fps_rational=effective_fps,
             codec=self._request.codec,
             cq=self._request.cq,
             preset=self._request.preset,
@@ -498,6 +505,8 @@ class HlsSession:
                     color_space=color_space,
                     is_vfr=self._meta.is_vfr,
                     fps_rational=self._meta.fps_rational,
+                    deinterlace=self._request.deinterlace,
+                    is_interlaced=self._meta.is_interlaced,
                     stop_event=stop_flag,
                 ):
                     if stop_flag.is_set():
