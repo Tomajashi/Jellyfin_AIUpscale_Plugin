@@ -110,3 +110,51 @@ def test_json_log_formatter_emits_valid_structured_json() -> None:
     assert parsed["message"] == "Completed chunk 3"
     assert parsed["job_id"] == "job-123"
     assert parsed["gpu_index"] == 0
+
+
+def test_per_gpu_preemption_only_pauses_jobs_on_matching_gpu(tmp_path) -> None:
+    from aiupscale_worker.batch.job_runner import BatchJobManager
+    from aiupscale_worker.batch.manifest import JobSettings
+    from aiupscale_worker.config import WorkerSettings
+    from aiupscale_worker.models.engine_cache import EngineCache
+    from aiupscale_worker.models.registry import ModelRegistry
+
+    src0 = tmp_path / "ep0.mkv"
+    src1 = tmp_path / "ep1.mkv"
+    src0.write_bytes(b"video-0")
+    src1.write_bytes(b"video-1")
+
+    scheduler = MultiGpuScheduler()
+    mgr = BatchJobManager(
+        cache_dir=tmp_path / "cache",
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        runtime_tier="cpu-dev",
+        gpu_scheduler=scheduler,
+    )
+
+    mgr.submit_job(
+        job_id="job-gpu0",
+        source_path=str(src0),
+        output_path=str(tmp_path / "out0.mkv"),
+        settings=JobSettings(model_id="lanczos_2x", gpu_index=0),
+        auto_start=False,
+    )
+    mgr.submit_job(
+        job_id="job-gpu1",
+        source_path=str(src1),
+        output_path=str(tmp_path / "out1.mkv"),
+        settings=JobSettings(model_id="lanczos_2x", gpu_index=1),
+        auto_start=False,
+    )
+
+    # Real-time session on GPU 0 must ONLY pause job-gpu0, leaving job-gpu1 untouched!
+    paused = mgr.pause_all_for_realtime(gpu_index=0)
+    assert paused == ["job-gpu0"]
+    assert mgr._pause_flags["job-gpu0"].is_set() is True
+    assert mgr._pause_flags["job-gpu1"].is_set() is False
+
+    # WorkerSettings defaults align with multi-session config
+    cfg = WorkerSettings(allowed_gpu_indices="0, 2")  # type: ignore[arg-type]
+    assert cfg.max_sessions == 4
+    assert cfg.allowed_gpu_indices == [0, 2]

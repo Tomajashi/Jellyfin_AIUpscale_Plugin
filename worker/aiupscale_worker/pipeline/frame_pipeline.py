@@ -14,7 +14,11 @@ import numpy as np
 
 from aiupscale_worker.backends.base import UpscaleBackend
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
-from aiupscale_worker.pipeline.decoder import FrameDecoder, VideoMetadata, probe_video
+from aiupscale_worker.pipeline.decoder import (
+    VideoMetadata,
+    iter_decoded_frames_with_nvdec_fallback,
+    probe_video,
+)
 from aiupscale_worker.pipeline.encoder import FrameEncoder, build_encoder_command
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
 
@@ -50,7 +54,7 @@ def run_video_pipeline(
     preset: str = "p4",
     gpu: GpuCapabilities | None = None,
     allow_cpu_fallback: bool = True,
-    use_hwaccel_cuda: bool = False,
+    use_hwaccel_cuda: bool | None = None,
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
     start_seconds: float | None = None,
@@ -105,26 +109,30 @@ def run_video_pipeline(
                 continue
         return False
 
+    resolved_hwaccel = (
+        bool(gpu is not None and gpu.nvdec_supported)
+        if use_hwaccel_cuda is None
+        else (use_hwaccel_cuda and gpu is not None)
+    )
+
     def decoder_worker() -> None:
         try:
-            with FrameDecoder(
+            for frame in iter_decoded_frames_with_nvdec_fallback(
                 input_path,
                 meta.width,
                 meta.height,
                 ffmpeg_path=ffmpeg_path,
-                use_hwaccel_cuda=use_hwaccel_cuda and gpu is not None,
+                use_hwaccel_cuda=resolved_hwaccel,
                 gpu_index=gpu.index if gpu is not None else 0,
                 start_seconds=start_seconds,
                 duration_seconds=duration_seconds,
                 max_frames=max_frames,
-            ) as dec:
-                for frame in dec.frames():
-                    if stop_flag.is_set():
-                        dec.terminate()
-                        break
-                    if not _put_with_cancel(decode_q, frame):
-                        dec.terminate()
-                        break
+                stop_event=stop_flag,
+            ):
+                if stop_flag.is_set():
+                    break
+                if not _put_with_cancel(decode_q, frame):
+                    break
         except BaseException as exc:
             errors.append(exc)
             stop_flag.set()
@@ -169,13 +177,17 @@ def run_video_pipeline(
             if not pending_batch:
                 return
             upscaled = (
-                backend.upscale_batch(pending_batch)
+                backend.upscale_batch(pending_batch, target_size=(out_w, out_h))
                 if len(pending_batch) > 1
-                else [backend.upscale_frame(pending_batch[0])]
+                else [backend.upscale_frame(pending_batch[0], target_size=(out_w, out_h))]
             )
             pending_batch.clear()
             for up_frame in upscaled:
-                resized = resize_frame(up_frame, out_w, out_h)
+                resized = (
+                    up_frame
+                    if (up_frame.shape[1] == out_w and up_frame.shape[0] == out_h)
+                    else resize_frame(up_frame, out_w, out_h)
+                )
                 if not _put_with_cancel(encode_q, resized):
                     return
 

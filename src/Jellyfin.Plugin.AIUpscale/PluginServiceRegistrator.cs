@@ -46,5 +46,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddTransient<IStartupFilter, WebClientInjectionStartupFilter>();
         serviceCollection.AddHostedService<FileTransformationRegistration>();
         serviceCollection.AddHostedService<PlaybackLifecycleListener>();
+        serviceCollection.AddHostedService<WorkerEventListener>();
     }
 }

@@ -384,4 +384,44 @@ public sealed class WorkerClient : IWorkerClient
             ContentType = contentType
         };
     }
+
+    /// <inheritdoc />
+    public async Task<WorkerStreamResponse?> OpenRealtimeStreamAssetAsync(
+        string sessionId,
+        string filename,
+        CancellationToken cancellationToken = default)
+    {
+        HttpClient client = CreateClient(TimeSpan.FromSeconds(30));
+        HttpResponseMessage? res = null;
+        try
+        {
+            using HttpRequestMessage req = CreateRequest(
+                HttpMethod.Get,
+                $"sessions/{Uri.EscapeDataString(sessionId)}/{Uri.EscapeDataString(filename)}");
+            res = await client
+                .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (res.StatusCode == HttpStatusCode.NotFound)
+            {
+                res.Dispose();
+                client.Dispose();
+                return null;
+            }
+
+            await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+            Stream bodyStream = await res.Content
+                .ReadAsStreamAsync(cancellationToken)
+                .ConfigureAwait(false);
+            string contentType = res.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+            long? contentLength = res.Content.Headers.ContentLength;
+            return new WorkerStreamResponse(bodyStream, contentType, contentLength, res, client);
+        }
+        catch
+        {
+            res?.Dispose();
+            client.Dispose();
+            throw;
+        }
+    }
 }

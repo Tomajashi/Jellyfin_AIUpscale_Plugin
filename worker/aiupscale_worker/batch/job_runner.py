@@ -33,6 +33,7 @@ from aiupscale_worker.batch.manifest import (
 )
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.gpu.nvml_monitor import detect_gpus
+from aiupscale_worker.gpu.scheduler import GpuLease, MultiGpuScheduler
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.decoder import count_video_frames
@@ -106,6 +107,7 @@ class BatchJobManager:
         max_retries_per_chunk: int = 2,
         event_bus: EventBus | None = None,
         on_chunk_start: ChunkHook | None = None,
+        gpu_scheduler: MultiGpuScheduler | None = None,
     ) -> None:
         self._cache_dir = cache_dir
         self._registry = registry
@@ -116,13 +118,15 @@ class BatchJobManager:
         self._max_retries = max_retries_per_chunk
         self._event_bus = event_bus or EventBus()
         self._on_chunk_start = on_chunk_start
+        self._gpu_scheduler = gpu_scheduler
 
         self._lock = threading.RLock()
         self._manifests: dict[str, JobManifest] = {}
         self._pause_flags: dict[str, threading.Event] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
-        self._paused_for_realtime: set[str] = set()
+        self._active_job_gpus: dict[str, int] = {}
+        self._paused_for_realtime: dict[str, int | None] = {}
 
         self.recover_from_cache()
 
@@ -300,7 +304,7 @@ class BatchJobManager:
                 return manifest.model_copy(deep=True)
             self._pause_flags.setdefault(job_id, threading.Event()).clear()
             self._cancel_flags.setdefault(job_id, threading.Event()).clear()
-            self._paused_for_realtime.discard(job_id)
+            self._paused_for_realtime.pop(job_id, None)
             manifest.state = "queued"
             manifest.error = None
             save_manifest_atomic(manifest, self.manifest_path(job_id))
@@ -329,23 +333,36 @@ class BatchJobManager:
                 self._manifests.pop(job_id, None)
         return True
 
-    def pause_all_for_realtime(self) -> list[str]:
-        """Pause active batch jobs at chunk boundaries so real-time sessions get GPU priority."""
+    def pause_all_for_realtime(self, gpu_index: int | None = None) -> list[str]:
+        """Pause active batch jobs on the target GPU (or all GPUs) for real-time priority."""
         paused: list[str] = []
         with self._lock:
             for job_id, manifest in self._manifests.items():
-                if manifest.state in ("queued", "analyzing", "processing"):
-                    self._pause_flags.setdefault(job_id, threading.Event()).set()
-                    self._paused_for_realtime.add(job_id)
-                    paused.append(job_id)
+                if manifest.state not in ("queued", "analyzing", "processing"):
+                    continue
+                job_gpu = self._active_job_gpus.get(job_id, manifest.settings.gpu_index)
+                if gpu_index is not None and job_gpu != gpu_index:
+                    continue
+                self._pause_flags.setdefault(job_id, threading.Event()).set()
+                self._paused_for_realtime[job_id] = gpu_index
+                paused.append(job_id)
         return paused
 
-    def resume_after_realtime(self) -> list[str]:
-        """Resume batch jobs that were paused specifically for real-time GPU arbitration."""
+    def resume_after_realtime(self, gpu_index: int | None = None) -> list[str]:
+        """Resume batch jobs that were paused for real-time preemption on the given GPU."""
         resumed: list[str] = []
         with self._lock:
-            targets = list(self._paused_for_realtime)
-            self._paused_for_realtime.clear()
+            if gpu_index is None:
+                targets = list(self._paused_for_realtime.keys())
+                self._paused_for_realtime.clear()
+            else:
+                targets = [
+                    jid
+                    for jid, paused_gpu in self._paused_for_realtime.items()
+                    if paused_gpu is None or paused_gpu == gpu_index
+                ]
+                for jid in targets:
+                    self._paused_for_realtime.pop(jid, None)
         for job_id in targets:
             m = self.resume_job(job_id)
             if m is not None:
@@ -362,16 +379,40 @@ class BatchJobManager:
             raise KeyError(f"Job not found: {job_id}")
         return manifest
 
-    def _select_gpu(self, gpu_index: int) -> GpuCapabilities | None:
+    def _acquire_gpu(
+        self,
+        preferred_index: int,
+        *,
+        require_nvenc: bool,
+        builtin: bool,
+    ) -> tuple[GpuCapabilities | None, GpuLease | None]:
         gpus = detect_gpus(
             runtime_tier=self._runtime_tier,  # type: ignore[arg-type]
             ffmpeg_path=self._ffmpeg_path,
             probe_encoders=True,
         )
+        if not gpus:
+            return None, None
+        if self._gpu_scheduler is not None and not builtin:
+            alloc = self._gpu_scheduler.acquire(
+                gpus,
+                kind="batch",
+                preferred_index=preferred_index,
+                require_nvenc=require_nvenc,
+            )
+            if alloc is None and require_nvenc:
+                alloc = self._gpu_scheduler.acquire(
+                    gpus,
+                    kind="batch",
+                    preferred_index=preferred_index,
+                    require_nvenc=False,
+                )
+            if alloc is not None:
+                return alloc
         for g in gpus:
-            if g.index == gpu_index:
-                return g
-        return gpus[0] if gpus else None
+            if g.index == preferred_index:
+                return g, None
+        return gpus[0], None
 
     def _run_job_safe(self, job_id: str) -> None:
         try:
@@ -433,12 +474,13 @@ class BatchJobManager:
             manifest.chunks = chunks
             save_manifest_atomic(manifest, mpath)
 
-        # Step 2: Load inference backend once across all remaining chunks
+        # Step 2: Acquire GPU lease and load inference backend once across remaining chunks
         spec = self._registry.get_spec(manifest.settings.model_id)
         if spec is None:
             raise ValueError(f"Unknown model ID: {manifest.settings.model_id}")
 
-        gpu = self._select_gpu(manifest.settings.gpu_index)
+        gpu: GpuCapabilities | None = None
+        gpu_lease: GpuLease | None = None
         backend: UpscaleBackend | None = None
         remaining_chunks = [
             c
@@ -446,23 +488,33 @@ class BatchJobManager:
             if not (c.status == "done" and (jdir / c.file).is_file())
         ]
 
-        if remaining_chunks:
-            manifest.state = "processing"
-            save_manifest_atomic(manifest, mpath)
-            self._emit("job_processing", manifest)
-
-            backend = create_backend(
-                model_id=spec.id,
-                model_path=self._registry.get_model_path(spec.id),
-                scale=spec.scale,
-                builtin=spec.builtin,
-                preferred=manifest.settings.backend,
-                precision=manifest.settings.precision,
-                gpu=gpu,
-                engine_cache=self._engine_cache,
-            )
-
         try:
+            if remaining_chunks:
+                gpu, gpu_lease = self._acquire_gpu(
+                    manifest.settings.gpu_index,
+                    require_nvenc=manifest.settings.codec.endswith("_nvenc")
+                    and not manifest.settings.allow_cpu_fallback,
+                    builtin=spec.builtin or manifest.settings.backend == "lanczos",
+                )
+                if gpu is not None:
+                    with self._lock:
+                        self._active_job_gpus[job_id] = gpu.index
+
+                manifest.state = "processing"
+                save_manifest_atomic(manifest, mpath)
+                self._emit("job_processing", manifest)
+
+                backend = create_backend(
+                    model_id=spec.id,
+                    model_path=self._registry.get_model_path(spec.id),
+                    scale=spec.scale,
+                    builtin=spec.builtin,
+                    preferred=manifest.settings.backend,
+                    precision=manifest.settings.precision,
+                    gpu=gpu,
+                    engine_cache=self._engine_cache,
+                )
+
             fps_samples: list[float] = []
             for chunk in manifest.chunks:
                 if cancel_flag.is_set():
@@ -510,6 +562,10 @@ class BatchJobManager:
         finally:
             if backend is not None:
                 backend.unload()
+            with self._lock:
+                self._active_job_gpus.pop(job_id, None)
+            if gpu_lease is not None and self._gpu_scheduler is not None:
+                self._gpu_scheduler.release(gpu_lease.lease_id)
 
         # Step 3: Finalize (concat chunks + remux audio/subtitles/chapters/metadata)
         manifest.state = "muxing"

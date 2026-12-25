@@ -21,7 +21,10 @@ from aiupscale_worker.backends.base import (
     UpscaleBackend,
     run_tiled_inference,
 )
-from aiupscale_worker.backends.pytorch_backend import PyTorchBackend
+from aiupscale_worker.backends.pytorch_backend import (
+    PyTorchBackend,
+    _resize_tensor_nchw_on_device,
+)
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.models.engine_cache import (
     DynamicShapeProfile,
@@ -29,6 +32,7 @@ from aiupscale_worker.models.engine_cache import (
     EngineKey,
 )
 from aiupscale_worker.models.registry import compute_file_sha256
+from aiupscale_worker.pipeline.resize import resize_frame
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +256,10 @@ class TensorRTBackend(UpscaleBackend):
         self._engine: Any = None
         self._context: Any = None
         self._stream: Any = None
+        self._streams: list[Any] = []
+        self._stream_cursor = 0
+        self._pinned_in_bufs: dict[tuple[int, int], Any] = {}
+        self._pinned_out_bufs: dict[tuple[int, int], Any] = {}
         self._trt_major = 0
         self._input_name = "input"
         self._output_name = "output"
@@ -336,7 +344,12 @@ class TensorRTBackend(UpscaleBackend):
             raise RuntimeError(f"Failed to create TensorRT execution context: {engine_path}")
 
         device = torch.device(f"cuda:{self._gpu.index}")
-        self._stream = torch.cuda.Stream(device=device)
+        self._streams = [
+            torch.cuda.Stream(device=device),
+            torch.cuda.Stream(device=device),
+        ]
+        self._stream = self._streams[0]
+        self._stream_cursor = 0
 
         if self._trt_major >= 10:
             for i in range(self._engine.num_io_tensors):
@@ -413,7 +426,50 @@ class TensorRTBackend(UpscaleBackend):
             self._output_dtype,
         )
 
-    def _infer_single_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
+    def _next_stream(self, torch_mod: Any, device: Any) -> Any:
+        if not self._streams:
+            self._streams = [
+                torch_mod.cuda.Stream(device=device),
+                torch_mod.cuda.Stream(device=device),
+            ]
+            self._stream = self._streams[0]
+        stream = self._streams[self._stream_cursor % len(self._streams)]
+        self._stream_cursor += 1
+        self._stream = stream
+        return stream
+
+    def _get_pinned_in_buffer(self, shape: tuple[int, int], torch_mod: Any) -> Any | None:
+        buf = self._pinned_in_bufs.get(shape)
+        if buf is not None:
+            return buf
+        try:
+            buf = torch_mod.empty(
+                (shape[0], shape[1], 3), dtype=torch_mod.uint8, pin_memory=True
+            )
+            self._pinned_in_bufs[shape] = buf
+            return buf
+        except TypeError:
+            return None
+
+    def _get_pinned_out_buffer(self, shape: tuple[int, int], torch_mod: Any) -> Any | None:
+        buf = self._pinned_out_bufs.get(shape)
+        if buf is not None:
+            return buf
+        try:
+            buf = torch_mod.empty(
+                (shape[0], shape[1], 3), dtype=torch_mod.uint8, pin_memory=True
+            )
+            self._pinned_out_bufs[shape] = buf
+            return buf
+        except TypeError:
+            return None
+
+    def _infer_single_frame(
+        self,
+        frame_rgb: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
         with self._infer_lock:
@@ -422,8 +478,7 @@ class TensorRTBackend(UpscaleBackend):
 
             torch.cuda.set_device(self._gpu.index)
             device = torch.device(f"cuda:{self._gpu.index}")
-            if self._stream is None:
-                self._stream = torch.cuda.Stream(device=device)
+            stream = self._next_stream(torch, device)
 
             padded_rgb, orig_h, orig_w = pad_frame_for_profile(
                 frame_rgb,
@@ -441,20 +496,31 @@ class TensorRTBackend(UpscaleBackend):
 
             in_dtype = self._input_dtype or torch.float32
             out_dtype = self._output_dtype or torch.float32
-            stream_ptr = int(self._stream.cuda_stream)
+            stream_ptr = int(stream.cuda_stream)
 
-            with torch.cuda.stream(self._stream):
-                host_tensor = (
-                    torch.from_numpy(np.ascontiguousarray(padded_rgb))
-                    .permute(2, 0, 1)
-                    .unsqueeze(0)
-                    .contiguous()
-                )
-                input_tensor = (
-                    host_tensor.to(device=device, dtype=in_dtype)
-                    .div_(255.0)
-                    .contiguous()
-                )
+            with torch.cuda.stream(stream):
+                contiguous_in = np.ascontiguousarray(padded_rgb)
+                pinned_in = self._get_pinned_in_buffer((in_h, in_w), torch)
+                if pinned_in is not None and hasattr(pinned_in, "copy_"):
+                    pinned_in.copy_(torch.from_numpy(contiguous_in))
+                    host_tensor = pinned_in.permute(2, 0, 1).unsqueeze(0).contiguous()
+                    input_tensor = (
+                        host_tensor.to(device=device, dtype=in_dtype, non_blocking=True)
+                        .div_(255.0)
+                        .contiguous()
+                    )
+                else:
+                    host_tensor = (
+                        torch.from_numpy(contiguous_in)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .contiguous()
+                    )
+                    input_tensor = (
+                        host_tensor.to(device=device, dtype=in_dtype)
+                        .div_(255.0)
+                        .contiguous()
+                    )
                 in_shape = tuple(int(d) for d in input_tensor.shape)
 
                 if self._trt_major >= 10:
@@ -508,6 +574,26 @@ class TensorRTBackend(UpscaleBackend):
                 if actual_scale != self._scale:
                     self._scale = actual_scale
 
+                crop_h = orig_h * self._scale
+                crop_w = orig_w * self._scale
+                cropped_on_gpu = False
+                if (crop_h < out_shape[2] or crop_w < out_shape[3]) and hasattr(
+                    output_tensor, "__getitem__"
+                ):
+                    output_tensor = output_tensor[:, :, :crop_h, :crop_w]
+                    cropped_on_gpu = True
+
+                resized_on_gpu = False
+                if target_size is not None:
+                    before_shape = tuple(int(d) for d in output_tensor.shape)
+                    output_tensor = _resize_tensor_nchw_on_device(
+                        output_tensor, target_size, torch
+                    )
+                    after_shape = tuple(int(d) for d in output_tensor.shape)
+                    resized_on_gpu = (
+                        after_shape[3] == target_size[0] and after_shape[2] == target_size[1]
+                    ) or (before_shape[3] == target_size[0] and before_shape[2] == target_size[1])
+
                 out_u8 = (
                     output_tensor.squeeze(0)
                     .to(dtype=torch.float32)
@@ -518,14 +604,30 @@ class TensorRTBackend(UpscaleBackend):
                     .permute(1, 2, 0)
                     .contiguous()
                 )
-                self._stream.synchronize()
-                out_np = out_u8.cpu().numpy()
+                out_hw = (int(out_u8.shape[0]), int(out_u8.shape[1]))
+                pinned_out = self._get_pinned_out_buffer(out_hw, torch)
+                if pinned_out is not None and hasattr(pinned_out, "copy_"):
+                    pinned_out.copy_(out_u8, non_blocking=True)
+                    stream.synchronize()
+                    out_np = np.ascontiguousarray(pinned_out.numpy().copy())
+                else:
+                    stream.synchronize()
+                    out_np = np.ascontiguousarray(out_u8.cpu().numpy())
 
-            crop_h = orig_h * self._scale
-            crop_w = orig_w * self._scale
-            return np.ascontiguousarray(out_np[:crop_h, :crop_w])
+            if not resized_on_gpu and not cropped_on_gpu:
+                out_np = np.ascontiguousarray(out_np[:crop_h, :crop_w])
+            if target_size is not None and (
+                out_np.shape[1] != target_size[0] or out_np.shape[0] != target_size[1]
+            ):
+                return resize_frame(out_np, target_size[0], target_size[1])
+            return out_np
 
-    def upscale_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
+    def upscale_frame(
+        self,
+        frame_rgb: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None = None,
+    ) -> np.ndarray:
         in_h, in_w = frame_rgb.shape[:2]
         tile_cfg = effective_tile_config_for_profile(
             self._tile_config,
@@ -534,19 +636,32 @@ class TensorRTBackend(UpscaleBackend):
             max_height=self._profile_max_h,
             max_width=self._profile_max_w,
         )
-        return run_tiled_inference(
+        needs_tiling = tile_cfg.tile_size > 0 and (
+            in_h > tile_cfg.tile_size or in_w > tile_cfg.tile_size
+        )
+        if not needs_tiling:
+            return self._infer_single_frame(frame_rgb, target_size=target_size)
+
+        stitched = run_tiled_inference(
             frame_rgb,
             self._infer_single_frame,
             self._scale,
             tile_cfg,
         )
+        if target_size is not None and (
+            stitched.shape[1] != target_size[0] or stitched.shape[0] != target_size[1]
+        ):
+            return resize_frame(stitched, target_size[0], target_size[1])
+        return stitched
 
     def unload(self) -> None:
         with self._infer_lock:
             try:
                 import torch  # type: ignore[import-untyped]
 
-                if self._stream is not None:
+                for stream in self._streams:
+                    stream.synchronize()
+                if self._stream is not None and self._stream not in self._streams:
                     self._stream.synchronize()
                 if torch.cuda.is_available():
                     torch.cuda.set_device(self._gpu.index)
@@ -557,6 +672,9 @@ class TensorRTBackend(UpscaleBackend):
             self._engine = None
             self._runtime = None
             self._stream = None
+            self._streams = []
+            self._pinned_in_bufs.clear()
+            self._pinned_out_bufs.clear()
             try:
                 import torch  # type: ignore[import-untyped]
 

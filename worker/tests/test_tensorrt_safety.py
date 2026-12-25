@@ -290,4 +290,30 @@ def test_tensorrt_10_backend_queries_actual_scale_uses_nonzero_stream_and_pads_s
     assert recorded["executed_streams"] == [0xDEADBEEF]
     assert len(recorded["set_device_calls"]) >= 2
 
+    # Verify GPU-side target_size invokes torch.nn.functional.interpolate before D2H copy
+    interpolate_calls: list[tuple[tuple[int, ...], tuple[int, int], str, bool]] = []
+
+    def fake_interpolate(
+        tensor: FakeTensor,
+        size: tuple[int, int],
+        mode: str = "bicubic",
+        align_corners: bool = False,
+        antialias: bool = False,
+    ) -> FakeTensor:
+        interpolate_calls.append((tensor.shape, size, mode, antialias))
+        b, c = tensor.shape[0], tensor.shape[1]
+        return FakeTensor(np.full((b, c, size[0], size[1]), 0.5, dtype=np.float32), "float32")
+
+    FakeTensor.__getitem__ = lambda self, sl: FakeTensor(self._arr[sl], self.dtype)  # type: ignore[method-assign]
+    fake_torch.nn = types.SimpleNamespace(  # type: ignore[attr-defined]
+        functional=types.SimpleNamespace(interpolate=fake_interpolate)
+    )
+
+    resized_gpu_out = backend.upscale_frame(small_frame, target_size=(120, 90))
+    assert resized_gpu_out.shape == (90, 120, 3)
+    assert len(interpolate_calls) == 1
+    assert interpolate_calls[0][1] == (90, 120)
+    assert interpolate_calls[0][2] == "bicubic"
+    assert interpolate_calls[0][3] is True
+
     backend.unload()

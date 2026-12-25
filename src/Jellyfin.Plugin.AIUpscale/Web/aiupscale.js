@@ -780,7 +780,8 @@
         closeModal();
         showToast('Pre-upscale job queued (crash-safe chunk caching enabled).', 5000);
         state.queueExpanded = true;
-        refreshQueueDrawer();
+        state.emptyQueuePolls = 0;
+        scheduleQueuePoll(0);
       } catch (err) {
         showToast(`Failed to queue job: ${err.message}`, 6000);
       }
@@ -833,12 +834,30 @@
     });
   }
 
+  function scheduleQueuePoll(delayMs) {
+    if (state.queuePollTimer) {
+      window.clearTimeout(state.queuePollTimer);
+      state.queuePollTimer = null;
+    }
+    if (document.hidden || delayMs === null || delayMs === undefined) {
+      return;
+    }
+    state.queuePollTimer = window.setTimeout(async () => {
+      state.queuePollTimer = null;
+      await refreshQueueDrawer();
+    }, Math.max(0, delayMs));
+  }
+
   async function refreshQueueDrawer() {
-    if (!getApiClient()) return;
+    if (document.hidden || !getApiClient()) return;
     let jobs = [];
     try {
       jobs = await apiJson('AIUpscale/Jobs');
     } catch (_) {
+      state.emptyQueuePolls = (state.emptyQueuePolls || 0) + 1;
+      if (state.emptyQueuePolls < 3) {
+        scheduleQueuePoll(30000);
+      }
       return;
     }
 
@@ -848,8 +867,17 @@
     let drawer = document.querySelector('#aiupscale-queue-drawer');
     if (active.length === 0) {
       if (drawer) drawer.remove();
+      state.emptyQueuePolls = (state.emptyQueuePolls || 0) + 1;
+      // Back off when idle (30s -> 60s -> pause until modal enqueue or visibility change).
+      if (state.emptyQueuePolls === 1) {
+        scheduleQueuePoll(30000);
+      } else if (state.emptyQueuePolls === 2) {
+        scheduleQueuePoll(60000);
+      }
       return;
     }
+
+    state.emptyQueuePolls = 0;
 
     if (!drawer) {
       drawer = document.createElement('div');
@@ -884,6 +912,8 @@
       state.queueExpanded = !state.queueExpanded;
       refreshQueueDrawer();
     });
+
+    scheduleQueuePoll(8000);
   }
 
   function scanDom() {
@@ -901,6 +931,18 @@
     }
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (state.queuePollTimer) {
+        window.clearTimeout(state.queuePollTimer);
+        state.queuePollTimer = null;
+      }
+    } else {
+      state.emptyQueuePolls = 0;
+      scheduleQueuePoll(1000);
+    }
+  });
+
   const observer = new MutationObserver(() => scanDom());
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
@@ -910,9 +952,10 @@
     }
   });
 
-  state.queuePollTimer = window.setInterval(refreshQueueDrawer, 8000);
+  state.emptyQueuePolls = 0;
+  scheduleQueuePoll(2000);
   state.playbackPollTimer = window.setInterval(() => {
-    if (document.querySelector('#aiupscale-osd-toggle')) {
+    if (!document.hidden && document.querySelector('#aiupscale-osd-toggle')) {
       fetchCurrentPlaybackState();
     }
   }, 5000);

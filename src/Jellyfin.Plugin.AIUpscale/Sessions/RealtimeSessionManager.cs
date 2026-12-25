@@ -652,6 +652,46 @@ public sealed class RealtimeSessionManager
         return asset;
     }
 
+    /// <summary>
+    /// Opens an HLS playlist (token-rewritten) or streams a media segment (<c>init.mp4</c>, <c>.m4s</c>)
+    /// directly from the worker without buffering large video segments into byte arrays.
+    /// </summary>
+    public async Task<WorkerStreamResponse?> OpenStreamAssetAsync(
+        string sessionId,
+        string filename,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(filename) ||
+            filename.Contains("..", StringComparison.Ordinal) ||
+            filename.Contains('/') ||
+            filename.Contains('\\'))
+        {
+            return null;
+        }
+
+        RealtimeSessionRecord? record = null;
+        if (_sessions.TryGetValue(sessionId, out record))
+        {
+            record.LastAccessUtc = DateTime.UtcNow;
+        }
+
+        if (filename.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
+        {
+            WorkerStreamAsset? playlistAsset = await GetStreamAssetAsync(sessionId, filename, cancellationToken)
+                .ConfigureAwait(false);
+            return playlistAsset is null
+                ? null
+                : new WorkerStreamResponse(
+                    new MemoryStream(playlistAsset.Content, writable: false),
+                    playlistAsset.ContentType,
+                    playlistAsset.Content.Length);
+        }
+
+        return await _worker
+            .OpenRealtimeStreamAssetAsync(sessionId, filename, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     private static string GenerateStreamToken()
     {
         byte[] bytes = RandomNumberGenerator.GetBytes(24);

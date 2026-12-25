@@ -107,7 +107,10 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     engine_cache = EngineCache(resolved.data_dir)
     benchmark_store = BenchmarkStore(resolved.data_dir / "benchmarks.json")
     event_bus = EventBus()
-    gpu_scheduler = MultiGpuScheduler(realtime_gpu_index=resolved.realtime_gpu_index)
+    gpu_scheduler = MultiGpuScheduler(
+        allowed_gpu_indices=resolved.allowed_gpu_indices or None,
+        realtime_gpu_index=resolved.realtime_gpu_index,
+    )
     batch_manager = BatchJobManager(
         cache_dir=resolved.cache_dir,
         registry=registry,
@@ -116,15 +119,20 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         ffmpeg_path=resolved.ffmpeg_path,
         ffprobe_path=resolved.ffprobe_path,
         event_bus=event_bus,
+        gpu_scheduler=gpu_scheduler,
     )
     session_manager = RealtimeSessionManager(
         cache_dir=resolved.cache_dir,
         registry=registry,
         engine_cache=engine_cache,
         batch_manager=batch_manager,
+        gpu_scheduler=gpu_scheduler,
         runtime_tier=resolved.runtime_tier,
         ffmpeg_path=resolved.ffmpeg_path,
         ffprobe_path=resolved.ffprobe_path,
+        max_sessions=resolved.max_sessions,
+        max_lookahead_seconds=resolved.realtime_max_lookahead_seconds,
+        prune_behind_seconds=resolved.realtime_prune_behind_seconds,
     )
 
     @contextlib.asynccontextmanager
