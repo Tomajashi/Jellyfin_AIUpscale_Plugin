@@ -478,7 +478,28 @@ def test_hls_session_surfaces_decoder_error_immediately_instead_of_timing_out(
         raise RuntimeError("simulated decoder boom")
         yield  # pragma: no cover
 
+    class _FakeEncoderProc:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            self.stdin = MagicMock()
+            self.stderr = MagicMock()
+            self.stderr.read.return_value = b""
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = 0
+
+        def kill(self) -> None:
+            self._rc = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._rc = 0 if self._rc is None else self._rc
+            return self._rc
+
     monkeypatch.setattr(hls_mod, "iter_decoded_frames_with_nvdec_fallback", failing_decoder)
+    monkeypatch.setattr(hls_mod.subprocess, "Popen", _FakeEncoderProc)
 
     session = hls_mod.HlsSession(
         session_id="decode-fail-test",
