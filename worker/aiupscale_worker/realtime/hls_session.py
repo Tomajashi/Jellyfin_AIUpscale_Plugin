@@ -284,6 +284,7 @@ class HlsSession:
 
         self._lock = threading.RLock()
         self._state = "starting"
+        self._stage = "init"
         self._error: str | None = None
         self._start_seconds = request.start_seconds
         self._frames_processed = 0
@@ -297,6 +298,7 @@ class HlsSession:
         self._backend: UpscaleBackend | None = None
         self._backend_name = request.backend
         self._precision = request.precision
+        self._tile_size = 0
 
     @property
     def last_access_monotonic(self) -> float:
@@ -376,6 +378,7 @@ class HlsSession:
                 if self._gpu is not None
                 else None
             )
+            self._tile_size = tile_cfg.tile_size if tile_cfg is not None else 0
             self._backend = create_backend(
                 model_id=spec.id,
                 model_path=self._registry.get_model_path(spec.id),
@@ -428,9 +431,23 @@ class HlsSession:
             time.sleep(0.1)
 
         if not playlist.is_file():
-            raise TimeoutError(
-                f"Timed out waiting for HLS playlist readiness for session {self.session_id}."
+            with self._lock:
+                state = self._state
+                stage = self._stage
+                frames = self._frames_processed
+                avg_fps = self._avg_fps
+                err = self._error
+            init_bytes = init_seg.stat().st_size if init_seg.is_file() else -1
+            detail = (
+                f"Timed out after {timeout:.1f}s waiting for HLS playlist readiness for session "
+                f"{self.session_id} (backend={self._backend_name}, model={self._request.model_id}, "
+                f"state={state}, stage={stage}, frames={frames}, avg_fps={avg_fps}, "
+                f"tile_size={self._tile_size}, init_mp4_bytes={init_bytes}"
+                + (f", error={err}" if err else "")
+                + ")."
             )
+            logger.error("%s", detail)
+            raise TimeoutError(detail)
 
     def _launch_pipeline(self, start_seconds: float) -> None:
         if self.session_dir.exists():
@@ -440,6 +457,7 @@ class HlsSession:
         with self._lock:
             self._stop_event = threading.Event()
             self._state = "starting"
+            self._stage = "launching"
             self._error = None
             self._frames_processed = 0
             self._avg_fps = 0.0
@@ -488,6 +506,7 @@ class HlsSession:
 
         decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=8)
         errors: list[BaseException] = []
+        decode_abort = threading.Event()
 
         use_hwaccel = bool(self._gpu is not None and self._gpu.nvdec_supported)
         gpu_idx = self._gpu.index if self._gpu is not None else 0
@@ -509,9 +528,9 @@ class HlsSession:
                     is_interlaced=self._meta.is_interlaced,
                     stop_event=stop_flag,
                 ):
-                    if stop_flag.is_set():
+                    if stop_flag.is_set() or decode_abort.is_set():
                         break
-                    while not stop_flag.is_set():
+                    while not stop_flag.is_set() and not decode_abort.is_set():
                         try:
                             decode_q.put(frame, timeout=0.1)
                             break
@@ -520,7 +539,7 @@ class HlsSession:
             except BaseException as exc:
                 if not stop_flag.is_set():
                     errors.append(exc)
-                    stop_flag.set()
+                    decode_abort.set()
             finally:
                 with contextlib.suppress(queue.Full):
                     decode_q.put(None, timeout=0.5)
@@ -531,6 +550,8 @@ class HlsSession:
         enc_proc: subprocess.Popen[bytes] | None = None
         started = time.perf_counter()
         try:
+            with self._lock:
+                self._stage = "spawning_encoder"
             enc_proc = subprocess.Popen(
                 enc_cmd,
                 stdin=subprocess.PIPE,
@@ -543,15 +564,42 @@ class HlsSession:
                     time.sleep(0.2)
                 if stop_flag.is_set():
                     break
+                with self._lock:
+                    if self._frames_processed == 0:
+                        self._stage = "waiting_first_decoded_frame"
                 try:
                     frame = decode_q.get(timeout=0.1)
                 except queue.Empty:
+                    if errors:
+                        raise errors[0] from None
                     continue
                 if frame is None:
                     break
+                if self._frames_processed == 0:
+                    logger.info(
+                        "HLS session %s received first decoded frame (%dx%d); starting %s upscale.",
+                        self.session_id,
+                        frame.shape[1],
+                        frame.shape[0],
+                        self._backend_name,
+                    )
+                    with self._lock:
+                        self._stage = "upscaling_first_frame"
+                t_up = time.perf_counter()
                 upscaled = self._backend.upscale_frame(
                     frame, target_size=(self._out_w, self._out_h)
                 )
+                if self._frames_processed == 0:
+                    logger.info(
+                        "HLS session %s completed first %s upscale in %.1f ms -> %dx%d.",
+                        self.session_id,
+                        self._backend_name,
+                        (time.perf_counter() - t_up) * 1000.0,
+                        upscaled.shape[1],
+                        upscaled.shape[0],
+                    )
+                    with self._lock:
+                        self._stage = "encoding"
                 resized = (
                     upscaled
                     if (upscaled.shape[1] == self._out_w and upscaled.shape[0] == self._out_h)
@@ -564,9 +612,13 @@ class HlsSession:
                     self._avg_fps = round(self._frames_processed / elapsed, 2)
                     if self._state == "starting":
                         self._state = "streaming"
+                        self._stage = "streaming"
 
             with contextlib.suppress(OSError):
                 enc_proc.stdin.close()
+
+            if errors:
+                raise errors[0]
 
             if stop_flag.is_set():
                 enc_proc.terminate()
@@ -580,19 +632,19 @@ class HlsSession:
                         f"HLS FFmpeg encoder exited {rc}: {stderr.decode('utf-8', 'replace')}"
                     )
 
-            if errors:
-                raise errors[0]
-
             with self._lock:
                 if not stop_flag.is_set():
                     self._state = "completed"
+                    self._stage = "completed"
         except BaseException as exc:
-            if not stop_flag.is_set():
+            if errors or not stop_flag.is_set():
                 logger.exception("HLS session %s failed: %s", self.session_id, exc)
                 with self._lock:
                     self._state = "failed"
+                    self._stage = "failed"
                     self._error = str(exc)
         finally:
+            decode_abort.set()
             stop_flag.set()
             if enc_proc is not None and enc_proc.poll() is None:
                 enc_proc.kill()
@@ -604,6 +656,14 @@ class HlsSession:
         self._stop_event.set()
         if self._pipeline_thread is not None and self._pipeline_thread.is_alive():
             self._pipeline_thread.join(timeout=10.0)
+            if self._pipeline_thread.is_alive():
+                with self._lock:
+                    stage = self._stage
+                logger.warning(
+                    "HLS session %s pipeline thread did not exit within 10s (last stage=%s).",
+                    self.session_id,
+                    stage,
+                )
 
     def stop(self) -> None:
         """Terminate streaming pipeline, unload GPU backend, and remove temporary HLS segments."""

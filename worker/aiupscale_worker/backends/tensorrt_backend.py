@@ -503,21 +503,21 @@ class TensorRTBackend(UpscaleBackend):
                 pinned_in = self._get_pinned_in_buffer((in_h, in_w), torch)
                 if pinned_in is not None and hasattr(pinned_in, "copy_"):
                     pinned_in.copy_(torch.from_numpy(contiguous_in))
-                    host_tensor = pinned_in.permute(2, 0, 1).unsqueeze(0).contiguous()
                     input_tensor = (
-                        host_tensor.to(device=device, dtype=in_dtype, non_blocking=True)
+                        pinned_in.to(device=device, non_blocking=True)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(dtype=in_dtype)
                         .div_(255.0)
                         .contiguous()
                     )
                 else:
-                    host_tensor = (
+                    input_tensor = (
                         torch.from_numpy(contiguous_in)
+                        .to(device=device)
                         .permute(2, 0, 1)
                         .unsqueeze(0)
-                        .contiguous()
-                    )
-                    input_tensor = (
-                        host_tensor.to(device=device, dtype=in_dtype)
+                        .to(dtype=in_dtype)
                         .div_(255.0)
                         .contiguous()
                     )
@@ -655,7 +655,15 @@ class TensorRTBackend(UpscaleBackend):
         return stitched
 
     def unload(self) -> None:
-        with self._infer_lock:
+        acquired = self._infer_lock.acquire(timeout=5.0)
+        if not acquired:
+            logger.warning(
+                "Timed out waiting for TensorRT inference lock during unload for %s; "
+                "inference thread may be stuck in CUDA.",
+                self._model_id,
+            )
+            return
+        try:
             try:
                 import torch  # type: ignore[import-untyped]
 
@@ -682,6 +690,8 @@ class TensorRTBackend(UpscaleBackend):
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+        finally:
+            self._infer_lock.release()
 
 
 def create_backend(

@@ -52,6 +52,7 @@ def test_tiled_inference_matches_exact_dimensions_on_odd_frame() -> None:
 
 def test_choose_tile_size_adapts_to_vram() -> None:
     assert choose_tile_size(24000, 1080, 1920, 2).tile_size == 0
+    assert choose_tile_size(11000, 1080, 1920, 2).tile_size == 0
     assert choose_tile_size(8192, 1080, 1920, 4).tile_size == 512
     assert choose_tile_size(4096, 720, 1280, 2).tile_size == 384
 
