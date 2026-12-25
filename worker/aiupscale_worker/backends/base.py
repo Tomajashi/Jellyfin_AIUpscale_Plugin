@@ -29,6 +29,8 @@ def choose_tile_size(
     pixels = input_height * input_width
     if vram_mb <= 0:
         return TileConfig(tile_size=0, overlap=0)
+    if vram_mb >= 10000 and pixels <= 1920 * 1080 and scale <= 2:
+        return TileConfig(tile_size=0, overlap=0)
     if vram_mb >= 12000 and pixels <= 1920 * 1080:
         return TileConfig(tile_size=0, overlap=0)
     if vram_mb >= 8000:

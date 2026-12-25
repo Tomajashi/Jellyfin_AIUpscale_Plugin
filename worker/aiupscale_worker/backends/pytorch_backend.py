@@ -145,13 +145,12 @@ class PyTorchBackend(UpscaleBackend):
             if self._device.type == "cuda":
                 torch.cuda.set_device(self._device)
 
-            host_tensor = (
+            tensor = (
                 torch.from_numpy(np.ascontiguousarray(frame_rgb))
+                .to(device=self._device)
                 .permute(2, 0, 1)
                 .unsqueeze(0)
-            )
-            tensor = (
-                host_tensor.to(device=self._device, dtype=self._dtype)
+                .to(dtype=self._dtype)
                 .div_(255.0)
                 .contiguous()
             )
@@ -262,11 +261,21 @@ class PyTorchBackend(UpscaleBackend):
             return [self.upscale_frame(f, target_size=target_size) for f in frames_rgb]
 
     def unload(self) -> None:
-        self._model = None
+        acquired = self._infer_lock.acquire(timeout=5.0)
+        if not acquired:
+            logger.warning(
+                "Timed out waiting for PyTorch inference lock during unload; "
+                "inference thread may be stuck in CUDA."
+            )
+            return
         try:
-            import torch  # type: ignore[import-untyped]
+            self._model = None
+            try:
+                import torch  # type: ignore[import-untyped]
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except ImportError:
-            pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except ImportError:
+                pass
+        finally:
+            self._infer_lock.release()

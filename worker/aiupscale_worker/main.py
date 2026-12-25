@@ -397,6 +397,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -531,6 +533,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
@@ -551,6 +555,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -567,7 +573,12 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
 
     @app.post("/sessions/{session_id}/seek", dependencies=[Depends(verify_api_key)])
     def seek_session(session_id: str, req: SeekSessionRequest) -> RealtimeSessionInfo:
-        info = session_manager.seek_session(session_id, req.position_seconds)
+        try:
+            info = session_manager.seek_session(session_id, req.position_seconds)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if info is None:
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
         return info

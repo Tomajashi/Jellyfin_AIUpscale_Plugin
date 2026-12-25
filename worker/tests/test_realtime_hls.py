@@ -452,3 +452,84 @@ def test_hls_encoder_preserves_multichannel_audio_and_color_metadata(tmp_path: P
     assert cmd[cmd.index("-color_primaries") + 1] == "bt709"
     assert cmd[cmd.index("-color_trc") + 1] == "bt709"
     assert "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int" in cmd
+
+
+def test_hls_session_surfaces_decoder_error_immediately_instead_of_timing_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiupscale_worker.pipeline.decoder import VideoMetadata
+    from aiupscale_worker.realtime import hls_session as hls_mod
+
+    monkeypatch.setattr(
+        hls_mod,
+        "probe_video",
+        lambda *_a, **_kw: VideoMetadata(
+            path="broken.mkv",
+            width=640,
+            height=360,
+            fps=24.0,
+            fps_rational="24/1",
+            duration_seconds=10.0,
+        ),
+    )
+
+    def failing_decoder(*_a: object, **_kw: object):
+        raise RuntimeError("simulated decoder boom")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(hls_mod, "iter_decoded_frames_with_nvdec_fallback", failing_decoder)
+
+    session = hls_mod.HlsSession(
+        session_id="decode-fail-test",
+        session_dir=tmp_path / "sess",
+        request=RealtimeSessionRequest(
+            source_path="broken.mkv",
+            model_id="lanczos_2x",
+            backend="lanczos",
+            codec="libx264",
+        ),
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        gpu=None,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="simulated decoder boom"):
+            session.start(ready_timeout=5.0)
+        assert session.info().state == "failed"
+    finally:
+        session.stop()
+
+
+def test_create_session_returns_504_on_readiness_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = tmp_path / "media"
+    media.mkdir()
+    vid = media / "sample.mkv"
+    vid.write_bytes(b"stub")
+
+    settings = WorkerSettings(
+        api_key="realtime-timeout-key-0123456789",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[media],
+        runtime_tier="cpu-dev",
+    )
+    app = create_app(settings)
+    def fake_timeout(_req: object) -> object:
+        raise TimeoutError("Timed out at stage=upscaling_first_frame")
+
+    monkeypatch.setattr(app.state.session_manager, "start_session", fake_timeout)
+    client = TestClient(app)
+    try:
+        resp = client.post(
+            "/sessions",
+            headers={"X-API-Key": "realtime-timeout-key-0123456789"},
+            json={"source_path": str(vid), "model_id": "lanczos_2x"},
+        )
+        assert resp.status_code == 504
+        assert "upscaling_first_frame" in resp.json()["detail"]
+    finally:
+        app.state.session_manager.shutdown()
