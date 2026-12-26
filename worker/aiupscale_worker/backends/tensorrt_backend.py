@@ -36,6 +36,7 @@ from aiupscale_worker.models.engine_cache import (
     DynamicShapeProfile,
     EngineCache,
     EngineKey,
+    select_shape_profile,
 )
 from aiupscale_worker.models.registry import compute_file_sha256
 from aiupscale_worker.pipeline.resize import resize_frame
@@ -188,6 +189,10 @@ def export_spandrel_to_onnx(
 
 DEFAULT_SHAPE_PROFILE = DynamicShapeProfile()
 
+# Serialize TensorRT engine compilation process-wide so concurrent batch jobs
+# requesting the same unbuilt model never collide on GPU VRAM during tactic search.
+_TRT_ENGINE_BUILD_LOCK = threading.Lock()
+
 
 def build_trt_engine_bytes(
     onnx_path: Path,
@@ -255,14 +260,15 @@ class TensorRTBackend(UpscaleBackend):
         model_id: str,
         gpu: GpuCapabilities,
         precision: str = "auto",
-        profile: DynamicShapeProfile = DEFAULT_SHAPE_PROFILE,
+        profile: DynamicShapeProfile | None = None,
         tile_config: TileConfig | None = None,
     ) -> None:
         self._engine_cache = engine_cache
         self._model_id = model_id
         self._gpu = gpu
         self._precision = gpu.recommended_precision if precision == "auto" else precision
-        self._profile = profile
+        self._explicit_profile = profile
+        self._profile = profile or DEFAULT_SHAPE_PROFILE
         self._tile_config = tile_config or TileConfig()
         self._scale = 2
         self._runtime: Any = None
@@ -278,11 +284,11 @@ class TensorRTBackend(UpscaleBackend):
         self._output_name = "output"
         self._input_dtype: Any = None
         self._output_dtype: Any = None
-        self._profile_min_h = profile.min_height
-        self._profile_min_w = profile.min_width
-        self._profile_max_h = profile.max_height
-        self._profile_max_w = profile.max_width
-        self._profile_max_batch = max(1, profile.max_batch)
+        self._profile_min_h = self._profile.min_height
+        self._profile_min_w = self._profile.min_width
+        self._profile_max_h = self._profile.max_height
+        self._profile_max_w = self._profile.max_width
+        self._profile_max_batch = max(1, self._profile.max_batch)
         self._infer_lock = threading.Lock()
 
     @property
@@ -317,6 +323,16 @@ class TensorRTBackend(UpscaleBackend):
         if trt_ver is None:
             raise RuntimeError("TensorRT Python package is not installed in this runtime.")
 
+        resolved_profile = self._explicit_profile or select_shape_profile(
+            scale, self._gpu.total_vram_mb
+        )
+        self._profile = resolved_profile
+        self._profile_min_h = resolved_profile.min_height
+        self._profile_min_w = resolved_profile.min_width
+        self._profile_max_h = resolved_profile.max_height
+        self._profile_max_w = resolved_profile.max_width
+        self._profile_max_batch = max(1, resolved_profile.max_batch)
+
         model_sha = compute_file_sha256(model_path)
         key = EngineKey(
             model_id=self._model_id,
@@ -324,7 +340,7 @@ class TensorRTBackend(UpscaleBackend):
             compute_capability=self._gpu.compute_capability,
             trt_version=trt_ver,
             precision=self._precision,
-            profile=self._profile,
+            profile=resolved_profile,
         )
 
         cached = self._engine_cache.get(key)
@@ -332,23 +348,50 @@ class TensorRTBackend(UpscaleBackend):
             logger.info("Using cached TensorRT engine %s", cached.name)
             return cached
 
-        logger.info(
-            "Building TensorRT %s engine for %s (SM %s, precision=%s)...",
-            trt_ver,
-            self._model_id,
-            self._gpu.compute_capability,
-            self._precision,
-        )
-        with tempfile.TemporaryDirectory(prefix="aiupscale_onnx_") as tmp_dir:
-            onnx_path = Path(tmp_dir) / f"{self._model_id}.onnx"
-            detected_scale = export_spandrel_to_onnx(model_path, onnx_path)
-            self._scale = detected_scale or scale
-            engine_bytes = build_trt_engine_bytes(
-                onnx_path,
-                precision=self._precision,
-                profile=self._profile,
+        with _TRT_ENGINE_BUILD_LOCK:
+            cached = self._engine_cache.get(key)
+            if cached is not None:
+                logger.info("Using cached TensorRT engine %s (built by peer)", cached.name)
+                return cached
+
+            workspace_mb = 1024 if scale >= 4 else 2048
+            logger.info(
+                "Building TensorRT %s engine for %s (SM %s, precision=%s, profile=%s, "
+                "workspace=%dMB)...",
+                trt_ver,
+                self._model_id,
+                self._gpu.compute_capability,
+                self._precision,
+                resolved_profile.name,
+                workspace_mb,
             )
-        return self._engine_cache.put(key, engine_bytes)
+            try:
+                with tempfile.TemporaryDirectory(prefix="aiupscale_onnx_") as tmp_dir:
+                    onnx_path = Path(tmp_dir) / f"{self._model_id}.onnx"
+                    detected_scale = export_spandrel_to_onnx(model_path, onnx_path)
+                    self._scale = detected_scale or scale
+                    try:
+                        import torch  # type: ignore[import-untyped]
+
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    engine_bytes = build_trt_engine_bytes(
+                        onnx_path,
+                        precision=self._precision,
+                        profile=resolved_profile,
+                        workspace_mb=workspace_mb,
+                    )
+            finally:
+                try:
+                    import torch  # type: ignore[import-untyped]
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            return self._engine_cache.put(key, engine_bytes)
 
     def load_model(self, model_path: Path | None, scale: int) -> None:
         if model_path is None or not model_path.is_file():
