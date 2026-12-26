@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from aiupscale_worker.backends.base import UpscaleBackend
+from aiupscale_worker.backends.base import OutputPixelFormat, UpscaleBackend
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.pipeline.decoder import (
     DeinterlaceMode,
@@ -86,6 +86,30 @@ def run_video_pipeline(
     color_space, color_primaries, color_transfer = resolve_color_metadata(meta)
     effective_fps_rational = adjust_fps_for_deinterlace(meta.fps_rational, deinterlace == "ivtc")
 
+    use_10bit_out = bit_depth == "10" or (
+        bit_depth == "auto" and (meta.bit_depth >= 10 or meta.hdr10 is not None)
+    )
+    decode_pix_fmt: OutputPixelFormat = (
+        "nv12"
+        if (
+            backend.supports_nv12_input
+            and meta.bit_depth < 10
+            and meta.width % 2 == 0
+            and meta.height % 2 == 0
+        )
+        else "rgb24"
+    )
+    encode_pix_fmt: OutputPixelFormat = (
+        "nv12"
+        if (
+            backend.supports_nv12_output
+            and not use_10bit_out
+            and out_w % 2 == 0
+            and out_h % 2 == 0
+        )
+        else "rgb24"
+    )
+
     enc_cmd = build_encoder_command(
         out_path,
         width=out_w,
@@ -104,6 +128,7 @@ def run_video_pipeline(
         bit_depth=bit_depth,
         source_bit_depth=meta.bit_depth,
         hdr10=meta.hdr10,
+        input_pix_fmt=encode_pix_fmt,
     )
 
     decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(2, queue_size))
@@ -146,6 +171,7 @@ def run_video_pipeline(
                 deinterlace=deinterlace,
                 is_interlaced=meta.is_interlaced,
                 high_bit_depth=meta.bit_depth >= 10,
+                output_pix_fmt=decode_pix_fmt,
                 stop_event=stop_flag,
             ):
                 if stop_flag.is_set():
@@ -196,17 +222,32 @@ def run_video_pipeline(
             if not pending_batch:
                 return
             upscaled = (
-                backend.upscale_batch(pending_batch, target_size=(out_w, out_h))
+                backend.upscale_batch(
+                    pending_batch,
+                    target_size=(out_w, out_h),
+                    output_format=encode_pix_fmt,
+                    color_space=color_space,
+                    input_format=decode_pix_fmt,
+                )
                 if len(pending_batch) > 1
-                else [backend.upscale_frame(pending_batch[0], target_size=(out_w, out_h))]
+                else [
+                    backend.upscale_frame(
+                        pending_batch[0],
+                        target_size=(out_w, out_h),
+                        output_format=encode_pix_fmt,
+                        color_space=color_space,
+                        input_format=decode_pix_fmt,
+                    )
+                ]
             )
             pending_batch.clear()
             for up_frame in upscaled:
-                resized = (
-                    up_frame
-                    if (up_frame.shape[1] == out_w and up_frame.shape[0] == out_h)
-                    else resize_frame(up_frame, out_w, out_h)
-                )
+                if encode_pix_fmt == "rgb24" and (
+                    up_frame.shape[1] != out_w or up_frame.shape[0] != out_h
+                ):
+                    resized = resize_frame(up_frame, out_w, out_h)
+                else:
+                    resized = up_frame
                 if not _put_with_cancel(encode_q, resized):
                     return
 

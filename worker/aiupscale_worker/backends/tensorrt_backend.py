@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import tempfile
 import threading
 from pathlib import Path
@@ -20,11 +21,13 @@ from aiupscale_worker.backends.base import (
     OutputPixelFormat,
     TileConfig,
     UpscaleBackend,
+    nv12_to_rgb_np,
     rgb_to_nv12_np,
     run_tiled_inference,
 )
 from aiupscale_worker.backends.pytorch_backend import (
     PyTorchBackend,
+    _nv12_to_rgb_nchw_on_device,
     _resize_tensor_nchw_on_device,
     _rgb_nchw_to_nv12_on_device,
 )
@@ -216,6 +219,13 @@ def build_trt_engine_bytes(
 
     if precision == "fp16" and getattr(builder, "platform_has_fast_fp16", False):
         config.set_flag(trt.BuilderFlag.FP16)
+        # Set native FP16 network I/O to eliminate FP32<->FP16 reformat kernels
+        # and halve memory bandwidth on high-resolution (1080p/4K) tensors.
+        if hasattr(trt, "DataType") and hasattr(trt.DataType, "HALF"):
+            for i in range(network.num_inputs):
+                network.get_input(i).dtype = trt.DataType.HALF
+            for i in range(network.num_outputs):
+                network.get_output(i).dtype = trt.DataType.HALF
     elif precision == "bf16" and hasattr(trt.BuilderFlag, "BF16"):
         config.set_flag(trt.BuilderFlag.BF16)
 
@@ -261,7 +271,7 @@ class TensorRTBackend(UpscaleBackend):
         self._stream: Any = None
         self._streams: list[Any] = []
         self._stream_cursor = 0
-        self._pinned_in_bufs: dict[tuple[int, int, int], Any] = {}
+        self._pinned_in_bufs: dict[tuple[int, ...], Any] = {}
         self._pinned_out_bufs: dict[tuple[int, ...], Any] = {}
         self._trt_major = 0
         self._input_name = "input"
@@ -289,6 +299,10 @@ class TensorRTBackend(UpscaleBackend):
 
     @property
     def supports_nv12_output(self) -> bool:
+        return True
+
+    @property
+    def supports_nv12_input(self) -> bool:
         return True
 
     @property
@@ -456,14 +470,12 @@ class TensorRTBackend(UpscaleBackend):
         self._stream = stream
         return stream
 
-    def _get_pinned_in_buffer(self, shape: tuple[int, int, int], torch_mod: Any) -> Any | None:
+    def _get_pinned_in_buffer(self, shape: tuple[int, ...], torch_mod: Any) -> Any | None:
         buf = self._pinned_in_bufs.get(shape)
         if buf is not None:
             return buf
         try:
-            batch, h, w = shape
-            tensor_shape = (h, w, 3) if batch == 1 else (batch, h, w, 3)
-            buf = torch_mod.empty(tensor_shape, dtype=torch_mod.uint8, pin_memory=True)
+            buf = torch_mod.empty(shape, dtype=torch_mod.uint8, pin_memory=True)
             self._pinned_in_bufs[shape] = buf
             return buf
         except TypeError:
@@ -480,6 +492,242 @@ class TensorRTBackend(UpscaleBackend):
         except TypeError:
             return None
 
+    def _execute_trt_tensor(
+        self,
+        input_tensor: Any,
+        *,
+        device: Any,
+        out_dtype: Any,
+        stream_ptr: int,
+        torch_mod: Any,
+    ) -> Any:
+        """Execute the loaded TensorRT engine on a contiguous GPU NCHW tensor."""
+        in_shape = tuple(int(d) for d in input_tensor.shape)
+        if self._trt_major >= 10:
+            if not self._context.set_input_shape(self._input_name, in_shape):
+                raise RuntimeError(
+                    f"TensorRT set_input_shape failed for {self._input_name}={in_shape} "
+                    f"(profile {self._profile_min_h}x{self._profile_min_w}.."
+                    f"{self._profile_max_h}x{self._profile_max_w}, "
+                    f"max_batch={self._profile_max_batch})."
+                )
+            raw_out_shape = self._context.get_tensor_shape(self._output_name)
+            out_shape = tuple(int(d) for d in raw_out_shape)
+            if len(out_shape) != 4 or any(d <= 0 for d in out_shape):
+                raise RuntimeError(
+                    f"Invalid TensorRT output shape {out_shape} for input {in_shape}."
+                )
+            output_tensor = torch_mod.empty(out_shape, device=device, dtype=out_dtype)
+            self._context.set_tensor_address(self._input_name, int(input_tensor.data_ptr()))
+            self._context.set_tensor_address(self._output_name, int(output_tensor.data_ptr()))
+            if not self._context.execute_async_v3(stream_ptr):
+                raise RuntimeError(
+                    f"TensorRT 10.x execute_async_v3 failed for input {in_shape}."
+                )
+            return output_tensor
+
+        in_idx = self._engine.get_binding_index(self._input_name)
+        out_idx = self._engine.get_binding_index(self._output_name)
+        if not self._context.set_binding_shape(in_idx, in_shape):
+            raise RuntimeError(f"TensorRT 8.6 set_binding_shape failed for {in_shape}.")
+        out_shape = tuple(int(d) for d in self._context.get_binding_shape(out_idx))
+        if len(out_shape) != 4 or any(d <= 0 for d in out_shape):
+            raise RuntimeError(
+                f"Invalid TensorRT 8.6 output shape {out_shape} for input {in_shape}."
+            )
+        output_tensor = torch_mod.empty(out_shape, device=device, dtype=out_dtype)
+        bindings = [0] * self._engine.num_bindings
+        bindings[in_idx] = int(input_tensor.data_ptr())
+        bindings[out_idx] = int(output_tensor.data_ptr())
+        if not self._context.execute_async_v2(bindings=bindings, stream_handle=stream_ptr):
+            raise RuntimeError(
+                f"TensorRT 8.6 execute_async_v2 failed for input {in_shape}."
+            )
+        return output_tensor
+
+    def _upload_batch_to_nchw_on_device(
+        self,
+        frames: list[np.ndarray],
+        *,
+        input_format: OutputPixelFormat,
+        color_space: str | None,
+        device: Any,
+        in_dtype: Any,
+        torch_mod: Any,
+    ) -> tuple[Any, int, int]:
+        """Upload RGB24 or NV12 host frames to a contiguous GPU (B, 3, H, W) tensor."""
+        batch_size = len(frames)
+        if input_format == "nv12":
+            if batch_size == 1:
+                contiguous_in = np.ascontiguousarray(frames[0])
+                orig_h = (contiguous_in.shape[0] * 2) // 3
+                orig_w = contiguous_in.shape[1]
+                pinned_in = self._get_pinned_in_buffer(contiguous_in.shape, torch_mod)
+                if pinned_in is not None and hasattr(pinned_in, "copy_"):
+                    pinned_in.copy_(torch_mod.from_numpy(contiguous_in))
+                    nv12_gpu = pinned_in.to(device=device, non_blocking=True)
+                else:
+                    nv12_gpu = torch_mod.from_numpy(contiguous_in).to(device=device)
+            else:
+                stacked_in = np.ascontiguousarray(np.stack(frames, axis=0))
+                orig_h = (stacked_in.shape[1] * 2) // 3
+                orig_w = stacked_in.shape[2]
+                pinned_in = self._get_pinned_in_buffer(stacked_in.shape, torch_mod)
+                if pinned_in is not None and hasattr(pinned_in, "copy_"):
+                    pinned_in.copy_(torch_mod.from_numpy(stacked_in))
+                    nv12_gpu = pinned_in.to(device=device, non_blocking=True)
+                else:
+                    nv12_gpu = torch_mod.from_numpy(stacked_in).to(device=device)
+
+            rgb_gpu = _nv12_to_rgb_nchw_on_device(nv12_gpu, color_space, in_dtype, torch_mod)
+            if rgb_gpu is not None:
+                return rgb_gpu, orig_h, orig_w
+            # Fallback for minimal stub tensors without GPU indexing ops
+            frames = [nv12_to_rgb_np(f, color_space=color_space) for f in frames]
+
+        if batch_size == 1:
+            contiguous_in = np.ascontiguousarray(frames[0])
+            orig_h, orig_w = contiguous_in.shape[:2]
+            pinned_in = self._get_pinned_in_buffer(contiguous_in.shape, torch_mod)
+            if pinned_in is not None and hasattr(pinned_in, "copy_"):
+                pinned_in.copy_(torch_mod.from_numpy(contiguous_in))
+                input_tensor = (
+                    pinned_in.to(device=device, non_blocking=True)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .to(dtype=in_dtype)
+                    .div_(255.0)
+                    .contiguous()
+                )
+            else:
+                input_tensor = (
+                    torch_mod.from_numpy(contiguous_in)
+                    .to(device=device)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .to(dtype=in_dtype)
+                    .div_(255.0)
+                    .contiguous()
+                )
+            return input_tensor, orig_h, orig_w
+
+        stacked_in = np.ascontiguousarray(np.stack(frames, axis=0))
+        orig_h, orig_w = stacked_in.shape[1], stacked_in.shape[2]
+        pinned_in = self._get_pinned_in_buffer(stacked_in.shape, torch_mod)
+        if pinned_in is not None and hasattr(pinned_in, "copy_"):
+            pinned_in.copy_(torch_mod.from_numpy(stacked_in))
+            input_tensor = (
+                pinned_in.to(device=device, non_blocking=True)
+                .permute(0, 3, 1, 2)
+                .to(dtype=in_dtype)
+                .div_(255.0)
+                .contiguous()
+            )
+        else:
+            input_tensor = (
+                torch_mod.from_numpy(stacked_in)
+                .to(device=device)
+                .permute(0, 3, 1, 2)
+                .to(dtype=in_dtype)
+                .div_(255.0)
+                .contiguous()
+            )
+        return input_tensor, orig_h, orig_w
+
+    def _finalize_device_output(
+        self,
+        output_tensor: Any,
+        *,
+        batch_size: int,
+        crop_h: int,
+        crop_w: int,
+        target_size: tuple[int, int] | None,
+        output_format: OutputPixelFormat,
+        color_space: str | None,
+        stream: Any,
+        torch_mod: Any,
+    ) -> list[np.ndarray]:
+        """Crop, resize, convert RGB->NV12 on device, and download via pinned memory."""
+        out_shape = tuple(int(d) for d in output_tensor.shape)
+        cropped_on_gpu = False
+        if (crop_h < out_shape[2] or crop_w < out_shape[3]) and hasattr(
+            output_tensor, "__getitem__"
+        ):
+            output_tensor = output_tensor[:, :, :crop_h, :crop_w]
+            cropped_on_gpu = True
+
+        resized_on_gpu = False
+        if target_size is not None:
+            before_shape = tuple(int(d) for d in output_tensor.shape)
+            output_tensor = _resize_tensor_nchw_on_device(output_tensor, target_size, torch_mod)
+            after_shape = tuple(int(d) for d in output_tensor.shape)
+            resized_on_gpu = (
+                after_shape[3] == target_size[0] and after_shape[2] == target_size[1]
+            ) or (before_shape[3] == target_size[0] and before_shape[2] == target_size[1])
+
+        converted_nv12_on_gpu = False
+        if output_format == "nv12" and (target_size is None or resized_on_gpu):
+            nv12_tensor = _rgb_nchw_to_nv12_on_device(output_tensor, color_space, torch_mod)
+            if nv12_tensor is not None:
+                converted_nv12_on_gpu = True
+                out_u8 = nv12_tensor.squeeze(0) if batch_size == 1 else nv12_tensor
+
+        if not converted_nv12_on_gpu:
+            if batch_size == 1:
+                out_u8 = (
+                    output_tensor.squeeze(0)
+                    .to(dtype=torch_mod.float32)
+                    .clamp_(0.0, 1.0)
+                    .mul_(255.0)
+                    .round_()
+                    .to(dtype=torch_mod.uint8)
+                    .permute(1, 2, 0)
+                    .contiguous()
+                )
+            else:
+                out_u8 = (
+                    output_tensor.to(dtype=torch_mod.float32)
+                    .clamp_(0.0, 1.0)
+                    .mul_(255.0)
+                    .round_()
+                    .to(dtype=torch_mod.uint8)
+                    .permute(0, 2, 3, 1)
+                    .contiguous()
+                )
+
+        out_tensor_shape = tuple(int(d) for d in out_u8.shape)
+        pinned_out = self._get_pinned_out_buffer(out_tensor_shape, torch_mod)
+        if pinned_out is not None and hasattr(pinned_out, "copy_"):
+            pinned_out.copy_(out_u8, non_blocking=True)
+            stream.synchronize()
+            out_np = np.ascontiguousarray(pinned_out.numpy().copy())
+        else:
+            stream.synchronize()
+            out_np = np.ascontiguousarray(out_u8.cpu().numpy())
+
+        if converted_nv12_on_gpu:
+            if batch_size == 1:
+                return [out_np]
+            return [np.ascontiguousarray(out_np[i]) for i in range(batch_size)]
+
+        results: list[np.ndarray] = (
+            [out_np]
+            if batch_size == 1
+            else [np.ascontiguousarray(out_np[i]) for i in range(batch_size)]
+        )
+        finalized: list[np.ndarray] = []
+        for frame_out in results:
+            if not resized_on_gpu and not cropped_on_gpu:
+                frame_out = np.ascontiguousarray(frame_out[:crop_h, :crop_w])
+            if target_size is not None and (
+                frame_out.shape[1] != target_size[0] or frame_out.shape[0] != target_size[1]
+            ):
+                frame_out = resize_frame(frame_out, target_size[0], target_size[1])
+            if output_format == "nv12":
+                frame_out = rgb_to_nv12_np(frame_out, color_space=color_space)
+            finalized.append(frame_out)
+        return finalized
+
     def _infer_batch_frames(
         self,
         frames_rgb: list[np.ndarray],
@@ -487,6 +735,7 @@ class TensorRTBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> list[np.ndarray]:
         import torch  # type: ignore[import-untyped]
 
@@ -502,212 +751,221 @@ class TensorRTBackend(UpscaleBackend):
             device = torch.device(f"cuda:{self._gpu.index}")
             stream = self._next_stream(torch, device)
 
-            padded_list: list[np.ndarray] = []
-            orig_h = 0
-            orig_w = 0
-            for frame_rgb in frames_rgb:
-                padded_rgb, orig_h, orig_w = pad_frame_for_profile(
-                    frame_rgb,
-                    min_height=self._profile_min_h,
-                    min_width=self._profile_min_w,
-                    max_height=self._profile_max_h,
-                    max_width=self._profile_max_w,
-                )
-                padded_list.append(padded_rgb)
-
-            in_h, in_w = padded_list[0].shape[:2]
-            if in_h > self._profile_max_h or in_w > self._profile_max_w:
-                raise RuntimeError(
-                    f"Input tile {in_w}x{in_h} exceeds TensorRT engine profile max "
-                    f"{self._profile_max_w}x{self._profile_max_h}."
-                )
-
             in_dtype = self._input_dtype or torch.float32
             out_dtype = self._output_dtype or torch.float32
             stream_ptr = int(stream.cuda_stream)
 
             with torch.cuda.stream(stream):
-                if batch_size == 1:
-                    contiguous_in = np.ascontiguousarray(padded_list[0])
-                    pinned_in = self._get_pinned_in_buffer((1, in_h, in_w), torch)
-                    if pinned_in is not None and hasattr(pinned_in, "copy_"):
-                        pinned_in.copy_(torch.from_numpy(contiguous_in))
-                        input_tensor = (
-                            pinned_in.to(device=device, non_blocking=True)
-                            .permute(2, 0, 1)
-                            .unsqueeze(0)
-                            .to(dtype=in_dtype)
-                            .div_(255.0)
-                            .contiguous()
+                if input_format == "rgb24":
+                    padded_list: list[np.ndarray] = []
+                    orig_h = 0
+                    orig_w = 0
+                    for frame_rgb in frames_rgb:
+                        padded_rgb, orig_h, orig_w = pad_frame_for_profile(
+                            frame_rgb,
+                            min_height=self._profile_min_h,
+                            min_width=self._profile_min_w,
+                            max_height=self._profile_max_h,
+                            max_width=self._profile_max_w,
                         )
-                    else:
-                        input_tensor = (
-                            torch.from_numpy(contiguous_in)
-                            .to(device=device)
-                            .permute(2, 0, 1)
-                            .unsqueeze(0)
-                            .to(dtype=in_dtype)
-                            .div_(255.0)
-                            .contiguous()
-                        )
-                else:
-                    stacked_in = np.ascontiguousarray(np.stack(padded_list, axis=0))
-                    pinned_in = self._get_pinned_in_buffer((batch_size, in_h, in_w), torch)
-                    if pinned_in is not None and hasattr(pinned_in, "copy_"):
-                        pinned_in.copy_(torch.from_numpy(stacked_in))
-                        input_tensor = (
-                            pinned_in.to(device=device, non_blocking=True)
-                            .permute(0, 3, 1, 2)
-                            .to(dtype=in_dtype)
-                            .div_(255.0)
-                            .contiguous()
-                        )
-                    else:
-                        input_tensor = (
-                            torch.from_numpy(stacked_in)
-                            .to(device=device)
-                            .permute(0, 3, 1, 2)
-                            .to(dtype=in_dtype)
-                            .div_(255.0)
-                            .contiguous()
-                        )
-
-                in_shape = tuple(int(d) for d in input_tensor.shape)
-
-                if self._trt_major >= 10:
-                    if not self._context.set_input_shape(self._input_name, in_shape):
-                        raise RuntimeError(
-                            f"TensorRT set_input_shape failed for {self._input_name}={in_shape} "
-                            f"(profile {self._profile_min_h}x{self._profile_min_w}.."
-                            f"{self._profile_max_h}x{self._profile_max_w}, "
-                            f"max_batch={self._profile_max_batch})."
-                        )
-                    raw_out_shape = self._context.get_tensor_shape(self._output_name)
-                    out_shape = tuple(int(d) for d in raw_out_shape)
-                    if len(out_shape) != 4 or any(d <= 0 for d in out_shape):
-                        raise RuntimeError(
-                            f"Invalid TensorRT output shape {out_shape} for input {in_shape}."
-                        )
-                    output_tensor = torch.empty(out_shape, device=device, dtype=out_dtype)
-                    self._context.set_tensor_address(
-                        self._input_name, int(input_tensor.data_ptr())
+                        padded_list.append(padded_rgb)
+                    input_tensor, _, _ = self._upload_batch_to_nchw_on_device(
+                        padded_list,
+                        input_format="rgb24",
+                        color_space=color_space,
+                        device=device,
+                        in_dtype=in_dtype,
+                        torch_mod=torch,
                     )
-                    self._context.set_tensor_address(
-                        self._output_name, int(output_tensor.data_ptr())
-                    )
-                    if not self._context.execute_async_v3(stream_ptr):
-                        raise RuntimeError(
-                            f"TensorRT 10.x execute_async_v3 failed for input {in_shape}."
-                        )
+                    in_h, in_w = padded_list[0].shape[:2]
                 else:
-                    in_idx = self._engine.get_binding_index(self._input_name)
-                    out_idx = self._engine.get_binding_index(self._output_name)
-                    if not self._context.set_binding_shape(in_idx, in_shape):
-                        raise RuntimeError(
-                            f"TensorRT 8.6 set_binding_shape failed for {in_shape}."
-                        )
-                    out_shape = tuple(int(d) for d in self._context.get_binding_shape(out_idx))
-                    if len(out_shape) != 4 or any(d <= 0 for d in out_shape):
-                        raise RuntimeError(
-                            f"Invalid TensorRT 8.6 output shape {out_shape} for input {in_shape}."
-                        )
-                    output_tensor = torch.empty(out_shape, device=device, dtype=out_dtype)
-                    bindings = [0] * self._engine.num_bindings
-                    bindings[in_idx] = int(input_tensor.data_ptr())
-                    bindings[out_idx] = int(output_tensor.data_ptr())
-                    if not self._context.execute_async_v2(
-                        bindings=bindings, stream_handle=stream_ptr
-                    ):
-                        raise RuntimeError(
-                            f"TensorRT 8.6 execute_async_v2 failed for input {in_shape}."
-                        )
+                    input_tensor, orig_h, orig_w = self._upload_batch_to_nchw_on_device(
+                        frames_rgb,
+                        input_format="nv12",
+                        color_space=color_space,
+                        device=device,
+                        in_dtype=in_dtype,
+                        torch_mod=torch,
+                    )
+                    in_h = int(input_tensor.shape[2])
+                    in_w = int(input_tensor.shape[3])
+                    pad_h = max(0, self._profile_min_h - in_h)
+                    pad_w = max(0, self._profile_min_w - in_w)
+                    if pad_h > 0 or pad_w > 0:
+                        input_tensor = torch.nn.functional.pad(
+                            input_tensor, (0, pad_w, 0, pad_h), mode="replicate"
+                        ).contiguous()
+                        in_h += pad_h
+                        in_w += pad_w
 
+                if in_h > self._profile_max_h or in_w > self._profile_max_w:
+                    raise RuntimeError(
+                        f"Input tile {in_w}x{in_h} exceeds TensorRT engine profile max "
+                        f"{self._profile_max_w}x{self._profile_max_h}."
+                    )
+
+                output_tensor = self._execute_trt_tensor(
+                    input_tensor,
+                    device=device,
+                    out_dtype=out_dtype,
+                    stream_ptr=stream_ptr,
+                    torch_mod=torch,
+                )
+                out_shape = tuple(int(d) for d in output_tensor.shape)
                 actual_scale = max(1, out_shape[2] // in_h)
                 if actual_scale != self._scale:
                     self._scale = actual_scale
 
-                crop_h = orig_h * self._scale
-                crop_w = orig_w * self._scale
-                cropped_on_gpu = False
-                if (crop_h < out_shape[2] or crop_w < out_shape[3]) and hasattr(
-                    output_tensor, "__getitem__"
-                ):
-                    output_tensor = output_tensor[:, :, :crop_h, :crop_w]
-                    cropped_on_gpu = True
+                return self._finalize_device_output(
+                    output_tensor,
+                    batch_size=batch_size,
+                    crop_h=orig_h * self._scale,
+                    crop_w=orig_w * self._scale,
+                    target_size=target_size,
+                    output_format=output_format,
+                    color_space=color_space,
+                    stream=stream,
+                    torch_mod=torch,
+                )
 
-                resized_on_gpu = False
-                if target_size is not None:
-                    before_shape = tuple(int(d) for d in output_tensor.shape)
-                    output_tensor = _resize_tensor_nchw_on_device(
-                        output_tensor, target_size, torch
+    def _infer_tiled_on_device(
+        self,
+        frame: np.ndarray,
+        tile_cfg: TileConfig,
+        *,
+        target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
+    ) -> np.ndarray | None:
+        """Run tiled inference, stitching, resize, and NV12 conversion entirely on CUDA GPU."""
+        import torch  # type: ignore[import-untyped]
+
+        nn_mod = getattr(torch, "nn", None)
+        functional = getattr(nn_mod, "functional", None) if nn_mod is not None else None
+        if not hasattr(torch, "cat") or functional is None or not hasattr(functional, "pad"):
+            return None
+
+        with self._infer_lock:
+            if self._context is None or self._engine is None:
+                raise RuntimeError("TensorRTBackend.load_model must be called before inference.")
+
+            torch.cuda.set_device(self._gpu.index)
+            device = torch.device(f"cuda:{self._gpu.index}")
+            stream = self._next_stream(torch, device)
+            in_dtype = self._input_dtype or torch.float32
+            out_dtype = self._output_dtype or torch.float32
+            stream_ptr = int(stream.cuda_stream)
+
+            try:
+                with torch.cuda.stream(stream):
+                    full_in, height, width = self._upload_batch_to_nchw_on_device(
+                        [frame],
+                        input_format=input_format,
+                        color_space=color_space,
+                        device=device,
+                        in_dtype=in_dtype,
+                        torch_mod=torch,
                     )
-                    after_shape = tuple(int(d) for d in output_tensor.shape)
-                    resized_on_gpu = (
-                        after_shape[3] == target_size[0] and after_shape[2] == target_size[1]
-                    ) or (before_shape[3] == target_size[0] and before_shape[2] == target_size[1])
+                    tile_size = tile_cfg.tile_size
+                    overlap = min(max(tile_cfg.overlap, 0), tile_size // 4)
+                    tiles_y = math.ceil(height / tile_size)
+                    tiles_x = math.ceil(width / tile_size)
 
-                converted_nv12_on_gpu = False
-                if output_format == "nv12" and (target_size is None or resized_on_gpu):
-                    nv12_tensor = _rgb_nchw_to_nv12_on_device(output_tensor, color_space, torch)
-                    if nv12_tensor is not None:
-                        converted_nv12_on_gpu = True
-                        out_u8 = nv12_tensor.squeeze(0) if batch_size == 1 else nv12_tensor
+                    # Group tiles by padded (H, W) so equal-sized tiles execute in TRT batches!
+                    groups: dict[
+                        tuple[int, int],
+                        list[tuple[Any, int, int, int, int, int, int, int, int]],
+                    ] = {}
+                    for ty in range(tiles_y):
+                        for tx in range(tiles_x):
+                            ofs_y = ty * tile_size
+                            ofs_x = tx * tile_size
+                            end_y = min(ofs_y + tile_size, height)
+                            end_x = min(ofs_x + tile_size, width)
 
-                if not converted_nv12_on_gpu:
-                    if batch_size == 1:
-                        out_u8 = (
-                            output_tensor.squeeze(0)
-                            .to(dtype=torch.float32)
-                            .clamp_(0.0, 1.0)
-                            .mul_(255.0)
-                            .round_()
-                            .to(dtype=torch.uint8)
-                            .permute(1, 2, 0)
-                            .contiguous()
-                        )
-                    else:
-                        out_u8 = (
-                            output_tensor.to(dtype=torch.float32)
-                            .clamp_(0.0, 1.0)
-                            .mul_(255.0)
-                            .round_()
-                            .to(dtype=torch.uint8)
-                            .permute(0, 2, 3, 1)
-                            .contiguous()
-                        )
+                            in_sy = max(ofs_y - overlap, 0)
+                            in_sx = max(ofs_x - overlap, 0)
+                            in_ey = min(end_y + overlap, height)
+                            in_ex = min(end_x + overlap, width)
 
-                out_tensor_shape = tuple(int(d) for d in out_u8.shape)
-                pinned_out = self._get_pinned_out_buffer(out_tensor_shape, torch)
-                if pinned_out is not None and hasattr(pinned_out, "copy_"):
-                    pinned_out.copy_(out_u8, non_blocking=True)
-                    stream.synchronize()
-                    out_np = np.ascontiguousarray(pinned_out.numpy().copy())
-                else:
-                    stream.synchronize()
-                    out_np = np.ascontiguousarray(out_u8.cpu().numpy())
+                            tile_t = full_in[:, :, in_sy:in_ey, in_sx:in_ex]
+                            th = in_ey - in_sy
+                            tw = in_ex - in_sx
+                            pad_h = max(0, self._profile_min_h - th)
+                            pad_w = max(0, self._profile_min_w - tw)
+                            if pad_h > 0 or pad_w > 0:
+                                tile_t = functional.pad(
+                                    tile_t, (0, pad_w, 0, pad_h), mode="replicate"
+                                )
+                            key = (th + pad_h, tw + pad_w)
+                            groups.setdefault(key, []).append(
+                                (tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw)
+                            )
 
-            if converted_nv12_on_gpu:
-                if batch_size == 1:
-                    return [out_np]
-                return [np.ascontiguousarray(out_np[i]) for i in range(batch_size)]
+                    canvas: Any = None
+                    max_b = max(1, self._profile_max_batch)
+                    for (ph, _pw), items in groups.items():
+                        for idx in range(0, len(items), max_b):
+                            chunk = items[idx : idx + max_b]
+                            batch_t = torch.cat([c[0] for c in chunk], dim=0).contiguous()
+                            out_chunk = self._execute_trt_tensor(
+                                batch_t,
+                                device=device,
+                                out_dtype=out_dtype,
+                                stream_ptr=stream_ptr,
+                                torch_mod=torch,
+                            )
+                            actual_scale = max(1, int(out_chunk.shape[2]) // ph)
+                            if actual_scale != self._scale:
+                                self._scale = actual_scale
+                            if canvas is None:
+                                canvas = torch.empty(
+                                    (1, 3, height * self._scale, width * self._scale),
+                                    device=device,
+                                    dtype=out_dtype,
+                                )
+                            s = self._scale
+                            for b_i, (
+                                _t,
+                                ofs_y,
+                                end_y,
+                                ofs_x,
+                                end_x,
+                                in_sy,
+                                in_sx,
+                                _th,
+                                _tw,
+                            ) in enumerate(chunk):
+                                cy0 = (ofs_y - in_sy) * s
+                                cx0 = (ofs_x - in_sx) * s
+                                cy1 = cy0 + (end_y - ofs_y) * s
+                                cx1 = cx0 + (end_x - ofs_x) * s
+                                canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = (
+                                    out_chunk[b_i, :, cy0:cy1, cx0:cx1]
+                                )
 
-            results: list[np.ndarray] = (
-                [out_np]
-                if batch_size == 1
-                else [np.ascontiguousarray(out_np[i]) for i in range(batch_size)]
-            )
-            finalized: list[np.ndarray] = []
-            for frame_out in results:
-                if not resized_on_gpu and not cropped_on_gpu:
-                    frame_out = np.ascontiguousarray(frame_out[:crop_h, :crop_w])
-                if target_size is not None and (
-                    frame_out.shape[1] != target_size[0] or frame_out.shape[0] != target_size[1]
-                ):
-                    frame_out = resize_frame(frame_out, target_size[0], target_size[1])
-                if output_format == "nv12":
-                    frame_out = rgb_to_nv12_np(frame_out, color_space=color_space)
-                finalized.append(frame_out)
-            return finalized
+                    assert canvas is not None
+                    return self._finalize_device_output(
+                        canvas,
+                        batch_size=1,
+                        crop_h=height * self._scale,
+                        crop_w=width * self._scale,
+                        target_size=target_size,
+                        output_format=output_format,
+                        color_space=color_space,
+                        stream=stream,
+                        torch_mod=torch,
+                    )[0]
+            except Exception as exc:
+                if "OutOfMemoryError" in type(exc).__name__ or "out of memory" in str(exc).lower():
+                    logger.warning(
+                        "GPU tiled stitching ran out of VRAM (%s); falling back to CPU stitching.",
+                        exc,
+                    )
+                    torch.cuda.empty_cache()
+                    return None
+                raise
 
     def _infer_single_frame(
         self,
@@ -716,12 +974,14 @@ class TensorRTBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
         return self._infer_batch_frames(
             [frame_rgb],
             target_size=target_size,
             output_format=output_format,
             color_space=color_space,
+            input_format=input_format,
         )[0]
 
     def upscale_frame(
@@ -731,8 +991,13 @@ class TensorRTBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
-        in_h, in_w = frame_rgb.shape[:2]
+        if input_format == "nv12":
+            in_h = (frame_rgb.shape[0] * 2) // 3
+            in_w = frame_rgb.shape[1]
+        else:
+            in_h, in_w = frame_rgb.shape[:2]
         tile_cfg = effective_tile_config_for_profile(
             self._tile_config,
             in_h,
@@ -749,10 +1014,27 @@ class TensorRTBackend(UpscaleBackend):
                 target_size=target_size,
                 output_format=output_format,
                 color_space=color_space,
+                input_format=input_format,
             )
 
-        stitched = run_tiled_inference(
+        gpu_tiled = self._infer_tiled_on_device(
             frame_rgb,
+            tile_cfg,
+            target_size=target_size,
+            output_format=output_format,
+            color_space=color_space,
+            input_format=input_format,
+        )
+        if gpu_tiled is not None:
+            return gpu_tiled
+
+        src_rgb = (
+            nv12_to_rgb_np(frame_rgb, color_space=color_space)
+            if input_format == "nv12"
+            else frame_rgb
+        )
+        stitched = run_tiled_inference(
+            src_rgb,
             self._infer_single_frame,
             self._scale,
             tile_cfg,
@@ -772,6 +1054,7 @@ class TensorRTBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> list[np.ndarray]:
         if not frames_rgb:
             return []
@@ -782,11 +1065,17 @@ class TensorRTBackend(UpscaleBackend):
                     target_size=target_size,
                     output_format=output_format,
                     color_space=color_space,
+                    input_format=input_format,
                 )
                 for f in frames_rgb
             ]
 
-        in_h, in_w = frames_rgb[0].shape[:2]
+        first_shape = frames_rgb[0].shape
+        if input_format == "nv12":
+            in_h = (first_shape[0] * 2) // 3
+            in_w = first_shape[1]
+        else:
+            in_h, in_w = first_shape[:2]
         tile_cfg = effective_tile_config_for_profile(
             self._tile_config,
             in_h,
@@ -797,13 +1086,14 @@ class TensorRTBackend(UpscaleBackend):
         needs_tiling = tile_cfg.tile_size > 0 and (
             in_h > tile_cfg.tile_size or in_w > tile_cfg.tile_size
         )
-        if needs_tiling or any(f.shape[:2] != (in_h, in_w) for f in frames_rgb):
+        if needs_tiling or any(f.shape != first_shape for f in frames_rgb):
             return [
                 self.upscale_frame(
                     f,
                     target_size=target_size,
                     output_format=output_format,
                     color_space=color_space,
+                    input_format=input_format,
                 )
                 for f in frames_rgb
             ]
@@ -818,6 +1108,7 @@ class TensorRTBackend(UpscaleBackend):
                     target_size=target_size,
                     output_format=output_format,
                     color_space=color_space,
+                    input_format=input_format,
                 )
             )
         return results

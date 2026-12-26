@@ -13,6 +13,7 @@ from aiupscale_worker.backends.base import (
     OutputPixelFormat,
     TileConfig,
     UpscaleBackend,
+    nv12_to_rgb_np,
     rgb_to_nv12_np,
     run_tiled_inference,
     ycbcr_matrix_coeffs,
@@ -20,6 +21,59 @@ from aiupscale_worker.backends.base import (
 from aiupscale_worker.pipeline.resize import resize_frame
 
 logger = logging.getLogger(__name__)
+
+
+def _nv12_to_rgb_nchw_on_device(
+    nv12_u8: Any,
+    color_space: str | None,
+    out_dtype: Any,
+    torch_mod: Any,
+) -> Any | None:
+    """Convert a (B, H*3//2, W) uint8 NV12 GPU tensor to (B, 3, H, W) float [0,1] RGB on device."""
+    if len(nv12_u8.shape) == 2:
+        nv12_u8 = nv12_u8.unsqueeze(0)
+    if len(nv12_u8.shape) != 3:
+        return None
+    b_dim, h_total, w_dim = (int(d) for d in nv12_u8.shape)
+    if h_total <= 0 or w_dim <= 0 or (h_total % 3 != 0) or (w_dim % 2 != 0):
+        return None
+    if not (hasattr(nv12_u8, "__getitem__") and hasattr(torch_mod, "stack")):
+        return None
+
+    h_dim = (h_total * 2) // 3
+    kr, kg, kb = ycbcr_matrix_coeffs(color_space)
+
+    y_f = nv12_u8[:, :h_dim, :].to(dtype=torch_mod.float32)
+    uv = nv12_u8[:, h_dim:, :]
+    u_sub = uv[:, :, 0::2].to(dtype=torch_mod.float32)
+    v_sub = uv[:, :, 1::2].to(dtype=torch_mod.float32)
+
+    nn_mod = getattr(torch_mod, "nn", None)
+    functional = getattr(nn_mod, "functional", None) if nn_mod is not None else None
+    interpolate = getattr(functional, "interpolate", None) if functional is not None else None
+    if interpolate is not None:
+        uv_2ch = torch_mod.stack((u_sub, v_sub), dim=1)
+        uv_up = interpolate(uv_2ch, size=(h_dim, w_dim), mode="bilinear", align_corners=False)
+        u_f = uv_up[:, 0, :, :]
+        v_f = uv_up[:, 1, :, :]
+    elif hasattr(u_sub, "repeat_interleave"):
+        u_f = u_sub.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+        v_f = v_sub.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+    else:
+        return None
+
+    y_norm = (y_f - 16.0) * (1.0 / 219.0)
+    cb = (u_f - 128.0) * (1.0 / 224.0)
+    cr = (v_f - 128.0) * (1.0 / 224.0)
+
+    r = y_norm + (cr * (2.0 * (1.0 - kr)))
+    b = y_norm + (cb * (2.0 * (1.0 - kb)))
+    g = (
+        y_norm
+        - (cr * (2.0 * kr * (1.0 - kr) / kg))
+        - (cb * (2.0 * kb * (1.0 - kb) / kg))
+    )
+    return torch_mod.stack((r, g, b), dim=1).clamp(0.0, 1.0).to(dtype=out_dtype).contiguous()
 
 
 def _rgb_nchw_to_nv12_on_device(
@@ -45,7 +99,15 @@ def _rgb_nchw_to_nv12_on_device(
         return None
 
     kr, kg, kb = ycbcr_matrix_coeffs(color_space)
-    rgb = tensor_nchw.to(dtype=torch_mod.float32).clamp(0.0, 1.0)
+    is_cuda_fp16 = (
+        getattr(tensor_nchw, "dtype", None) == getattr(torch_mod, "float16", None)
+        and getattr(getattr(tensor_nchw, "device", None), "type", None) == "cuda"
+    )
+    rgb = (
+        tensor_nchw.clamp(0.0, 1.0)
+        if is_cuda_fp16
+        else tensor_nchw.to(dtype=torch_mod.float32).clamp(0.0, 1.0)
+    )
     r = rgb[:, 0, :, :]
     g = rgb[:, 1, :, :]
     b = rgb[:, 2, :, :]
@@ -99,10 +161,14 @@ def _resize_tensor_nchw_on_device(
     if interpolate is None:
         return tensor_nchw
 
-    float_t = tensor_nchw.to(dtype=torch_mod.float32)
+    is_cuda_fp16 = (
+        getattr(tensor_nchw, "dtype", None) == getattr(torch_mod, "float16", None)
+        and getattr(getattr(tensor_nchw, "device", None), "type", None) == "cuda"
+    )
+    work_t = tensor_nchw if is_cuda_fp16 else tensor_nchw.to(dtype=torch_mod.float32)
     try:
         return interpolate(
-            float_t,
+            work_t,
             size=(out_h, out_w),
             mode="bicubic",
             align_corners=False,
@@ -110,7 +176,7 @@ def _resize_tensor_nchw_on_device(
         )
     except TypeError:
         return interpolate(
-            float_t,
+            work_t,
             size=(out_h, out_w),
             mode="bicubic",
             align_corners=False,
@@ -151,6 +217,10 @@ class PyTorchBackend(UpscaleBackend):
 
     @property
     def supports_nv12_output(self) -> bool:
+        return self._device is not None and getattr(self._device, "type", "cpu") == "cuda"
+
+    @property
+    def supports_nv12_input(self) -> bool:
         return self._device is not None and getattr(self._device, "type", "cpu") == "cuda"
 
     @property
@@ -207,6 +277,7 @@ class PyTorchBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
@@ -217,22 +288,37 @@ class PyTorchBackend(UpscaleBackend):
             if self._device.type == "cuda":
                 torch.cuda.set_device(self._device)
 
-            tensor = (
-                torch.from_numpy(np.ascontiguousarray(frame_rgb))
-                .to(device=self._device)
-                .permute(2, 0, 1)
-                .unsqueeze(0)
-                .to(dtype=self._dtype)
-                .div_(255.0)
-                .contiguous()
-            )
+            if input_format == "nv12":
+                nv12_t = torch.from_numpy(np.ascontiguousarray(frame_rgb)).to(device=self._device)
+                tensor = _nv12_to_rgb_nchw_on_device(nv12_t, color_space, self._dtype, torch)
+                if tensor is None:
+                    rgb_fallback = nv12_to_rgb_np(frame_rgb, color_space=color_space)
+                    tensor = (
+                        torch.from_numpy(rgb_fallback)
+                        .to(device=self._device)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(dtype=self._dtype)
+                        .div_(255.0)
+                        .contiguous()
+                    )
+            else:
+                tensor = (
+                    torch.from_numpy(np.ascontiguousarray(frame_rgb))
+                    .to(device=self._device)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    .to(dtype=self._dtype)
+                    .div_(255.0)
+                    .contiguous()
+                )
             with torch.inference_mode():
                 out = self._model(tensor)
                 out = _resize_tensor_nchw_on_device(out, target_size, torch)
                 if output_format == "nv12":
-                    nv12_t = _rgb_nchw_to_nv12_on_device(out, color_space, torch)
-                    if nv12_t is not None:
-                        return np.ascontiguousarray(nv12_t.squeeze(0).cpu().numpy())
+                    nv12_out = _rgb_nchw_to_nv12_on_device(out, color_space, torch)
+                    if nv12_out is not None:
+                        return np.ascontiguousarray(nv12_out.squeeze(0).cpu().numpy())
             out_np = (
                 out.squeeze(0)
                 .to(dtype=torch.float32)
@@ -256,10 +342,15 @@ class PyTorchBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
-        in_h, in_w = frame_rgb.shape[:2]
+        if input_format == "nv12":
+            in_h = (frame_rgb.shape[0] * 2) // 3
+            in_w = frame_rgb.shape[1]
+        else:
+            in_h, in_w = frame_rgb.shape[:2]
         needs_tiling = (
             self._tile_config.tile_size > 0
             and (in_h > self._tile_config.tile_size or in_w > self._tile_config.tile_size)
@@ -272,12 +363,18 @@ class PyTorchBackend(UpscaleBackend):
                     target_size=target_size,
                     output_format=output_format,
                     color_space=color_space,
+                    input_format=input_format,
                 )
                 if output_format == "nv12":
                     return out
             else:
+                src_rgb = (
+                    nv12_to_rgb_np(frame_rgb, color_space=color_space)
+                    if input_format == "nv12"
+                    else frame_rgb
+                )
                 out = run_tiled_inference(
-                    frame_rgb,
+                    src_rgb,
                     self._infer_single_tensor,
                     self._scale,
                     self._tile_config,
@@ -287,8 +384,13 @@ class PyTorchBackend(UpscaleBackend):
             fallback_tile = TileConfig(tile_size=384, overlap=16)
             logger.warning("CUDA OOM during PyTorch inference; retrying with 384px tiles.")
             self._tile_config = fallback_tile
+            src_rgb = (
+                nv12_to_rgb_np(frame_rgb, color_space=color_space)
+                if input_format == "nv12"
+                else frame_rgb
+            )
             out = run_tiled_inference(
-                frame_rgb,
+                src_rgb,
                 self._infer_single_tensor,
                 self._scale,
                 fallback_tile,
@@ -309,6 +411,7 @@ class PyTorchBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> list[np.ndarray]:
         if not frames_rgb:
             return []
@@ -319,6 +422,7 @@ class PyTorchBackend(UpscaleBackend):
                     target_size=target_size,
                     output_format=output_format,
                     color_space=color_space,
+                    input_format=input_format,
                 )
                 for f in frames_rgb
             ]
@@ -332,14 +436,30 @@ class PyTorchBackend(UpscaleBackend):
                 torch.cuda.set_device(self._device)
 
             stacked = np.stack(frames_rgb, axis=0)
-            tensor = (
-                torch.from_numpy(np.ascontiguousarray(stacked))
-                .to(device=self._device)
-                .permute(0, 3, 1, 2)
-                .to(dtype=self._dtype)
-                .div_(255.0)
-                .contiguous()
-            )
+            if input_format == "nv12":
+                nv12_t = torch.from_numpy(np.ascontiguousarray(stacked)).to(device=self._device)
+                tensor = _nv12_to_rgb_nchw_on_device(nv12_t, color_space, self._dtype, torch)
+                if tensor is None:
+                    rgb_stack = np.stack(
+                        [nv12_to_rgb_np(f, color_space=color_space) for f in frames_rgb], axis=0
+                    )
+                    tensor = (
+                        torch.from_numpy(np.ascontiguousarray(rgb_stack))
+                        .to(device=self._device)
+                        .permute(0, 3, 1, 2)
+                        .to(dtype=self._dtype)
+                        .div_(255.0)
+                        .contiguous()
+                    )
+            else:
+                tensor = (
+                    torch.from_numpy(np.ascontiguousarray(stacked))
+                    .to(device=self._device)
+                    .permute(0, 3, 1, 2)
+                    .to(dtype=self._dtype)
+                    .div_(255.0)
+                    .contiguous()
+                )
             try:
                 with torch.inference_mode():
                     out = self._model(tensor)
@@ -369,6 +489,7 @@ class PyTorchBackend(UpscaleBackend):
                         target_size=target_size,
                         output_format=output_format,
                         color_space=color_space,
+                        input_format=input_format,
                     )
                     for f in frames_rgb
                 ]

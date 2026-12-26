@@ -6,11 +6,14 @@ Models are **not bundled** in the plugin or Docker images. They are downloaded o
 
 | Model ID | Name | Architecture | Scale | Content | Tier | License | Non-Commercial? |
 |---|---|---|---:|---|---|---|:-:|
+| `2x_digitalfilm_superultracompact` | 2x DigitalFilm SuperUltraCompact (Ultra-Fast Anime) | SRVGGNetCompact | 2× | Animation | Real-time | WTFPL | No |
+| `2x_hfa2k_compact` | 2x HFA2k Compact (Fast Anime) | SRVGGNetCompact | 2× | Animation | Real-time | CC-BY-4.0 | No |
 | `2x_animejanai_v2_span` | 2x ModernSpanimation V1 (SPAN) | SPAN | 2× | Animation | Real-time | MIT | No |
 | `2x_hfa2k_span` | 2x HFA2k SPAN (Anime) | SPAN | 2× | Animation | Real-time | CC-BY-4.0 | No |
 | `2x_realesr_animevideo_v3` | RealESR-AnimeVideo v3 (4x Compact) | SRVGGNetCompact | 4× | Animation | Real-time | BSD-3-Clause | No |
 | `3x_realcugan_conservative` | Real-CUGAN 3x Conservative (Anime) | RealCUGAN | 3× | Animation | Real-time | MIT | No |
 | `4x_animesharp` | 4x AnimeSharp (ESRGAN) | ESRGAN (RRDBNet) | 4× | Animation | Quality (pre-upscale) | CC-BY-4.0 | No |
+| `2x_parimg_compact` | 2x Parimg Compact (Fast Live Action) | SRVGGNetCompact | 2× | Live action | Real-time | CC-BY-4.0 | No |
 | `2x_liveaction_span` | 2x NomosUni SPAN (Live Action) | SPAN | 2× | Live action | Real-time | CC-BY-4.0 | No |
 | `3x_swinir_s` | SwinIR-S 3x (Live Action) | SwinIR | 3× | Live action | Quality (pre-upscale) | Apache-2.0 | No |
 | `4x_realesr_general_v3` | RealESR-General v3 (4x Compact) | SRVGGNetCompact | 4× | Live action | Real-time | BSD-3-Clause | No |

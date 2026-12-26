@@ -32,6 +32,7 @@ public class WebAssetsTests
         Assert.Contains("AIUpscale/Playback/FallbackSwitch", jsText);
         Assert.Contains("detectInitMp4MimeCodec", jsText);
         Assert.Contains("aiu-rt-timeline", jsText);
+        Assert.Contains("scheduleScanDom", jsText);
 
         (byte[] Content, string ContentType)? css = WebAssetProvider.ReadEmbeddedAsset("aiupscale.css");
         Assert.NotNull(css);
@@ -41,6 +42,9 @@ public class WebAssetsTests
         Assert.Contains(".aiu-rt-popover", cssText);
         Assert.Contains(".aiu-rt-timeline", cssText);
         Assert.Contains(".aiu-modal", cssText);
+        // Guard against Qt6 WebEngine / AMD GPU texture leaks over live libmpv playback
+        Assert.DoesNotContain("backdrop-filter", cssText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("@keyframes", cssText, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -55,8 +59,8 @@ public class WebAssetsTests
     {
         string result = IndexHtmlTransformer.InjectScriptTag("<html><body><div/></body></html>");
 
-        Assert.Contains("/AIUpscale/Web/aiupscale.css", result);
-        Assert.Contains("/AIUpscale/Web/aiupscale.js", result);
+        Assert.Contains("/AIUpscale/Web/aiupscale.css?v=", result);
+        Assert.Contains("/AIUpscale/Web/aiupscale.js?v=", result);
         Assert.Equal(result, IndexHtmlTransformer.InjectScriptTag(result));
     }
 

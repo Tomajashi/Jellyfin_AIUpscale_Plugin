@@ -1191,6 +1191,7 @@ public class AIUpscaleController : ControllerBase
                     Codec = request.Codec,
                     Precision = request.Precision,
                     Deinterlace = request.Deinterlace,
+                    DedupMode = request.DedupMode,
                     MediaSourceId = realMediaSourceId ?? item.Id.ToString("N"),
                     AudioStreamOrdinal = audioOrdinal,
                     SubtitleStreamIndex = activeSubIndex,
@@ -1264,7 +1265,8 @@ public class AIUpscaleController : ControllerBase
             ModelId = rtRecord.ModelId,
             ModelExplanation = rtRecord.ModelExplanation,
             Codec = rtRecord.Codec,
-            Precision = rtRecord.Precision
+            Precision = rtRecord.Precision,
+            DedupMode = rtRecord.DedupMode
         });
     }
 
@@ -1356,7 +1358,8 @@ public class AIUpscaleController : ControllerBase
             ModelId = rtRecord.ModelId,
             ModelExplanation = rtRecord.ModelExplanation,
             Codec = rtRecord.Codec,
-            Precision = rtRecord.Precision
+            Precision = rtRecord.Precision,
+            DedupMode = rtRecord.DedupMode
         });
     }
 
@@ -1602,7 +1605,7 @@ public class AIUpscaleController : ControllerBase
             return NotFound();
         }
 
-        Response.Headers.CacheControl = "public, max-age=3600";
+        Response.Headers.CacheControl = "no-cache";
         return File(asset.Value.Content, asset.Value.ContentType);
     }
 
@@ -2034,6 +2037,8 @@ public sealed class SwitchRealtimePlaybackRequest
     public string? Precision { get; set; }
 
     public string? Deinterlace { get; set; }
+
+    public string? DedupMode { get; set; }
 }
 
 /// <summary>
@@ -2090,6 +2095,8 @@ public sealed class SwitchPlaybackResultDto
     public string? Precision { get; set; }
 
     public string? Deinterlace { get; set; }
+
+    public string? DedupMode { get; set; }
 }
 
 /// <summary>

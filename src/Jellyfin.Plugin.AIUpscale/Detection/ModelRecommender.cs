@@ -155,6 +155,14 @@ public sealed class ModelRecommender
                     if (item.Spec.Scale <= 2)
                     {
                         rank += 15;
+                        // At 1080p+ when unbenchmarked, favor lightweight 2x Compact architectures
+                        // over heavier 2x SPAN networks to avoid real-time buffering.
+                        if (source.Height >= 1080 &&
+                            !measuredFps.HasValue &&
+                            string.Equals(item.Spec.Architecture, "SRVGGNetCompact", StringComparison.OrdinalIgnoreCase))
+                        {
+                            rank += 5;
+                        }
                     }
                     else if (item.Spec.Scale >= 4)
                     {

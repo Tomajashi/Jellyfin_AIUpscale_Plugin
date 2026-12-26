@@ -347,8 +347,9 @@ def build_decoder_command(
     deinterlace: DeinterlaceMode = "auto",
     is_interlaced: bool = False,
     high_bit_depth: bool = False,
+    output_pix_fmt: Literal["rgb24", "nv12"] = "rgb24",
 ) -> list[str]:
-    """Build FFmpeg command streaming raw RGB24 (or RGB48LE) frames to stdout."""
+    """Build FFmpeg command streaming raw RGB24, NV12, or RGB48LE frames to stdout."""
     deint_filter, is_ivtc, uses_cuda_filter = resolve_deinterlace_filter(
         deinterlace,
         is_interlaced=is_interlaced,
@@ -368,12 +369,15 @@ def build_decoder_command(
     if max_frames is not None and max_frames > 0:
         cmd.extend(["-frames:v", str(max_frames)])
 
+    use_nv12 = output_pix_fmt == "nv12" and not high_bit_depth
     vf_parts: list[str] = []
     if deint_filter is not None:
         vf_parts.append(deint_filter)
-    matrix = swscale_matrix_name(color_space)
-    if matrix is not None:
-        vf_parts.append(f"scale=in_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int")
+    # Skip CPU swscale YUV->RGB conversion when streaming raw NV12 directly to GPU CSC!
+    if not use_nv12:
+        matrix = swscale_matrix_name(color_space)
+        if matrix is not None:
+            vf_parts.append(f"scale=in_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int")
     if vf_parts:
         cmd.extend(["-vf", ",".join(vf_parts)])
 
@@ -384,13 +388,13 @@ def build_decoder_command(
         cmd.extend(["-fps_mode", "cfr", "-r", fps_rational])
     else:
         cmd.extend(["-fps_mode", "passthrough"])
-    pix_fmt = "rgb48le" if high_bit_depth else "rgb24"
+    pix_fmt = "rgb48le" if high_bit_depth else ("nv12" if use_nv12 else "rgb24")
     cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
     return cmd
 
 
 class FrameDecoder:
-    """Context-managed FFmpeg subprocess yielding RGB24 (or RGB48LE) frames as HxWx3 arrays."""
+    """Context-managed FFmpeg subprocess yielding RGB24, NV12, or RGB48LE frames."""
 
     def __init__(
         self,
@@ -410,7 +414,9 @@ class FrameDecoder:
         deinterlace: DeinterlaceMode = "auto",
         is_interlaced: bool = False,
         high_bit_depth: bool = False,
+        output_pix_fmt: Literal["rgb24", "nv12"] = "rgb24",
     ) -> None:
+        self._use_nv12 = output_pix_fmt == "nv12" and not high_bit_depth
         self._cmd = build_decoder_command(
             video_path,
             ffmpeg_path=ffmpeg_path,
@@ -425,11 +431,15 @@ class FrameDecoder:
             deinterlace=deinterlace,
             is_interlaced=is_interlaced,
             high_bit_depth=high_bit_depth,
+            output_pix_fmt="nv12" if self._use_nv12 else "rgb24",
         )
         self._width = width
         self._height = height
         self._high_bit_depth = high_bit_depth
-        self._frame_bytes = width * height * (6 if high_bit_depth else 3)
+        if self._use_nv12:
+            self._frame_bytes = (width * height * 3) // 2
+        else:
+            self._frame_bytes = width * height * (6 if high_bit_depth else 3)
         self._proc: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> FrameDecoder:
@@ -445,19 +455,27 @@ class FrameDecoder:
         if self._proc is None or self._proc.stdout is None:
             raise RuntimeError("FrameDecoder must be opened via context manager.")
         stream = self._proc.stdout
+        nbytes = self._frame_bytes
         while True:
-            raw = stream.read(self._frame_bytes)
-            if not raw or len(raw) < self._frame_bytes:
+            buf = bytearray(nbytes)
+            view = memoryview(buf)
+            got = 0
+            while got < nbytes:
+                n = stream.readinto(view[got:])
+                if not n:
+                    break
+                got += n
+            if got < nbytes:
                 break
             if self._high_bit_depth:
-                frame16 = np.frombuffer(raw, dtype="<u2").reshape((self._height, self._width, 3))
+                frame16 = np.frombuffer(buf, dtype="<u2").reshape((self._height, self._width, 3))
                 yield (frame16 >> 8).astype(np.uint8, copy=True)
-            else:
-                yield (
-                    np.frombuffer(raw, dtype=np.uint8)
-                    .reshape((self._height, self._width, 3))
-                    .copy()
+            elif self._use_nv12:
+                yield np.frombuffer(buf, dtype=np.uint8).reshape(
+                    ((self._height * 3) // 2, self._width)
                 )
+            else:
+                yield np.frombuffer(buf, dtype=np.uint8).reshape((self._height, self._width, 3))
 
     def terminate(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -500,9 +518,10 @@ def iter_decoded_frames_with_nvdec_fallback(
     deinterlace: DeinterlaceMode = "auto",
     is_interlaced: bool = False,
     high_bit_depth: bool = False,
+    output_pix_fmt: Literal["rgb24", "nv12"] = "rgb24",
     stop_event: threading.Event | None = None,
 ) -> Iterator[np.ndarray]:
-    """Decode RGB24 frames, retrying with software decode if NVDEC fails before frame 1."""
+    """Decode RGB24 or NV12 frames, retrying with software decode if NVDEC fails before frame 1."""
     attempts = [True, False] if use_hwaccel_cuda else [False]
     for idx, hwaccel in enumerate(attempts):
         yielded = 0
@@ -523,6 +542,7 @@ def iter_decoded_frames_with_nvdec_fallback(
                 deinterlace=deinterlace,
                 is_interlaced=is_interlaced,
                 high_bit_depth=high_bit_depth,
+                output_pix_fmt=output_pix_fmt,
             ) as dec:
                 for frame in dec.frames():
                     if stop_event is not None and stop_event.is_set():

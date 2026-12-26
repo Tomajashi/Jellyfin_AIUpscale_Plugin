@@ -27,6 +27,7 @@
       codec: '',
       precision: 'auto',
       deinterlace: 'auto',
+      dedupMode: 'auto',
     },
   };
 
@@ -448,6 +449,8 @@
         await this._appendBufferImmediate(this.initBuffer);
         await this._appendBufferImmediate(this.firstSegmentBuffer);
         this.appendedKeys.add(this.firstSegment.key);
+        this.initBuffer = null;
+        this.firstSegmentBuffer = null;
       });
 
       this._alignPlayheadToBuffered(this.startSeconds);
@@ -717,6 +720,9 @@
         } catch (_) {}
         this.objectUrl = null;
       }
+      this.appendedKeys.clear();
+      this.initBuffer = null;
+      this.firstSegmentBuffer = null;
       this.sourceBuffer = null;
       this.mediaSource = null;
       this.videoEl = null;
@@ -980,23 +986,28 @@
     const ip = state.inPlaceSession;
     const active = isRealtimeActiveNow();
 
+    let nextTitle;
+    let nextLabel;
     if (active) {
       const height = (ip && ip.outputHeight) || (rt && rt.OutputHeight) || null;
       const model = (ip && ip.modelId) || (rt && rt.ModelId) || 'AI';
       const modeTag = ip ? ' · In-Place' : '';
-      const absTicks = getResolvedAbsoluteMovieTicks(state.playbackState);
-      const posHint = absTicks > 0 ? ` · ${formatTicksClock(absTicks)}` : '';
-      btn.classList.add('aiu-active');
-      btn.title = `Real-Time AI Upscale Active (${model}${height ? ` → ${height}p` : ''}${modeTag}${posHint}) — click for options`;
-      if (labelEl) {
-        labelEl.textContent = height ? `AI ${height}p` : 'AI On';
-      }
+      nextTitle = `Real-Time AI Upscale Active (${model}${height ? ` → ${height}p` : ''}${modeTag}) — click for options`;
+      nextLabel = height ? `AI ${height}p` : 'AI On';
     } else {
-      btn.classList.remove('aiu-active');
-      btn.title = 'Real-Time NVIDIA AI Upscaling Options';
-      if (labelEl) {
-        labelEl.textContent = 'AI Upscale';
-      }
+      nextTitle = 'Real-Time NVIDIA AI Upscaling Options';
+      nextLabel = 'AI Upscale';
+    }
+
+    // Avoid redundant DOM writes/repaints over transparent QtWebEngine video layers.
+    if (btn.classList.contains('aiu-active') !== active) {
+      btn.classList.toggle('aiu-active', active);
+    }
+    if (btn.title !== nextTitle) {
+      btn.title = nextTitle;
+    }
+    if (labelEl && labelEl.textContent !== nextLabel) {
+      labelEl.textContent = nextLabel;
     }
   }
 
@@ -1068,6 +1079,7 @@
     codec,
     precision,
     deinterlace,
+    dedupMode = 'auto',
     explicitAbsoluteTicks = null
   ) {
     const btn = document.querySelector('#aiupscale-osd-toggle');
@@ -1081,7 +1093,20 @@
       applyBtn.textContent = 'Starting AI stream…';
     }
 
-    state.lastOptions = { res: resChoice, modelId, codec, precision, deinterlace: deinterlace || 'auto' };
+    // Close the floating popover immediately on Jellyfin Media Player / Desktop so no fixed
+    // WebEngine overlay remains composited over live libmpv video while the worker warms up.
+    if (isJellyfinMediaPlayer()) {
+      closeRealtimePopover();
+    }
+
+    state.lastOptions = {
+      res: resChoice,
+      modelId,
+      codec,
+      precision,
+      deinterlace: deinterlace || 'auto',
+      dedupMode: dedupMode || 'auto',
+    };
     const bounds = resolveTargetBounds(resChoice);
     const freshPlayback = await fetchCurrentPlaybackState();
     const videoEl = document.querySelector('video');
@@ -1121,6 +1146,7 @@
           Codec: codec || undefined,
           Precision: precision || 'auto',
           Deinterlace: deinterlace || 'auto',
+          DedupMode: dedupMode || 'auto',
         }),
       });
 
@@ -1254,11 +1280,11 @@
         showToast(`AI Upscale active: ${res.ModelId} → ${outLabel}`, 5000);
       }
     } catch (err) {
-      if (recBox) {
+      if (recBox && recBox.isConnected) {
         recBox.classList.remove('is-active');
         recBox.textContent = `Error: ${err.message}`;
       }
-      if (applyBtn) {
+      if (applyBtn && applyBtn.isConnected) {
         applyBtn.disabled = false;
         applyBtn.textContent = prevApplyText || 'Enable Real-Time Upscale';
       }
@@ -1385,6 +1411,16 @@
             </select>
           </div>
         </div>
+        <div class="aiu-field">
+          <label for="aiu-rt-dedup">Frame Upscaling (Cut Animation Buffering)</label>
+          <select id="aiu-rt-dedup">
+            <option value="auto">Auto (Server Default / Smart Dedup)</option>
+            <option value="anime_aggressive">Anime Aggressive Dedup (Skip near-duplicates)</option>
+            <option value="every_2nd">Partial: Every 2nd Frame (12 fps AI · ~2× faster)</option>
+            <option value="every_3rd">Partial: Every 3rd Frame (8 fps AI · ~3× faster)</option>
+            <option value="off">All Frames (No skipping)</option>
+          </select>
+        </div>
       </div>
       <div class="aiu-rt-footer">
         <button type="button" class="aiu-btn aiu-btn-danger" id="aiu-rt-disable" style="display:none;">Disable (Original)</button>
@@ -1408,6 +1444,7 @@
     pop.querySelector('#aiu-rt-codec').value = state.lastOptions.codec || '';
     pop.querySelector('#aiu-rt-precision').value = state.lastOptions.precision || 'auto';
     pop.querySelector('#aiu-rt-deinterlace').value = state.lastOptions.deinterlace || 'auto';
+    pop.querySelector('#aiu-rt-dedup').value = state.lastOptions.dedupMode || 'auto';
 
     // Load live playback session + models + real-time recommendation.
     const playback = await fetchCurrentPlaybackState();
@@ -1477,6 +1514,13 @@
         if (rt.Precision || rt.precision) {
           pop.querySelector('#aiu-rt-precision').value = rt.Precision || rt.precision;
         }
+        if (rt.DedupMode || rt.dedupMode) {
+          const dm = rt.DedupMode || rt.dedupMode;
+          const dmSel = pop.querySelector('#aiu-rt-dedup');
+          if (dmSel && Array.from(dmSel.options).some((o) => o.value === dm)) {
+            dmSel.value = dm;
+          }
+        }
 
         // For session-switched streams (e.g. JMP / mpv) where the player's own scrubber starts at 0:00,
         // expose a direct Movie Timeline scrubber in the popover that preserves the full movie timeline.
@@ -1504,6 +1548,7 @@
               pop.querySelector('#aiu-rt-codec').value,
               pop.querySelector('#aiu-rt-precision').value,
               pop.querySelector('#aiu-rt-deinterlace').value,
+              pop.querySelector('#aiu-rt-dedup').value,
               targetSec * 10000000
             );
           });
@@ -1568,7 +1613,8 @@
         modelSelect.value,
         pop.querySelector('#aiu-rt-codec').value,
         pop.querySelector('#aiu-rt-precision').value,
-        pop.querySelector('#aiu-rt-deinterlace').value
+        pop.querySelector('#aiu-rt-deinterlace').value,
+        pop.querySelector('#aiu-rt-dedup').value
       );
     });
 
@@ -1955,8 +2001,19 @@
       stopInPlaceSession(false);
     }
     injectOsdToggleButton();
-    injectItemUpscaleButton();
-    decorateAiVersionBadges();
+    if (!document.querySelector('#aiupscale-osd-toggle')) {
+      injectItemUpscaleButton();
+      decorateAiVersionBadges();
+    }
+  }
+
+  let domScanTimer = null;
+  function scheduleScanDom() {
+    if (domScanTimer !== null) return;
+    domScanTimer = window.setTimeout(() => {
+      domScanTimer = null;
+      scanDom();
+    }, 250);
   }
 
   document.addEventListener('click', (e) => {
@@ -1980,7 +2037,7 @@
     }
   });
 
-  const observer = new MutationObserver(() => scanDom());
+  const observer = new MutationObserver(() => scheduleScanDom());
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
   window.addEventListener('beforeunload', () => {
@@ -1992,9 +2049,13 @@
   state.emptyQueuePolls = 0;
   scheduleQueuePoll(2000);
   state.playbackPollTimer = window.setInterval(() => {
-    if (!document.hidden && document.querySelector('#aiupscale-osd-toggle')) {
+    if (
+      !document.hidden &&
+      document.querySelector('#aiupscale-osd-toggle') &&
+      (isRealtimeActiveNow() || state.popoverOpen)
+    ) {
       fetchCurrentPlaybackState();
     }
-  }, 5000);
+  }, 15000);
   scanDom();
 })();

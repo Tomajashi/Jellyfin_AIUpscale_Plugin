@@ -384,6 +384,9 @@ public sealed class WorkerStartSessionRequest
 
     [JsonPropertyName("deinterlace")]
     public string Deinterlace { get; set; } = "auto";
+
+    [JsonPropertyName("dedup_mode")]
+    public string DedupMode { get; set; } = "auto";
 }
 
 public sealed class WorkerRealtimeSessionInfo

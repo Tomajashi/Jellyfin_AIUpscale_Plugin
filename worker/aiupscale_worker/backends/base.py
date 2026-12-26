@@ -62,6 +62,27 @@ def rgb_to_nv12_np(frame_rgb: np.ndarray, color_space: str | None = None) -> np.
     return nv12
 
 
+def nv12_to_rgb_np(frame_nv12: np.ndarray, color_space: str | None = None) -> np.ndarray:
+    """Convert a limited-range NV12 (H*3//2, W) uint8 frame to HxWx3 uint8 RGB."""
+    if frame_nv12.ndim != 2 or frame_nv12.shape[0] % 3 != 0 or frame_nv12.shape[1] % 2 != 0:
+        raise ValueError(f"Invalid NV12 shape: {frame_nv12.shape}")
+    h = (frame_nv12.shape[0] * 2) // 3
+    kr, kg, kb = ycbcr_matrix_coeffs(color_space)
+
+    y_norm = (frame_nv12[:h, :].astype(np.float32) - 16.0) * (1.0 / 219.0)
+    uv = frame_nv12[h:, :]
+    u_sub = (uv[:, 0::2].astype(np.float32) - 128.0) * (1.0 / 224.0)
+    v_sub = (uv[:, 1::2].astype(np.float32) - 128.0) * (1.0 / 224.0)
+    cb = np.repeat(np.repeat(u_sub, 2, axis=0), 2, axis=1)
+    cr = np.repeat(np.repeat(v_sub, 2, axis=0), 2, axis=1)
+
+    r = y_norm + (2.0 * (1.0 - kr)) * cr
+    b = y_norm + (2.0 * (1.0 - kb)) * cb
+    g = y_norm - (2.0 * kr * (1.0 - kr) / kg) * cr - (2.0 * kb * (1.0 - kb) / kg) * cb
+    rgb = np.stack((r, g, b), axis=-1)
+    return np.ascontiguousarray(np.clip(np.rint(rgb * 255.0), 0.0, 255.0).astype(np.uint8))
+
+
 @dataclass(frozen=True)
 class TileConfig:
     """Overlapping tile parameters for bounded-VRAM super-resolution."""
@@ -162,6 +183,11 @@ class UpscaleBackend(abc.ABC):
         return False
 
     @property
+    def supports_nv12_input(self) -> bool:
+        """Whether this backend can ingest NV12 directly on device to skip CPU YUV->RGB swscale."""
+        return False
+
+    @property
     def max_batch_size(self) -> int:
         """Maximum micro-batch size efficiently supported by this backend instance."""
         return 1
@@ -178,8 +204,9 @@ class UpscaleBackend(abc.ABC):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
-        """Upscale a single HxWx3 uint8 RGB frame, optionally resizing and converting to NV12."""
+        """Upscale a single RGB24 (or NV12) uint8 frame, optionally resizing and emitting NV12."""
 
     def upscale_batch(
         self,
@@ -188,14 +215,16 @@ class UpscaleBackend(abc.ABC):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> list[np.ndarray]:
-        """Upscale a batch of equal-sized HxWx3 uint8 RGB frames."""
+        """Upscale a batch of equal-sized RGB24 (or NV12) uint8 frames."""
         return [
             self.upscale_frame(
                 frame,
                 target_size=target_size,
                 output_format=output_format,
                 color_space=color_space,
+                input_format=input_format,
             )
             for frame in frames_rgb
         ]
@@ -257,13 +286,19 @@ class LanczosBackend(UpscaleBackend):
         target_size: tuple[int, int] | None = None,
         output_format: OutputPixelFormat = "rgb24",
         color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
+        src_rgb = (
+            nv12_to_rgb_np(frame_rgb, color_space=color_space)
+            if input_format == "nv12"
+            else frame_rgb
+        )
         if target_size is not None:
             out_w, out_h = target_size
-            out = _resize_lanczos_np(frame_rgb, out_w, out_h)
+            out = _resize_lanczos_np(src_rgb, out_w, out_h)
         else:
-            in_h, in_w = frame_rgb.shape[:2]
-            out = _resize_lanczos_np(frame_rgb, in_w * self._scale, in_h * self._scale)
+            in_h, in_w = src_rgb.shape[:2]
+            out = _resize_lanczos_np(src_rgb, in_w * self._scale, in_h * self._scale)
         if output_format == "nv12":
             return rgb_to_nv12_np(out, color_space=color_space)
         return out

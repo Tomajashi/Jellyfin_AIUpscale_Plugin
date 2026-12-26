@@ -12,7 +12,7 @@ from pathlib import Path
 class DynamicShapeProfile:
     """Dynamic input height/width/batch optimization profile for TensorRT engines."""
 
-    name: str = "v3_64_to_1080p_b4"
+    name: str = "v4_64_to_1080p_b4_fp16io"
     min_height: int = 64
     min_width: int = 64
     opt_height: int = 720

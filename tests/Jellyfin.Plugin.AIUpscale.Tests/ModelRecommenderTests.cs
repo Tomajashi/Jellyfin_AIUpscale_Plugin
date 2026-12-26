@@ -255,4 +255,59 @@ public class ModelRecommenderTests
 
         Assert.Equal("2x_animejanai_v2_span", rec.RecommendedModelId);
     }
+
+    [Fact]
+    public void Recommend_Realtime1080pPrefers2xCompactOver2xSpanWhenUnbenchmarked()
+    {
+        var cls = new ContentClassificationResult
+        {
+            ContentClass = ContentClass.Animation,
+            Score = 60,
+            Reasons = ["genre Anime (+60)"]
+        };
+
+        List<WorkerModelStatus> catalog =
+        [
+            new()
+            {
+                Installed = true,
+                EngineReady = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "2x_animejanai_v2_span",
+                    Name = "2x ModernSpanimation V1 (SPAN)",
+                    Architecture = "SPAN",
+                    Scale = 2,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["compressed", "clean"]
+                }
+            },
+            new()
+            {
+                Installed = true,
+                EngineReady = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "2x_digitalfilm_superultracompact",
+                    Name = "2x DigitalFilm SuperUltraCompact (Ultra-Fast Anime)",
+                    Architecture = "SRVGGNetCompact",
+                    Scale = 2,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["compressed", "noisy", "clean"]
+                }
+            }
+        ];
+
+        ModelRecommendationResult rec = _recommender.Recommend(
+            cls,
+            new SourceVideoMetrics { Width = 1920, Height = 1080, Fps = 24.0, BitrateBps = 6_000_000 },
+            UpscaleMode.Realtime,
+            catalog,
+            [],
+            new PluginConfiguration());
+
+        Assert.Equal("2x_digitalfilm_superultracompact", rec.RecommendedModelId);
+    }
 }
