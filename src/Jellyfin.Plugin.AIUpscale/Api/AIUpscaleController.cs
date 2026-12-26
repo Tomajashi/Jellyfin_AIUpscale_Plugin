@@ -105,14 +105,58 @@ public class AIUpscaleController : ControllerBase
 
         try
         {
-            WorkerHealthResponse health = await _worker.GetHealthAsync(cancellationToken).ConfigureAwait(false);
-            status.WorkerReachable = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase);
-            status.WorkerVersion = health.Version;
-            status.WorkerTier = health.RuntimeTier;
-            status.TensorRtVersion = health.TensorRtVersion;
-            status.MinFreeGb = health.MinFreeGb ?? 0.0;
-            status.CacheFreeGb = health.CacheFreeGb;
-            status.DiskSpaceLow = status.MinFreeGb > 0 && health.CacheFreeGb.HasValue && health.CacheFreeGb.Value < status.MinFreeGb;
+            if (_poolRouter is not null && _poolRouter.HasExplicitWorkerPool())
+            {
+                List<WorkerPoolNodeStatus> statuses = await _poolRouter
+                    .GetPoolStatusAsync(forceRefresh: false, cancellationToken)
+                    .ConfigureAwait(false);
+                List<WorkerPoolNodeStatus> online = statuses.Where(s => s.Online).ToList();
+                status.TotalWorkerCount = statuses.Count;
+                status.OnlineWorkerCount = online.Count;
+                status.WorkerReachable = online.Count > 0;
+
+                WorkerPoolNodeStatus? primaryOnline = online.FirstOrDefault();
+                if (primaryOnline is not null)
+                {
+                    status.WorkerVersion = primaryOnline.Version;
+                    status.WorkerTier = primaryOnline.RuntimeTier;
+                    status.TensorRtVersion = primaryOnline.TensorRtVersion;
+                    status.MinFreeGb = primaryOnline.MinFreeGb ?? 0.0;
+                    status.CacheFreeGb = online
+                        .Where(s => s.CacheFreeGb.HasValue)
+                        .Select(s => s.CacheFreeGb!.Value)
+                        .DefaultIfEmpty()
+                        .Min();
+                    if (!online.Any(s => s.CacheFreeGb.HasValue))
+                    {
+                        status.CacheFreeGb = null;
+                    }
+
+                    status.DiskSpaceLow = online.Any(s =>
+                        (s.MinFreeGb ?? 0.0) > 0 &&
+                        s.CacheFreeGb.HasValue &&
+                        s.CacheFreeGb.Value < s.MinFreeGb!.Value);
+                }
+                else
+                {
+                    status.WorkerError = isAdmin
+                        ? statuses.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s.Error))?.Error ?? "All configured workers are unreachable."
+                        : null;
+                }
+            }
+            else
+            {
+                status.TotalWorkerCount = 1;
+                WorkerHealthResponse health = await _worker.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+                status.WorkerReachable = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase);
+                status.OnlineWorkerCount = status.WorkerReachable ? 1 : 0;
+                status.WorkerVersion = health.Version;
+                status.WorkerTier = health.RuntimeTier;
+                status.TensorRtVersion = health.TensorRtVersion;
+                status.MinFreeGb = health.MinFreeGb ?? 0.0;
+                status.CacheFreeGb = health.CacheFreeGb;
+                status.DiskSpaceLow = status.MinFreeGb > 0 && health.CacheFreeGb.HasValue && health.CacheFreeGb.Value < status.MinFreeGb;
+            }
         }
         catch (Exception ex)
         {
@@ -124,16 +168,50 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Returns live health and latency status for all configured GPU worker nodes in the pool (Admin only).
+    /// Returns live health, authentication, GPU, and latency status for all configured GPU worker nodes in the pool (Admin only).
     /// </summary>
     [HttpGet("Workers")]
     [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<ActionResult<List<WorkerPoolNodeStatus>>> GetWorkerPoolStatus(CancellationToken cancellationToken)
+    public async Task<ActionResult<List<WorkerPoolNodeStatus>>> GetWorkerPoolStatus(
+        [FromQuery] bool refresh = false,
+        CancellationToken cancellationToken = default)
     {
+        Dictionary<string, int> activeJobsByUrl = _jobManager.GetJobs()
+            .Where(j => j.IsActiveOnWorker && !string.IsNullOrWhiteSpace(j.WorkerUrl))
+            .GroupBy(j => j.WorkerUrl!.TrimEnd('/'), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
         if (_poolRouter is not null)
         {
-            return Ok(await _poolRouter.GetPoolStatusAsync(forceRefresh: false, cancellationToken).ConfigureAwait(false));
+            List<WorkerPoolNodeStatus> raw = await _poolRouter
+                .GetPoolStatusAsync(forceRefresh: refresh, includeDetails: true, cancellationToken)
+                .ConfigureAwait(false);
+            List<WorkerPoolNodeStatus> enriched = raw.Select(s => new WorkerPoolNodeStatus
+            {
+                Name = s.Name,
+                Url = s.Url,
+                Priority = s.Priority,
+                MaxConcurrentJobs = s.MaxConcurrentJobs,
+                MaxRealtimeSessions = s.MaxRealtimeSessions,
+                AllowRealtime = s.AllowRealtime,
+                AllowBatch = s.AllowBatch,
+                Enabled = s.Enabled,
+                Online = s.Online,
+                AuthValid = s.AuthValid,
+                LatencyMs = s.LatencyMs,
+                Version = s.Version,
+                RuntimeTier = s.RuntimeTier,
+                TensorRtVersion = s.TensorRtVersion,
+                CacheFreeGb = s.CacheFreeGb,
+                MinFreeGb = s.MinFreeGb,
+                GpuCount = s.GpuCount,
+                GpuNames = s.GpuNames,
+                ActiveBatchJobs = activeJobsByUrl.GetValueOrDefault(s.Url.TrimEnd('/'), 0),
+                PathMappingCount = s.PathMappingCount,
+                Error = s.Error
+            }).ToList();
+            return Ok(enriched);
         }
 
         PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
@@ -152,9 +230,14 @@ public class AIUpscaleController : ControllerBase
                     LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
                     AllowRealtime = true,
                     AllowBatch = true,
+                    Enabled = true,
                     Priority = 0,
+                    MaxConcurrentJobs = Math.Max(1, config.MaxConcurrentJobs),
+                    Version = health.Version,
                     RuntimeTier = health.RuntimeTier,
-                    CacheFreeGb = health.CacheFreeGb
+                    TensorRtVersion = health.TensorRtVersion,
+                    CacheFreeGb = health.CacheFreeGb,
+                    MinFreeGb = health.MinFreeGb
                 }
             });
         }
@@ -171,9 +254,92 @@ public class AIUpscaleController : ControllerBase
                     LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
                     AllowRealtime = true,
                     AllowBatch = true,
+                    Enabled = true,
                     Priority = 0,
+                    MaxConcurrentJobs = Math.Max(1, config.MaxConcurrentJobs),
                     Error = ex.Message
                 }
+            });
+        }
+    }
+
+    /// <summary>
+    /// Tests connectivity, API key authentication, and GPU detection for a candidate remote worker host before saving (Admin only).
+    /// </summary>
+    [HttpPost("Workers/Test")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<WorkerPoolNodeStatus>> TestWorkerNode(
+        [FromBody] TestWorkerNodeRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.Url))
+        {
+            return BadRequest(new { error = "Worker URL is required." });
+        }
+
+        string trimmedUrl = request.Url.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(trimmedUrl, UriKind.Absolute, out Uri? parsedUri) ||
+            (!string.Equals(parsedUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            return BadRequest(new { error = "Worker URL must be a valid http:// or https:// URL." });
+        }
+
+        var candidate = new WorkerNodeConfig
+        {
+            Name = string.IsNullOrWhiteSpace(request.Name) ? parsedUri.Host : request.Name.Trim(),
+            Url = trimmedUrl,
+            ApiKey = request.ApiKey ?? string.Empty,
+            Priority = request.Priority,
+            MaxConcurrentJobs = Math.Max(1, request.MaxConcurrentJobs),
+            MaxRealtimeSessions = Math.Max(0, request.MaxRealtimeSessions),
+            AllowRealtime = request.AllowRealtime,
+            AllowBatch = request.AllowBatch,
+            Enabled = true,
+            PathMappings = request.PathMappings ?? []
+        };
+
+        if (_poolRouter is not null)
+        {
+            WorkerPoolNodeStatus probed = await _poolRouter
+                .ProbeNodeAsync(candidate, includeDetails: true, cancellationToken)
+                .ConfigureAwait(false);
+            return Ok(probed);
+        }
+
+        try
+        {
+            WorkerHealthResponse health = await _worker.GetHealthAsync(trimmedUrl, cancellationToken).ConfigureAwait(false);
+            return Ok(new WorkerPoolNodeStatus
+            {
+                Name = candidate.Name,
+                Url = trimmedUrl,
+                Online = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase),
+                Version = health.Version,
+                RuntimeTier = health.RuntimeTier,
+                TensorRtVersion = health.TensorRtVersion,
+                CacheFreeGb = health.CacheFreeGb,
+                MinFreeGb = health.MinFreeGb,
+                AllowRealtime = candidate.AllowRealtime,
+                AllowBatch = candidate.AllowBatch,
+                MaxConcurrentJobs = candidate.MaxConcurrentJobs,
+                Enabled = true
+            });
+        }
+        catch (Exception ex)
+        {
+            return Ok(new WorkerPoolNodeStatus
+            {
+                Name = candidate.Name,
+                Url = trimmedUrl,
+                Online = false,
+                AllowRealtime = candidate.AllowRealtime,
+                AllowBatch = candidate.AllowBatch,
+                MaxConcurrentJobs = candidate.MaxConcurrentJobs,
+                Enabled = true,
+                Error = ex.Message
             });
         }
     }
@@ -238,18 +404,69 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Returns NVIDIA GPU capabilities, VRAM, utilization, and runtime tier mismatch warnings from the worker.
+    /// Returns NVIDIA GPU capabilities, VRAM, utilization, and runtime tier mismatch warnings across
+    /// all online worker hosts (or a specific host when <paramref name="workerUrl"/> is provided).
     /// </summary>
     [HttpGet("Gpu")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<ActionResult<WorkerGpuStatusResponse>> GetGpuStatus(
         [FromQuery] bool probeEncoders = false,
+        [FromQuery] string? workerUrl = null,
         CancellationToken cancellationToken = default)
     {
         try
         {
-            return Ok(await _worker.GetGpuStatusAsync(probeEncoders, cancellationToken).ConfigureAwait(false));
+            if (!string.IsNullOrWhiteSpace(workerUrl))
+            {
+                return Ok(await _worker.GetGpuStatusAsync(probeEncoders, workerUrl, cancellationToken).ConfigureAwait(false));
+            }
+
+            List<WorkerNodeGpuStatus> perWorker = await _worker
+                .GetAllGpuStatusesAsync(probeEncoders, cancellationToken)
+                .ConfigureAwait(false);
+            List<WorkerNodeGpuStatus> onlineWorkers = perWorker.Where(w => w.Online).ToList();
+            if (onlineWorkers.Count == 0)
+            {
+                string err = perWorker.FirstOrDefault(w => !string.IsNullOrWhiteSpace(w.Error))?.Error
+                    ?? "No worker nodes are reachable.";
+                return StatusCode(StatusCodes.Status502BadGateway, new { error = err });
+            }
+
+            (_, bool isAdmin) = GetCallerIdentity();
+            WorkerNodeGpuStatus primary = onlineWorkers[0];
+            var combined = new WorkerGpuStatusResponse
+            {
+                RuntimeTier = primary.RuntimeTier,
+                TensorRtVersion = primary.TensorRtVersion,
+                Gpus = onlineWorkers.SelectMany(w => w.Gpus).Select(g => isAdmin
+                    ? g
+                    : new WorkerGpuCapabilities
+                    {
+                        Index = g.Index,
+                        Name = g.Name,
+                        Uuid = g.Uuid,
+                        ComputeMajor = g.ComputeMajor,
+                        ComputeMinor = g.ComputeMinor,
+                        Architecture = g.Architecture,
+                        RequiredRuntimeTier = g.RequiredRuntimeTier,
+                        TierCompatible = g.TierCompatible,
+                        TierWarning = g.TierWarning,
+                        TotalVramMb = g.TotalVramMb,
+                        FreeVramMb = g.FreeVramMb,
+                        RecommendedPrecision = g.RecommendedPrecision,
+                        NvencCodecs = g.NvencCodecs,
+                        NvencSessionLimit = g.NvencSessionLimit,
+                        UtilizationGpu = g.UtilizationGpu,
+                        TemperatureC = g.TemperatureC,
+                        WorkerName = g.WorkerName
+                    }).ToList(),
+                Warnings = onlineWorkers
+                    .SelectMany(w => w.Warnings.Select(warn => onlineWorkers.Count > 1 ? $"[{w.Name}] {warn}" : warn))
+                    .ToList(),
+                Workers = isAdmin ? perWorker : []
+            };
+            return Ok(combined);
         }
         catch (Exception ex)
         {
@@ -258,16 +475,19 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Lists catalog models, licenses, install status, and TensorRT engine readiness.
+    /// Lists catalog models, licenses, install status, and TensorRT engine readiness
+    /// (for the primary/online worker or a specific host when <paramref name="workerUrl"/> is provided).
     /// </summary>
     [HttpGet("Models")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<ActionResult<List<WorkerModelStatus>>> GetModels(CancellationToken cancellationToken)
+    public async Task<ActionResult<List<WorkerModelStatus>>> GetModels(
+        [FromQuery] string? workerUrl = null,
+        CancellationToken cancellationToken = default)
     {
         try
         {
-            return Ok(await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false));
+            return Ok(await _worker.GetModelsAsync(workerUrl, cancellationToken).ConfigureAwait(false));
         }
         catch (Exception ex)
         {
@@ -276,17 +496,28 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Downloads and SHA256-verifies a model on the worker (Admin only).
+    /// Downloads and SHA256-verifies a model on the target worker (or all online workers when <c>workerUrl=all</c>) (Admin only).
     /// </summary>
     [HttpPost("Models/{modelId}/Install")]
     [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<IActionResult> InstallModel([FromRoute] string modelId, CancellationToken cancellationToken)
+    public async Task<IActionResult> InstallModel(
+        [FromRoute] string modelId,
+        [FromQuery] string? workerUrl = null,
+        CancellationToken cancellationToken = default)
     {
+        if (string.Equals(workerUrl, "all", StringComparison.OrdinalIgnoreCase) && _poolRouter is not null)
+        {
+            return await ExecuteModelActionAcrossOnlineWorkersAsync(
+                modelId,
+                (nodeUrl, ct) => _worker.InstallModelAsync(modelId, nodeUrl, ct),
+                cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
-            await _worker.InstallModelAsync(modelId, cancellationToken).ConfigureAwait(false);
-            return Ok(new { modelId, installed = true });
+            await _worker.InstallModelAsync(modelId, workerUrl, cancellationToken).ConfigureAwait(false);
+            return Ok(new { modelId, installed = true, workerUrl });
         }
         catch (Exception ex)
         {
@@ -295,17 +526,28 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Deletes a downloaded model and its cached TensorRT engines (Admin only).
+    /// Deletes a downloaded model and its cached TensorRT engines on the target worker (or all online workers) (Admin only).
     /// </summary>
     [HttpDelete("Models/{modelId}")]
     [Authorize(Policy = "RequiresElevation")]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<IActionResult> DeleteModel([FromRoute] string modelId, CancellationToken cancellationToken)
+    public async Task<IActionResult> DeleteModel(
+        [FromRoute] string modelId,
+        [FromQuery] string? workerUrl = null,
+        CancellationToken cancellationToken = default)
     {
+        if (string.Equals(workerUrl, "all", StringComparison.OrdinalIgnoreCase) && _poolRouter is not null)
+        {
+            return await ExecuteModelActionAcrossOnlineWorkersAsync(
+                modelId,
+                (nodeUrl, ct) => _worker.DeleteModelAsync(modelId, nodeUrl, ct),
+                cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
-            await _worker.DeleteModelAsync(modelId, cancellationToken).ConfigureAwait(false);
-            return Ok(new { modelId, deleted = true });
+            await _worker.DeleteModelAsync(modelId, workerUrl, cancellationToken).ConfigureAwait(false);
+            return Ok(new { modelId, deleted = true, workerUrl });
         }
         catch (Exception ex)
         {
@@ -314,7 +556,7 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Compiles and caches a TensorRT engine for an installed model (Admin only).
+    /// Compiles and caches a TensorRT engine for an installed model on the target worker (or all online workers) (Admin only).
     /// </summary>
     [HttpPost("Models/{modelId}/Engine")]
     [Authorize(Policy = "RequiresElevation")]
@@ -323,12 +565,21 @@ public class AIUpscaleController : ControllerBase
         [FromRoute] string modelId,
         [FromQuery] int gpuIndex = 0,
         [FromQuery] string precision = "auto",
+        [FromQuery] string? workerUrl = null,
         CancellationToken cancellationToken = default)
     {
+        if (string.Equals(workerUrl, "all", StringComparison.OrdinalIgnoreCase) && _poolRouter is not null)
+        {
+            return await ExecuteModelActionAcrossOnlineWorkersAsync(
+                modelId,
+                (nodeUrl, ct) => _worker.BuildEngineAsync(modelId, gpuIndex, precision, nodeUrl, ct),
+                cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
-            await _worker.BuildEngineAsync(modelId, gpuIndex, precision, cancellationToken).ConfigureAwait(false);
-            return Ok(new { modelId, engineReady = true });
+            await _worker.BuildEngineAsync(modelId, gpuIndex, precision, workerUrl, cancellationToken).ConfigureAwait(false);
+            return Ok(new { modelId, engineReady = true, workerUrl });
         }
         catch (Exception ex)
         {
@@ -337,7 +588,7 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Benchmarks a model on the active GPU to determine real-time capability (Admin only).
+    /// Benchmarks a model on the active GPU of the target worker to determine real-time capability (Admin only).
     /// </summary>
     [HttpPost("Models/{modelId}/Benchmark")]
     [Authorize(Policy = "RequiresElevation")]
@@ -346,13 +597,14 @@ public class AIUpscaleController : ControllerBase
         [FromRoute] string modelId,
         [FromQuery] string inputProfile = "720p",
         [FromQuery] int gpuIndex = 0,
+        [FromQuery] string? workerUrl = null,
         CancellationToken cancellationToken = default)
     {
         try
         {
             PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
             WorkerBenchmarkResult result = await _worker
-                .BenchmarkModelAsync(modelId, inputProfile, gpuIndex, config.Precision, cancellationToken)
+                .BenchmarkModelAsync(modelId, inputProfile, gpuIndex, config.Precision, workerUrl, cancellationToken)
                 .ConfigureAwait(false);
             return Ok(result);
         }
@@ -360,6 +612,52 @@ public class AIUpscaleController : ControllerBase
         {
             return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
         }
+    }
+
+    private async Task<IActionResult> ExecuteModelActionAcrossOnlineWorkersAsync(
+        string modelId,
+        Func<string, CancellationToken, Task> action,
+        CancellationToken cancellationToken)
+    {
+        List<WorkerNodeConfig> onlineNodes = await _poolRouter!
+            .GetOnlineWorkersAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (onlineNodes.Count == 0)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = "No online worker nodes available." });
+        }
+
+        Task<(string Name, string Url, bool Ok, string? Error)>[] tasks = onlineNodes.Select(async node =>
+        {
+            string url = node.GetEffectiveUrl();
+            try
+            {
+                await action(url, cancellationToken).ConfigureAwait(false);
+                return (node.Name, url, true, (string?)null);
+            }
+            catch (Exception ex)
+            {
+                return (node.Name, url, false, (string?)ex.Message);
+            }
+        }).ToArray();
+
+        (string Name, string Url, bool Ok, string? Error)[] results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        int succeeded = results.Count(r => r.Ok);
+        var payload = new
+        {
+            modelId,
+            succeeded,
+            total = results.Length,
+            results = results.Select(r => new { name = r.Name, url = r.Url, ok = r.Ok, error = r.Error })
+        };
+
+        return succeeded > 0
+            ? Ok(payload)
+            : StatusCode(StatusCodes.Status502BadGateway, new
+            {
+                error = results.FirstOrDefault(r => r.Error is not null).Error ?? "Action failed on all online workers.",
+                results = payload.results
+            });
     }
 
     /// <summary>
@@ -2090,6 +2388,34 @@ public sealed class PluginStatusDto
     public double? CacheFreeGb { get; set; }
 
     public bool DiskSpaceLow { get; set; }
+
+    public int OnlineWorkerCount { get; set; }
+
+    public int TotalWorkerCount { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Workers/Test</c> to probe a remote worker node before saving.
+/// </summary>
+public sealed class TestWorkerNodeRequest
+{
+    public string? Name { get; set; }
+
+    public string Url { get; set; } = string.Empty;
+
+    public string? ApiKey { get; set; }
+
+    public int Priority { get; set; }
+
+    public int MaxConcurrentJobs { get; set; } = 1;
+
+    public int MaxRealtimeSessions { get; set; }
+
+    public bool AllowRealtime { get; set; } = true;
+
+    public bool AllowBatch { get; set; } = true;
+
+    public List<WorkerPathMapping>? PathMappings { get; set; }
 }
 
 /// <summary>

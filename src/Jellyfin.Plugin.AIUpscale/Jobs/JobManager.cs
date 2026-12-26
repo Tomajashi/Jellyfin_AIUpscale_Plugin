@@ -59,6 +59,7 @@ public sealed class JobManager
 
     private readonly JobStore _store;
     private readonly IWorkerClient _worker;
+    private readonly WorkerPoolRouter? _poolRouter;
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly Func<Guid, CancellationToken, Task> _refreshItemCallback;
     private readonly Func<DateTime> _localNowProvider;
@@ -73,14 +74,16 @@ public sealed class JobManager
         IWorkerClient worker,
         ILibraryManager libraryManager,
         IFileSystem fileSystem,
-        ILogger<JobManager> logger)
+        ILogger<JobManager> logger,
+        WorkerPoolRouter? poolRouter = null)
         : this(
             store,
             worker,
             () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
             (itemId, ct) => RefreshItemOrParentAsync(libraryManager, fileSystem, itemId, ct),
             logger,
-            null)
+            null,
+            poolRouter)
     {
     }
 
@@ -90,10 +93,12 @@ public sealed class JobManager
         Func<PluginConfiguration> configProvider,
         Func<Guid, CancellationToken, Task> refreshItemCallback,
         ILogger<JobManager> logger,
-        Func<DateTime>? localNowProvider = null)
+        Func<DateTime>? localNowProvider = null,
+        WorkerPoolRouter? poolRouter = null)
     {
         _store = store;
         _worker = worker;
+        _poolRouter = poolRouter;
         _configProvider = configProvider;
         _refreshItemCallback = refreshItemCallback;
         _localNowProvider = localNowProvider ?? (() => DateTime.Now);
@@ -210,7 +215,7 @@ public sealed class JobManager
 
         try
         {
-            await _worker.PauseBatchJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+            await _worker.PauseBatchJobAsync(jobId, job.WorkerUrl, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -424,7 +429,7 @@ public sealed class JobManager
 
         try
         {
-            await _worker.CancelBatchJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
+            await _worker.CancelBatchJobAsync(jobId, deleteCache, job.WorkerUrl, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -455,7 +460,7 @@ public sealed class JobManager
         {
             try
             {
-                await _worker.CancelBatchJobAsync(job.Id, deleteCache: true, cancellationToken).ConfigureAwait(false);
+                await _worker.CancelBatchJobAsync(job.Id, deleteCache: true, job.WorkerUrl, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -508,7 +513,7 @@ public sealed class JobManager
         {
             try
             {
-                await _worker.CancelBatchJobAsync(job.Id, deleteCache, cancellationToken).ConfigureAwait(false);
+                await _worker.CancelBatchJobAsync(job.Id, deleteCache, job.WorkerUrl, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -652,11 +657,13 @@ public sealed class JobManager
                 return;
             }
 
-            List<WorkerJobManifest> workerJobs = await _worker.GetBatchJobsAsync(cancellationToken).ConfigureAwait(false);
-            Dictionary<string, WorkerJobManifest> workerMap = workerJobs.ToDictionary(j => j.JobId, StringComparer.Ordinal);
+            WorkerPoolJobsSnapshot snapshot = await _worker
+                .GetBatchJobsSnapshotAsync(cancellationToken)
+                .ConfigureAwait(false);
+            Dictionary<string, WorkerJobManifest> workerMap = snapshot.Jobs.ToDictionary(j => j.JobId, StringComparer.Ordinal);
             List<UpscaleJob> localJobs = _store.GetAll();
 
-            // 1. Sync state from worker -> SQLite and refresh Jellyfin library on newly completed items.
+            // 1. Sync state from worker(s) -> SQLite and refresh Jellyfin library on newly completed items.
             foreach (UpscaleJob job in localJobs)
             {
                 if (workerMap.TryGetValue(job.Id, out WorkerJobManifest? remote))
@@ -680,18 +687,34 @@ public sealed class JobManager
                 }
                 else if (job.IsActiveOnWorker)
                 {
-                    // Worker restarted or lost in-memory state; mark interrupted so dispatch re-submits it.
-                    job.State = UpscaleJobState.Interrupted;
-                    _store.Upsert(job);
+                    // Only mark Interrupted if the assigned worker actually responded (confirming it lost
+                    // in-memory state after restart) or if no worker URL was recorded. If the assigned host
+                    // is merely unreachable right now, avoid re-dispatching the same file to another host.
+                    bool assignedHostOnline =
+                        snapshot.OnlineWorkerUrls.Count == 0 ||
+                        string.IsNullOrWhiteSpace(job.WorkerUrl) ||
+                        snapshot.OnlineWorkerUrls.Contains(job.WorkerUrl.TrimEnd('/'));
+
+                    if (assignedHostOnline)
+                    {
+                        job.State = UpscaleJobState.Interrupted;
+                        _store.Upsert(job);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Assigned worker {Worker} for active job {JobId} is currently offline; waiting before re-dispatch.",
+                            job.WorkerName ?? job.WorkerUrl,
+                            job.Id);
+                    }
                 }
             }
 
-            // 2. Dispatch queued/interrupted jobs up to MaxConcurrentJobs, honoring BatchScheduleWindow
-            //    for automated/scheduled jobs while allowing manual "Run Now" (BypassScheduleWindow) overrides.
+            // 2. Dispatch queued/interrupted jobs across available online worker capacity,
+            //    honoring BatchScheduleWindow for automated/scheduled jobs while allowing manual "Run Now" overrides.
             PluginConfiguration config = _configProvider();
             bool withinScheduleWindow = config.BatchScheduleWindow.IsWithinWindow(_localNowProvider());
-            int maxConcurrent = Math.Max(1, config.MaxConcurrentJobs);
-            int currentlyActive = localJobs.Count(j => j.IsActiveOnWorker);
+            bool usePoolScheduling = _poolRouter is not null && _poolRouter.HasExplicitWorkerPool();
 
             IEnumerable<UpscaleJob> dispatchCandidates = localJobs
                 .Where(j => j.State is UpscaleJobState.Interrupted or UpscaleJobState.Queued)
@@ -699,62 +722,114 @@ public sealed class JobManager
                 .OrderBy(j => j.State == UpscaleJobState.Interrupted ? 0 : 1)
                 .ThenBy(j => j.CreatedAtUtc);
 
-            foreach (UpscaleJob job in dispatchCandidates)
+            if (usePoolScheduling && _poolRouter is not null)
             {
-                if (currentlyActive >= maxConcurrent)
+                var activeJobsByNode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (UpscaleJob activeJob in localJobs.Where(j => j.IsActiveOnWorker && !string.IsNullOrWhiteSpace(j.WorkerUrl)))
                 {
-                    break;
+                    string key = activeJob.WorkerUrl!.TrimEnd('/');
+                    activeJobsByNode[key] = activeJobsByNode.GetValueOrDefault(key, 0) + 1;
                 }
 
-                try
+                foreach (UpscaleJob job in dispatchCandidates)
                 {
-                    var createReq = new WorkerCreateJobRequest
+                    var failedNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    bool dispatched = false;
+                    Exception? lastError = null;
+
+                    while (true)
                     {
-                        JobId = job.Id,
-                        SourcePath = job.SourcePath,
-                        OutputPath = job.OutputPath,
-                        AutoStart = true,
-                        Settings = new WorkerJobSettings
+                        WorkerNodeConfig? targetNode = await _poolRouter
+                            .SelectBatchWorkerAsync(activeJobsByNode, failedNodes, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (targetNode is null)
                         {
-                            ModelId = job.ModelId,
-                            Backend = job.Backend,
-                            Precision = job.Precision,
-                            TargetHeight = job.TargetHeight,
-                            TargetWidth = job.TargetWidth,
-                            Codec = job.Codec,
-                            Cq = job.Cq,
-                            Preset = job.Preset,
-                            ChunkSeconds = job.ChunkSeconds,
-                            AllowCpuFallback = config.AllowCpuEncodeFallback,
-                            GpuIndex = job.GpuIndex,
-                            Deinterlace = string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace,
-                            BitDepth = string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth,
-                            ReplaceOriginal = job.ReplaceOriginal,
-                            TrashFolderName = string.IsNullOrWhiteSpace(config.TrashFolderName)
-                                ? ".aiupscale-trash"
-                                : config.TrashFolderName.Trim(),
-                            TrashRetentionDays = Math.Max(0, config.TrashRetentionDays)
+                            break;
                         }
-                    };
 
-                    WorkerJobManifest submitted = await _worker
-                        .SubmitBatchJobAsync(createReq, cancellationToken)
-                        .ConfigureAwait(false);
+                        string nodeUrl = targetNode.GetEffectiveUrl();
+                        try
+                        {
+                            WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config);
+                            WorkerJobManifest submitted = await _worker
+                                .SubmitBatchJobAsync(createReq, targetNode, cancellationToken)
+                                .ConfigureAwait(false);
 
-                    ApplyWorkerManifest(job, submitted);
-                    if (job.State == UpscaleJobState.Queued)
-                    {
-                        job.State = UpscaleJobState.Processing;
+                            ApplyWorkerManifest(job, submitted);
+                            job.WorkerName = submitted.WorkerName ?? targetNode.Name;
+                            job.WorkerUrl = submitted.WorkerUrl ?? nodeUrl;
+                            if (job.State == UpscaleJobState.Queued)
+                            {
+                                job.State = UpscaleJobState.Processing;
+                            }
+
+                            _store.Upsert(job);
+                            activeJobsByNode[nodeUrl] = activeJobsByNode.GetValueOrDefault(nodeUrl, 0) + 1;
+                            dispatched = true;
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastError = ex;
+                            failedNodes.Add(nodeUrl);
+                            _logger.LogWarning(
+                                ex,
+                                "Failed to dispatch upscale job {JobId} to worker {Worker} ({Url}); trying next available host.",
+                                job.Id,
+                                targetNode.Name,
+                                nodeUrl);
+                        }
                     }
 
-                    _store.Upsert(job);
-                    currentlyActive++;
+                    if (!dispatched)
+                    {
+                        if (lastError is not null)
+                        {
+                            job.Error = lastError.Message;
+                            _store.Upsert(job);
+                        }
+                        else
+                        {
+                            // All online batch workers are at capacity; stop iterating remaining queued jobs.
+                            break;
+                        }
+                    }
                 }
-                catch (Exception ex)
+            }
+            else
+            {
+                int maxConcurrent = Math.Max(1, config.MaxConcurrentJobs);
+                int currentlyActive = localJobs.Count(j => j.IsActiveOnWorker);
+
+                foreach (UpscaleJob job in dispatchCandidates)
                 {
-                    _logger.LogError(ex, "Failed to dispatch upscale job {JobId} to worker.", job.Id);
-                    job.Error = ex.Message;
-                    _store.Upsert(job);
+                    if (currentlyActive >= maxConcurrent)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config);
+                        WorkerJobManifest submitted = await _worker
+                            .SubmitBatchJobAsync(createReq, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        ApplyWorkerManifest(job, submitted);
+                        if (job.State == UpscaleJobState.Queued)
+                        {
+                            job.State = UpscaleJobState.Processing;
+                        }
+
+                        _store.Upsert(job);
+                        currentlyActive++;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed to dispatch upscale job {JobId} to worker.", job.Id);
+                        job.Error = ex.Message;
+                        _store.Upsert(job);
+                    }
                 }
             }
         }
@@ -782,6 +857,36 @@ public sealed class JobManager
         }
     }
 
+    private static WorkerCreateJobRequest BuildCreateJobRequest(UpscaleJob job, PluginConfiguration config)
+        => new()
+        {
+            JobId = job.Id,
+            SourcePath = job.SourcePath,
+            OutputPath = job.OutputPath,
+            AutoStart = true,
+            Settings = new WorkerJobSettings
+            {
+                ModelId = job.ModelId,
+                Backend = job.Backend,
+                Precision = job.Precision,
+                TargetHeight = job.TargetHeight,
+                TargetWidth = job.TargetWidth,
+                Codec = job.Codec,
+                Cq = job.Cq,
+                Preset = job.Preset,
+                ChunkSeconds = job.ChunkSeconds,
+                AllowCpuFallback = config.AllowCpuEncodeFallback,
+                GpuIndex = job.GpuIndex,
+                Deinterlace = string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace,
+                BitDepth = string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth,
+                ReplaceOriginal = job.ReplaceOriginal,
+                TrashFolderName = string.IsNullOrWhiteSpace(config.TrashFolderName)
+                    ? ".aiupscale-trash"
+                    : config.TrashFolderName.Trim(),
+                TrashRetentionDays = Math.Max(0, config.TrashRetentionDays)
+            }
+        };
+
     private static void ApplyWorkerManifest(UpscaleJob job, WorkerJobManifest remote)
     {
         job.State = UpscaleJob.ParseWorkerState(remote.State);
@@ -789,6 +894,16 @@ public sealed class JobManager
         job.AvgFps = remote.AvgFps;
         job.EtaSeconds = remote.EtaSeconds;
         job.Error = remote.Error;
+        if (!string.IsNullOrWhiteSpace(remote.WorkerName))
+        {
+            job.WorkerName = remote.WorkerName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(remote.WorkerUrl))
+        {
+            job.WorkerUrl = remote.WorkerUrl;
+        }
+
         job.TotalChunks = remote.Chunks.Count;
         job.CompletedChunks = remote.Chunks.Count(c =>
             string.Equals(c.Status, "done", StringComparison.OrdinalIgnoreCase));

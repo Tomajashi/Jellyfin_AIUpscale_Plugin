@@ -237,7 +237,82 @@ public sealed class LibraryWatchRule
 }
 
 /// <summary>
-/// Configuration for a single GPU worker node in a multi-worker pool.
+/// Maps a Jellyfin filesystem path prefix to the corresponding path prefix mounted on a remote worker host
+/// (for example <c>/media</c> -&gt; <c>/mnt/nas/media</c> or <c>Z:\Media</c>).
+/// </summary>
+public sealed class WorkerPathMapping
+{
+    public string FromPrefix { get; set; } = string.Empty;
+
+    public string ToPrefix { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Translates <paramref name="sourcePath"/> using the longest matching mapping in <paramref name="mappings"/>.
+    /// Returns <paramref name="sourcePath"/> unchanged when no mapping applies.
+    /// </summary>
+    public static string TranslatePath(string sourcePath, IEnumerable<WorkerPathMapping>? mappings)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || mappings is null)
+        {
+            return sourcePath;
+        }
+
+        string normalizedSource = sourcePath.Replace('\\', '/');
+        WorkerPathMapping? bestMatch = null;
+        string bestNormalizedFrom = string.Empty;
+
+        foreach (WorkerPathMapping mapping in mappings)
+        {
+            if (string.IsNullOrWhiteSpace(mapping.FromPrefix) || string.IsNullOrWhiteSpace(mapping.ToPrefix))
+            {
+                continue;
+            }
+
+            string normFrom = mapping.FromPrefix.Trim().Replace('\\', '/').TrimEnd('/');
+            if (string.IsNullOrEmpty(normFrom))
+            {
+                continue;
+            }
+
+            bool exact = string.Equals(normalizedSource, normFrom, StringComparison.OrdinalIgnoreCase);
+            bool prefixWithBoundary = normalizedSource.StartsWith(normFrom + "/", StringComparison.OrdinalIgnoreCase);
+            if ((exact || prefixWithBoundary) && normFrom.Length > bestNormalizedFrom.Length)
+            {
+                bestMatch = mapping;
+                bestNormalizedFrom = normFrom;
+            }
+        }
+
+        if (bestMatch is null)
+        {
+            return sourcePath;
+        }
+
+        string rawTo = bestMatch.ToPrefix.Trim();
+        bool useBackslash = rawTo.Contains('\\', StringComparison.Ordinal) ||
+            (rawTo.Length >= 2 && rawTo[1] == ':');
+        char targetSep = useBackslash ? '\\' : '/';
+        string cleanTo = rawTo.TrimEnd('/', '\\');
+
+        string remainder = normalizedSource.Length > bestNormalizedFrom.Length
+            ? normalizedSource[bestNormalizedFrom.Length..]
+            : string.Empty;
+
+        if (string.IsNullOrEmpty(remainder))
+        {
+            return cleanTo;
+        }
+
+        string formattedRemainder = useBackslash
+            ? remainder.Replace('/', '\\')
+            : remainder;
+
+        return cleanTo + (formattedRemainder.StartsWith(targetSep) ? formattedRemainder : targetSep + formattedRemainder);
+    }
+}
+
+/// <summary>
+/// Configuration for a single GPU worker node in a multi-worker pool (local or remote host).
 /// </summary>
 public sealed class WorkerNodeConfig
 {
@@ -249,9 +324,20 @@ public sealed class WorkerNodeConfig
 
     public int Priority { get; set; }
 
+    public int MaxConcurrentJobs { get; set; } = 1;
+
+    public int MaxRealtimeSessions { get; set; }
+
     public bool AllowRealtime { get; set; } = true;
 
     public bool AllowBatch { get; set; } = true;
 
     public bool Enabled { get; set; } = true;
+
+    public List<WorkerPathMapping> PathMappings { get; set; } = [];
+
+    /// <summary>
+    /// Returns the normalized base URL without trailing slash.
+    /// </summary>
+    public string GetEffectiveUrl() => (Url ?? string.Empty).Trim().TrimEnd('/');
 }

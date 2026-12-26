@@ -76,6 +76,10 @@ public sealed class UpscaleJob
 
     public string? Error { get; set; }
 
+    public string? WorkerName { get; set; }
+
+    public string? WorkerUrl { get; set; }
+
     public bool LibraryRefreshed { get; set; }
 
     public bool CacheCleaned { get; set; }

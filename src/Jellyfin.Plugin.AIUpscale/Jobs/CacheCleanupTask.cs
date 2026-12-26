@@ -77,7 +77,7 @@ public sealed class CacheCleanupTask : IScheduledTask
                     continue;
                 }
 
-                await _worker.CancelBatchJobAsync(job.Id, deleteCache: true, cancellationToken).ConfigureAwait(false);
+                await _worker.CancelBatchJobAsync(job.Id, deleteCache: true, job.WorkerUrl, cancellationToken).ConfigureAwait(false);
                 _store.MarkCacheCleaned(job.Id);
             }
             catch (Exception ex)

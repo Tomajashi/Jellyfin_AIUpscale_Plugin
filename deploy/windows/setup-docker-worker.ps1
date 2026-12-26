@@ -7,7 +7,9 @@ param(
     [ValidateRange(1000, 7999)]
     [int]$Port = 7865,
     [string]$MediaDir = ".\media",
+    [string]$BindIp = "0.0.0.0",
     [string]$EnvOutput = ".env",
+    [switch]$Remote,
     [switch]$StartNow
 )
 
@@ -47,7 +49,10 @@ AIUPSCALE_IMAGE_TAG=$tag
 AIUPSCALE_DOCKERFILE_TIER=$tier
 AIUPSCALE_PORT=$Port
 AIUPSCALE_API_KEY=$apiKey
+AIUPSCALE_BIND_IP=$BindIp
+AIUPSCALE_ALLOWED_MEDIA_ROOTS=/media
 MEDIA_DIR=$MediaDir
+MEDIA_MOUNT_PATH=/media
 NVIDIA_VISIBLE_DEVICES=all
 "@
 
@@ -57,11 +62,23 @@ Write-Host "Detected GPU: $gpuName (SM $cc)" -ForegroundColor Green
 Write-Host "Selected Docker worker tier: $tier (tag :$tag)" -ForegroundColor Cyan
 Write-Host "Wrote $EnvOutput (port $Port)."
 Write-Host ""
-Write-Host "Configure Jellyfin Dashboard -> Plugins -> AI Upscale:"
-Write-Host "  Worker URL:     http://aiupscale-worker:$Port"
-Write-Host "  Worker API Key: $apiKey"
+if ($Remote) {
+    $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
+        Select-Object -First 1 -ExpandProperty IPAddress)
+    if (-not $lanIp) { $lanIp = "<this-host-ip>" }
+    Write-Host "Configure Jellyfin Dashboard -> Plugins -> AI Upscale -> Multi-Worker GPU Pool:"
+    Write-Host "  Click '+ Add Worker Host':"
+    Write-Host "    Worker URL:     http://${lanIp}:$Port"
+    Write-Host "    Worker API Key: $apiKey"
+} else {
+    Write-Host "Configure Jellyfin Dashboard -> Plugins -> AI Upscale:"
+    Write-Host "  Worker URL:     http://aiupscale-worker:$Port"
+    Write-Host "  Worker API Key: $apiKey"
+}
 
 if ($StartNow) {
-    $composePath = Join-Path $PSScriptRoot "..\docker-compose.example.yml"
+    $composeFile = if ($Remote) { "..\docker-compose.remote-worker.yml" } else { "..\docker-compose.example.yml" }
+    $composePath = Join-Path $PSScriptRoot $composeFile
     docker compose -f $composePath --env-file $EnvOutput up -d
 }

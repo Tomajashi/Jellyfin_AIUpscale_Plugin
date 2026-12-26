@@ -9,9 +9,9 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.AIUpscale.Worker;
 
 /// <summary>
-/// Maintains a persistent authenticated <c>WS /events</c> connection to the Dockerized worker
-/// so batch job progress updates, targeted library refreshes, and next-job dispatches happen
-/// immediately without waiting for the periodic <see cref="ProcessQueueTask"/> poll.
+/// Maintains persistent authenticated <c>WS /events</c> connections to every configured
+/// local or remote worker host so batch job progress updates, targeted library refreshes,
+/// and next-job dispatches happen immediately across the entire multi-worker pool.
 /// </summary>
 public sealed class WorkerEventListener : BackgroundService
 {
@@ -21,37 +21,42 @@ public sealed class WorkerEventListener : BackgroundService
     };
 
     private readonly JobManager _jobManager;
+    private readonly WorkerPoolRouter? _poolRouter;
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly ILogger<WorkerEventListener> _logger;
 
     public WorkerEventListener(
         JobManager jobManager,
-        ILogger<WorkerEventListener> logger)
+        ILogger<WorkerEventListener> logger,
+        WorkerPoolRouter? poolRouter = null)
         : this(
             jobManager,
             () => Plugin.Instance?.Configuration ?? new PluginConfiguration(),
-            logger)
+            logger,
+            poolRouter)
     {
     }
 
     internal WorkerEventListener(
         JobManager jobManager,
         Func<PluginConfiguration> configProvider,
-        ILogger<WorkerEventListener> logger)
+        ILogger<WorkerEventListener> logger,
+        WorkerPoolRouter? poolRouter = null)
     {
         _jobManager = jobManager;
         _configProvider = configProvider;
         _logger = logger;
+        _poolRouter = poolRouter;
     }
 
     /// <summary>
-    /// Converts the configured worker HTTP(S) base URL into its <c>ws(s)://.../events</c> URI.
+    /// Converts a worker HTTP(S) base URL into its <c>ws(s)://.../events</c> URI.
     /// </summary>
     public static Uri BuildEventsWebSocketUri(string? workerUrl)
     {
         string raw = string.IsNullOrWhiteSpace(workerUrl)
             ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
-            : workerUrl.TrimEnd('/');
+            : workerUrl.Trim().TrimEnd('/');
 
         var httpUri = new Uri(raw + "/");
         var wsUri = new Uri(httpUri, "events");
@@ -67,20 +72,124 @@ public sealed class WorkerEventListener : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var active = new Dictionary<string, (CancellationTokenSource Cts, Task Runner)>(StringComparer.Ordinal);
+
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                List<(string Key, string Name, string Url, string ApiKey)> desired = GetDesiredTargets();
+                var desiredKeys = new HashSet<string>(desired.Select(d => d.Key), StringComparer.Ordinal);
+
+                // Stop listeners for removed, disabled, or reconfigured hosts.
+                List<string> toRemove = active.Keys.Where(k => !desiredKeys.Contains(k)).ToList();
+                foreach (string key in toRemove)
+                {
+                    if (active.Remove(key, out (CancellationTokenSource Cts, Task Runner) entry))
+                    {
+                        entry.Cts.Cancel();
+                        _ = entry.Runner.ContinueWith(
+                            _ => entry.Cts.Dispose(),
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                    }
+                }
+
+                // Start listeners for newly added enabled hosts.
+                foreach ((string key, string name, string url, string apiKey) in desired)
+                {
+                    if (active.ContainsKey(key))
+                    {
+                        continue;
+                    }
+
+                    var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    Task runner = RunNodeLoopAsync(name, url, apiKey, linkedCts.Token);
+                    active[key] = (linkedCts, runner);
+                }
+
+                await DelaySafeAsync(TimeSpan.FromSeconds(10), stoppingToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            foreach ((CancellationTokenSource cts, _) in active.Values)
+            {
+                cts.Cancel();
+            }
+
+            try
+            {
+                await Task.WhenAll(active.Values.Select(v => v.Runner)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Shutdown cancellation.
+            }
+
+            foreach ((CancellationTokenSource cts, _) in active.Values)
+            {
+                cts.Dispose();
+            }
+        }
+    }
+
+    private List<(string Key, string Name, string Url, string ApiKey)> GetDesiredTargets()
+    {
+        PluginConfiguration config = _configProvider();
+        List<WorkerNodeConfig> nodes = _poolRouter is not null
+            ? _poolRouter.GetConfiguredNodes()
+            :
+            [
+                new WorkerNodeConfig
+                {
+                    Name = "Primary Worker",
+                    Url = string.IsNullOrWhiteSpace(config.WorkerUrl)
+                        ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
+                        : config.WorkerUrl.Trim().TrimEnd('/'),
+                    ApiKey = config.WorkerApiKey,
+                    Enabled = true
+                }
+            ];
+
+        var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var targets = new List<(string Key, string Name, string Url, string ApiKey)>();
+        foreach (WorkerNodeConfig node in nodes)
+        {
+            string url = node.GetEffectiveUrl();
+            if (string.IsNullOrWhiteSpace(url) || !seenUrls.Add(url))
+            {
+                continue;
+            }
+
+            string apiKey = !string.IsNullOrWhiteSpace(node.ApiKey) ? node.ApiKey : config.WorkerApiKey;
+            string key = $"{url.ToLowerInvariant()}|{apiKey}";
+            targets.Add((key, node.Name, url, apiKey));
+        }
+
+        return targets;
+    }
+
+    private async Task RunNodeLoopAsync(
+        string workerName,
+        string workerUrl,
+        string apiKey,
+        CancellationToken ct)
+    {
         int backoffSeconds = 2;
 
-        while (!stoppingToken.IsCancellationRequested)
+        while (!ct.IsCancellationRequested)
         {
-            PluginConfiguration config = _configProvider();
             Uri wsUri;
             try
             {
-                wsUri = BuildEventsWebSocketUri(config.WorkerUrl);
+                wsUri = BuildEventsWebSocketUri(workerUrl);
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Invalid WorkerUrl '{WorkerUrl}' for WS /events; retrying later.", config.WorkerUrl);
-                await DelaySafeAsync(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
+                _logger.LogDebug(ex, "Invalid worker URL '{WorkerUrl}' for WS /events; retrying later.", workerUrl);
+                await DelaySafeAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
                 continue;
             }
 
@@ -88,21 +197,21 @@ public sealed class WorkerEventListener : BackgroundService
             {
                 using var ws = new ClientWebSocket();
                 ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-                if (!string.IsNullOrWhiteSpace(config.WorkerApiKey))
+                if (!string.IsNullOrWhiteSpace(apiKey))
                 {
-                    ws.Options.SetRequestHeader("X-API-Key", config.WorkerApiKey);
+                    ws.Options.SetRequestHeader("X-API-Key", apiKey);
                 }
 
-                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 connectCts.CancelAfter(TimeSpan.FromSeconds(10));
                 await ws.ConnectAsync(wsUri, connectCts.Token).ConfigureAwait(false);
 
-                _logger.LogInformation("Connected to worker event stream at {Uri}.", wsUri);
+                _logger.LogInformation("Connected to worker '{Name}' event stream at {Uri}.", workerName, wsUri);
                 backoffSeconds = 2;
 
-                await ReceiveLoopAsync(ws, stoppingToken).ConfigureAwait(false);
+                await ReceiveLoopAsync(ws, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
@@ -110,12 +219,13 @@ public sealed class WorkerEventListener : BackgroundService
             {
                 _logger.LogDebug(
                     ex,
-                    "Worker WS /events connection closed or failed for {Uri}; reconnecting in {Delay}s.",
+                    "Worker '{Name}' WS /events connection closed or failed for {Uri}; reconnecting in {Delay}s.",
+                    workerName,
                     wsUri,
                     backoffSeconds);
             }
 
-            await DelaySafeAsync(TimeSpan.FromSeconds(backoffSeconds), stoppingToken).ConfigureAwait(false);
+            await DelaySafeAsync(TimeSpan.FromSeconds(backoffSeconds), ct).ConfigureAwait(false);
             backoffSeconds = Math.Min(30, backoffSeconds * 2);
         }
     }
@@ -187,7 +297,7 @@ public sealed class WorkerEventListener : BackgroundService
         }
         catch (OperationCanceledException)
         {
-            // Shutdown requested.
+            // Shutdown or reconfiguration requested.
         }
     }
 }

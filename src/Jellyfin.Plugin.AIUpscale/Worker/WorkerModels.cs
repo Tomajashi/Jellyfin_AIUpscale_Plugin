@@ -84,6 +84,12 @@ public sealed class WorkerGpuCapabilities
 
     [JsonPropertyName("temperature_c")]
     public int? TemperatureC { get; set; }
+
+    [JsonPropertyName("worker_name")]
+    public string? WorkerName { get; set; }
+
+    [JsonPropertyName("worker_url")]
+    public string? WorkerUrl { get; set; }
 }
 
 public sealed class WorkerGpuStatusResponse
@@ -99,6 +105,36 @@ public sealed class WorkerGpuStatusResponse
 
     [JsonPropertyName("warnings")]
     public List<string> Warnings { get; set; } = [];
+
+    [JsonPropertyName("workers")]
+    public List<WorkerNodeGpuStatus> Workers { get; set; } = [];
+}
+
+public sealed class WorkerNodeGpuStatus
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("url")]
+    public string Url { get; set; } = string.Empty;
+
+    [JsonPropertyName("online")]
+    public bool Online { get; set; }
+
+    [JsonPropertyName("runtime_tier")]
+    public string RuntimeTier { get; set; } = string.Empty;
+
+    [JsonPropertyName("tensorrt_version")]
+    public string? TensorRtVersion { get; set; }
+
+    [JsonPropertyName("gpus")]
+    public List<WorkerGpuCapabilities> Gpus { get; set; } = [];
+
+    [JsonPropertyName("warnings")]
+    public List<string> Warnings { get; set; } = [];
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
 }
 
 public sealed class WorkerModelSpec
@@ -306,6 +342,21 @@ public sealed class WorkerJobManifest
 
     [JsonPropertyName("chunks")]
     public List<WorkerChunkSpec> Chunks { get; set; } = [];
+
+    [JsonIgnore]
+    public string? WorkerName { get; set; }
+
+    [JsonIgnore]
+    public string? WorkerUrl { get; set; }
+}
+
+public sealed class WorkerPoolJobsSnapshot
+{
+    public List<WorkerJobManifest> Jobs { get; init; } = [];
+
+    public HashSet<string> OnlineWorkerUrls { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public HashSet<string> OfflineWorkerUrls { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed class WorkerJobListResponse
@@ -447,6 +498,12 @@ public sealed class WorkerRealtimeSessionInfo
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }
+
+    [JsonIgnore]
+    public string? WorkerName { get; set; }
+
+    [JsonIgnore]
+    public string? WorkerUrl { get; set; }
 }
 
 public sealed class WorkerPreviewRequest
@@ -526,17 +583,39 @@ public sealed class WorkerPoolNodeStatus
 
     public int Priority { get; init; }
 
+    public int MaxConcurrentJobs { get; init; } = 1;
+
+    public int MaxRealtimeSessions { get; init; }
+
     public bool AllowRealtime { get; init; }
 
     public bool AllowBatch { get; init; }
 
+    public bool Enabled { get; init; } = true;
+
     public bool Online { get; init; }
+
+    public bool? AuthValid { get; init; }
 
     public double? LatencyMs { get; init; }
 
+    public string? Version { get; init; }
+
     public string? RuntimeTier { get; init; }
 
+    public string? TensorRtVersion { get; init; }
+
     public double? CacheFreeGb { get; init; }
+
+    public double? MinFreeGb { get; init; }
+
+    public int GpuCount { get; init; }
+
+    public List<string> GpuNames { get; init; } = [];
+
+    public int ActiveBatchJobs { get; init; }
+
+    public int PathMappingCount { get; init; }
 
     public string? Error { get; init; }
 }
@@ -637,4 +716,10 @@ public sealed class WorkerEventMessage
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }
+
+    [JsonIgnore]
+    public string? WorkerName { get; set; }
+
+    [JsonIgnore]
+    public string? WorkerUrl { get; set; }
 }
