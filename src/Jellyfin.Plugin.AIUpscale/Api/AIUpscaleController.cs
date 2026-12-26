@@ -182,6 +182,11 @@ public class AIUpscaleController : ControllerBase
             .GroupBy(j => j.WorkerUrl!.TrimEnd('/'), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
 
+        Dictionary<string, int> activeSessionsByUrl = _sessionManager.GetActiveSessions()
+            .Where(s => !string.IsNullOrWhiteSpace(s.WorkerUrl))
+            .GroupBy(s => s.WorkerUrl!.TrimEnd('/'), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
         if (_poolRouter is not null)
         {
             List<WorkerPoolNodeStatus> raw = await _poolRouter
@@ -194,6 +199,14 @@ public class AIUpscaleController : ControllerBase
                 Priority = s.Priority,
                 MaxConcurrentJobs = s.MaxConcurrentJobs,
                 MaxRealtimeSessions = s.MaxRealtimeSessions,
+                MaxTargetHeight = s.MaxTargetHeight,
+                GpuIndex = s.GpuIndex,
+                Precision = s.Precision,
+                PreferredCodec = s.PreferredCodec,
+                PreferredPreset = s.PreferredPreset,
+                ChunkSeconds = s.ChunkSeconds,
+                AllowCpuEncodeFallback = s.AllowCpuEncodeFallback,
+                Notes = s.Notes,
                 AllowRealtime = s.AllowRealtime,
                 AllowBatch = s.AllowBatch,
                 Enabled = s.Enabled,
@@ -208,6 +221,7 @@ public class AIUpscaleController : ControllerBase
                 GpuCount = s.GpuCount,
                 GpuNames = s.GpuNames,
                 ActiveBatchJobs = activeJobsByUrl.GetValueOrDefault(s.Url.TrimEnd('/'), 0),
+                ActiveRealtimeSessions = activeSessionsByUrl.GetValueOrDefault(s.Url.TrimEnd('/'), 0),
                 PathMappingCount = s.PathMappingCount,
                 Error = s.Error
             }).ToList();

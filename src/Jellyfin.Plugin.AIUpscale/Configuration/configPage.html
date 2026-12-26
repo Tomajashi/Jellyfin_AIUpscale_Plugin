@@ -743,6 +743,125 @@
         font-size: 0.84em;
         max-width: 185px;
       }
+      #AIUpscaleConfigPage .aiu-worker-board {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 10px;
+        padding: 12px 14px;
+        cursor: pointer;
+        transition: border-color 0.18s, background 0.18s, transform 0.15s;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card:hover {
+        border-color: rgba(0, 164, 220, 0.45);
+        background: rgba(255, 255, 255, 0.05);
+      }
+      #AIUpscaleConfigPage .aiu-worker-card.is-selected {
+        border-color: #00a4dc;
+        background: rgba(0, 164, 220, 0.12);
+        box-shadow: 0 0 0 1px rgba(0, 164, 220, 0.35);
+      }
+      #AIUpscaleConfigPage .aiu-worker-card.is-busy {
+        border-left: 3px solid #00a4dc;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card.is-rt-only {
+        border-left: 3px solid #ba68c8;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card.is-offline {
+        border-left: 3px solid #ff6b6b;
+        opacity: 0.78;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card-name {
+        font-weight: 600;
+        font-size: 0.95em;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card-jobs {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 6px;
+      }
+      #AIUpscaleConfigPage .aiu-worker-job-item {
+        background: rgba(0, 0, 0, 0.25);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        border-radius: 6px;
+        padding: 7px 9px;
+        font-size: 0.84em;
+      }
+      #AIUpscaleConfigPage .aiu-worker-job-title {
+        font-weight: 600;
+        color: #f1f5f9;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-bottom: 3px;
+      }
+      #AIUpscaleConfigPage .aiu-worker-card-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+        padding-top: 6px;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+        font-size: 0.78em;
+        color: rgba(255, 255, 255, 0.62);
+      }
+      #AIUpscaleConfigPage .aiu-stepper {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      #AIUpscaleConfigPage .aiu-stepper-btn {
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        border-radius: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        background: rgba(255, 255, 255, 0.08);
+        color: #fff;
+        font-weight: 700;
+        cursor: pointer;
+        line-height: 1;
+      }
+      #AIUpscaleConfigPage .aiu-stepper-btn:hover {
+        background: rgba(0, 164, 220, 0.3);
+        border-color: #00a4dc;
+      }
+      #AIUpscaleConfigPage .aiu-worker-filter-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 0.82em;
+        background: rgba(0, 164, 220, 0.18);
+        border: 1px solid rgba(0, 164, 220, 0.45);
+        color: #66d2f7;
+      }
+      #AIUpscaleConfigPage .aiu-badge-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 4px;
+      }
 
       @media (max-width: 1024px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
@@ -936,7 +1055,7 @@
               <details class="aiu-details-advanced" id="WorkersJsonDetails">
                 <summary>Advanced: Edit Worker Pool Raw JSON</summary>
                 <div class="fieldDescription" style="margin-bottom: 6px;">
-                  Fields: <code>Name</code>, <code>Url</code>, <code>ApiKey</code>, <code>Priority</code>, <code>MaxConcurrentJobs</code>, <code>AllowRealtime</code>, <code>AllowBatch</code>, <code>Enabled</code>, <code>PathMappings</code> (<code>[{ "FromPrefix": "/media", "ToPrefix": "/mnt/nas/media" }]</code>).
+                  Fields: <code>Name</code>, <code>Url</code>, <code>ApiKey</code>, <code>Priority</code>, <code>MaxConcurrentJobs</code>, <code>MaxRealtimeSessions</code>, <code>MaxTargetHeight</code>, <code>GpuIndex</code>, <code>Precision</code>, <code>PreferredCodec</code>, <code>PreferredPreset</code>, <code>ChunkSeconds</code>, <code>AllowCpuEncodeFallback</code>, <code>Notes</code>, <code>AllowRealtime</code>, <code>AllowBatch</code>, <code>Enabled</code>, <code>PathMappings</code>.
                 </div>
                 <textarea id="WorkersJson" class="aiu-json-textarea" spellcheck="false" placeholder="[]"></textarea>
               </details>
@@ -1470,7 +1589,13 @@
           <div class="aiu-tab-panel" id="TabPanelQueue" role="tabpanel" aria-labelledby="TabBtnQueue" data-panel="queue">
             <div class="aiu-section">
               <div class="aiu-section-header">
-                <h3 class="aiu-section-title">Active &amp; Recent Pre-Upscale Jobs</h3>
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                  <h3 class="aiu-section-title">Active &amp; Recent Pre-Upscale Jobs</h3>
+                  <span id="QueueWorkerFilterBadge" class="aiu-worker-filter-pill" style="display:none;">
+                    <span id="QueueWorkerFilterText"></span>
+                    <button id="QueueWorkerFilterClearBtn" type="button" style="background:none; border:none; color:inherit; font-weight:700; cursor:pointer; padding:0 2px;" title="Show all workers">×</button>
+                  </span>
+                </div>
                 <div class="aiu-actions">
                   <button id="ResumeAllJobsBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" disabled title="Resume all paused, cancelled, and failed jobs using your current Upscaling settings">
                     <span>Resume All</span>
@@ -1486,6 +1611,7 @@
                   </button>
                 </div>
               </div>
+              <div id="QueueWorkerBoard" class="aiu-worker-board" style="display:none;" aria-label="Live worker activity"></div>
               <div id="QueueSplitBar" class="aiu-queue-split-bar" style="display:none;">
                 <div class="aiu-queue-split-summary" id="QueueSplitSummary"></div>
                 <div class="aiu-actions">
@@ -1584,6 +1710,20 @@
             <label class="inputLabel" for="WorkerEditMaxJobs" style="display:block; margin-bottom:4px;">Max Concurrent Batch Jobs</label>
             <input id="WorkerEditMaxJobs" type="number" class="aiu-modal-input" min="1" max="16" value="1" />
           </div>
+          <div>
+            <label class="inputLabel" for="WorkerEditMaxRtSessions" style="display:block; margin-bottom:4px;">Max Real-Time Sessions (0 = global)</label>
+            <input id="WorkerEditMaxRtSessions" type="number" class="aiu-modal-input" min="0" max="16" value="0" />
+          </div>
+          <div id="WorkerEditMaxHeightWrap">
+            <label class="inputLabel" for="WorkerEditMaxTargetHeight" style="display:block; margin-bottom:4px;">Max Batch Target Resolution</label>
+            <select id="WorkerEditMaxTargetHeight" class="aiu-modal-input">
+              <option value="0">No Limit (All Resolutions incl. 4K)</option>
+              <option value="720">Up to 720p</option>
+              <option value="1080">Up to 1080p (Route 1440p/4K elsewhere)</option>
+              <option value="1440">Up to 1440p (Route 4K elsewhere)</option>
+              <option value="2160">Up to 2160p (4K)</option>
+            </select>
+          </div>
         </div>
 
         <div style="display:flex; flex-wrap:wrap; gap:16px; margin: 12px 0;">
@@ -1600,6 +1740,66 @@
             <span>Enabled</span>
           </label>
         </div>
+
+        <details class="aiu-details-advanced" id="WorkerEditOverridesDetails" style="margin-top: 10px;">
+          <summary><strong>Per-Worker Hardware &amp; Encoding Overrides (Optional)</strong></summary>
+          <div class="fieldDescription" style="margin-bottom: 10px;">
+            Override GPU index, precision, codec, preset, chunk size, or CPU fallback specifically for this host. Leave at default to inherit global plugin settings.
+          </div>
+          <div class="aiu-grid-2" style="margin-bottom: 8px;">
+            <div>
+              <label class="inputLabel" for="WorkerEditGpuIndex" style="display:block; margin-bottom:4px;">GPU Index (-1 = auto/global)</label>
+              <input id="WorkerEditGpuIndex" type="number" class="aiu-modal-input" min="-1" max="15" value="-1" />
+            </div>
+            <div>
+              <label class="inputLabel" for="WorkerEditPrecision" style="display:block; margin-bottom:4px;">Precision Override</label>
+              <select id="WorkerEditPrecision" class="aiu-modal-input">
+                <option value="">Inherit Global Setting</option>
+                <option value="auto">Auto (per GPU arch)</option>
+                <option value="fp16">FP16 (Turing+ / Volta)</option>
+                <option value="fp32">FP32 (Pascal P4/P40 / GTX 10)</option>
+              </select>
+            </div>
+            <div>
+              <label class="inputLabel" for="WorkerEditPreferredCodec" style="display:block; margin-bottom:4px;">Batch Codec Override</label>
+              <select id="WorkerEditPreferredCodec" class="aiu-modal-input">
+                <option value="">Inherit Job / Global</option>
+                <option value="hevc_nvenc">HEVC NVENC</option>
+                <option value="av1_nvenc">AV1 NVENC (Ada / RTX 40+)</option>
+                <option value="h264_nvenc">H.264 NVENC</option>
+              </select>
+            </div>
+            <div>
+              <label class="inputLabel" for="WorkerEditPreferredPreset" style="display:block; margin-bottom:4px;">NVENC Preset Override</label>
+              <select id="WorkerEditPreferredPreset" class="aiu-modal-input">
+                <option value="">Inherit Job / Global</option>
+                <option value="p1">p1 (Fastest)</option>
+                <option value="p2">p2 (Faster)</option>
+                <option value="p3">p3 (Fast)</option>
+                <option value="p4">p4 (Balanced)</option>
+                <option value="p5">p5 (Slow / Higher Quality)</option>
+                <option value="p6">p6 (Slower)</option>
+                <option value="p7">p7 (Slowest / Best)</option>
+              </select>
+            </div>
+            <div>
+              <label class="inputLabel" for="WorkerEditChunkSeconds" style="display:block; margin-bottom:4px;">Chunk Duration Sec (0 = global)</label>
+              <input id="WorkerEditChunkSeconds" type="number" class="aiu-modal-input" min="0" max="300" value="0" />
+            </div>
+            <div>
+              <label class="inputLabel" for="WorkerEditCpuFallback" style="display:block; margin-bottom:4px;">CPU Encode Fallback</label>
+              <select id="WorkerEditCpuFallback" class="aiu-modal-input">
+                <option value="">Inherit Global Setting</option>
+                <option value="true">Allow CPU Fallback</option>
+                <option value="false">Disable (Require NVENC)</option>
+              </select>
+            </div>
+          </div>
+          <div style="margin-top: 8px;">
+            <label class="inputLabel" for="WorkerEditNotes" style="display:block; margin-bottom:4px;">Notes / Label (Optional)</label>
+            <input id="WorkerEditNotes" type="text" class="aiu-modal-input" placeholder="e.g. RTX 4090 · 4K capable · Online evenings" />
+          </div>
+        </details>
 
         <div style="margin: 14px 0 10px 0; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.08);">
           <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom: 6px;">

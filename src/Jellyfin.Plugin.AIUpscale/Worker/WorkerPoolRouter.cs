@@ -339,16 +339,20 @@ public sealed class WorkerPoolRouter
 
     /// <summary>
     /// Capacity- and strategy-aware batch worker selection across all online batch-capable hosts,
-    /// honoring <see cref="PluginConfiguration.QueueDistributionMode"/> (or <paramref name="distributionMode"/>).
+    /// honoring <see cref="PluginConfiguration.QueueDistributionMode"/> (or <paramref name="distributionMode"/>)
+    /// and optional <paramref name="requiredTargetHeight"/> cap.
     /// Strictly excludes workers locked to Real-Time Only (<c>AllowBatch == false</c>).
     /// </summary>
     public async Task<WorkerNodeConfig?> SelectBatchWorkerAsync(
         IReadOnlyDictionary<string, int>? activeJobsByWorkerUrl,
         IReadOnlySet<string>? excludeUrls,
         string? distributionMode,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? requiredTargetHeight = null)
     {
-        List<WorkerNodeConfig> batchNodes = GetBatchCapableNodes();
+        List<WorkerNodeConfig> batchNodes = GetBatchCapableNodes()
+            .Where(n => n.CanHandleBatchJob(requiredTargetHeight ?? 0))
+            .ToList();
         if (batchNodes.Count == 0)
         {
             return null;
@@ -513,38 +517,12 @@ public sealed class WorkerPoolRouter
 
         if (!node.Enabled && !includeDetails)
         {
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = false,
-                Online = false,
-                PathMappingCount = pathMappingCount,
-                Error = "Disabled"
-            };
+            return CreateNodeStatus(node, baseUrl, enabled: false, online: false, error: "Disabled");
         }
 
         if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl + "/", UriKind.Absolute, out Uri? baseUri))
         {
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = node.Enabled,
-                Online = false,
-                PathMappingCount = pathMappingCount,
-                Error = "Invalid worker URL"
-            };
+            return CreateNodeStatus(node, baseUrl, enabled: node.Enabled, online: false, error: "Invalid worker URL");
         }
 
         var sw = Stopwatch.StartNew();
@@ -557,21 +535,13 @@ public sealed class WorkerPoolRouter
             sw.Stop();
             if (!res.IsSuccessStatusCode)
             {
-                return new WorkerPoolNodeStatus
-                {
-                    Name = node.Name,
-                    Url = baseUrl,
-                    Priority = node.Priority,
-                    MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                    MaxRealtimeSessions = node.MaxRealtimeSessions,
-                    AllowRealtime = node.AllowRealtime,
-                    AllowBatch = node.AllowBatch,
-                    Enabled = node.Enabled,
-                    Online = false,
-                    LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                    PathMappingCount = pathMappingCount,
-                    Error = $"HTTP {(int)res.StatusCode}"
-                };
+                return CreateNodeStatus(
+                    node,
+                    baseUrl,
+                    enabled: node.Enabled,
+                    online: false,
+                    latencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                    error: $"HTTP {(int)res.StatusCode}");
             }
 
             WorkerHealthResponse? health = await res.Content
@@ -624,51 +594,82 @@ public sealed class WorkerPoolRouter
                 }
             }
 
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = node.Enabled,
-                Online = ok,
-                AuthValid = authValid,
-                LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                Version = health?.Version,
-                RuntimeTier = health?.RuntimeTier,
-                TensorRtVersion = health?.TensorRtVersion,
-                CacheFreeGb = health?.CacheFreeGb,
-                MinFreeGb = health?.MinFreeGb,
-                GpuCount = gpuCount,
-                GpuNames = gpuNames,
-                PathMappingCount = pathMappingCount,
-                Error = detailError
-            };
+            return CreateNodeStatus(
+                node,
+                baseUrl,
+                enabled: node.Enabled,
+                online: ok,
+                authValid: authValid,
+                latencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                version: health?.Version,
+                runtimeTier: health?.RuntimeTier,
+                tensorRtVersion: health?.TensorRtVersion,
+                cacheFreeGb: health?.CacheFreeGb,
+                minFreeGb: health?.MinFreeGb,
+                gpuCount: gpuCount,
+                gpuNames: gpuNames,
+                error: detailError);
         }
         catch (Exception ex)
         {
             sw.Stop();
             _logger.LogDebug(ex, "Health probe failed for worker node {Name} ({Url}).", node.Name, baseUrl);
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = node.Enabled,
-                Online = false,
-                LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                PathMappingCount = pathMappingCount,
-                Error = ex.Message
-            };
+            return CreateNodeStatus(
+                node,
+                baseUrl,
+                enabled: node.Enabled,
+                online: false,
+                latencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                error: ex.Message);
         }
     }
+
+    private static WorkerPoolNodeStatus CreateNodeStatus(
+        WorkerNodeConfig node,
+        string baseUrl,
+        bool enabled,
+        bool online,
+        bool? authValid = null,
+        double? latencyMs = null,
+        string? version = null,
+        string? runtimeTier = null,
+        string? tensorRtVersion = null,
+        double? cacheFreeGb = null,
+        double? minFreeGb = null,
+        int gpuCount = 0,
+        List<string>? gpuNames = null,
+        string? error = null)
+        => new()
+        {
+            Name = node.Name,
+            Url = baseUrl,
+            Priority = node.Priority,
+            MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
+            MaxRealtimeSessions = Math.Max(0, node.MaxRealtimeSessions),
+            MaxTargetHeight = Math.Max(0, node.MaxTargetHeight),
+            GpuIndex = node.GpuIndex,
+            Precision = string.IsNullOrWhiteSpace(node.Precision) ? null : node.Precision.Trim(),
+            PreferredCodec = string.IsNullOrWhiteSpace(node.PreferredCodec) ? null : node.PreferredCodec.Trim(),
+            PreferredPreset = string.IsNullOrWhiteSpace(node.PreferredPreset) ? null : node.PreferredPreset.Trim(),
+            ChunkSeconds = Math.Max(0, node.ChunkSeconds),
+            AllowCpuEncodeFallback = node.AllowCpuEncodeFallback,
+            Notes = string.IsNullOrWhiteSpace(node.Notes) ? null : node.Notes.Trim(),
+            AllowRealtime = node.AllowRealtime,
+            AllowBatch = node.AllowBatch,
+            Enabled = enabled,
+            Online = online,
+            AuthValid = authValid,
+            LatencyMs = latencyMs,
+            Version = version,
+            RuntimeTier = runtimeTier,
+            TensorRtVersion = tensorRtVersion,
+            CacheFreeGb = cacheFreeGb,
+            MinFreeGb = minFreeGb,
+            GpuCount = gpuCount,
+            GpuNames = gpuNames ?? [],
+            PathMappingCount = node.PathMappings?.Count ?? 0,
+            Error = error
+        };
 
     private static WorkerNodeConfig CreateLegacyPrimaryNode(PluginConfiguration config)
     {

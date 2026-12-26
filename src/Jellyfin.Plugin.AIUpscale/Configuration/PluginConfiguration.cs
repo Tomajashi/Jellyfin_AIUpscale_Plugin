@@ -320,7 +320,8 @@ public sealed class WorkerPathMapping
 }
 
 /// <summary>
-/// Configuration for a single GPU worker node in a multi-worker pool (local or remote host).
+/// Configuration for a single GPU worker node in a multi-worker pool (local or remote host),
+/// including flexible per-host concurrency, resolution limits, and hardware/encoding overrides.
 /// </summary>
 public sealed class WorkerNodeConfig
 {
@@ -332,9 +333,56 @@ public sealed class WorkerNodeConfig
 
     public int Priority { get; set; }
 
+    /// <summary>
+    /// Gets or sets the maximum number of simultaneous batch pre-upscaling jobs on this host (1-16).
+    /// </summary>
     public int MaxConcurrentJobs { get; set; } = 1;
 
+    /// <summary>
+    /// Gets or sets the maximum concurrent real-time sessions on this host (0 = inherit global setting).
+    /// </summary>
     public int MaxRealtimeSessions { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum batch target height (e.g. 1080 or 2160) this host accepts (0 = unlimited).
+    /// Jobs targeting a higher resolution are automatically routed to more capable hosts.
+    /// </summary>
+    public int MaxTargetHeight { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional GPU index override for this host (-1 = auto / inherit global setting).
+    /// </summary>
+    public int GpuIndex { get; set; } = -1;
+
+    /// <summary>
+    /// Gets or sets an optional precision override ("", "auto", "fp16", or "fp32"; empty = inherit global).
+    /// </summary>
+    public string Precision { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets an optional batch video encoder codec override ("", "hevc_nvenc", "av1_nvenc", "h264_nvenc"; empty = inherit).
+    /// </summary>
+    public string PreferredCodec { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets an optional NVENC preset override ("", "p1".."p7"; empty = inherit).
+    /// </summary>
+    public string PreferredPreset { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets an optional chunk duration override in seconds (0 = inherit global ChunkSeconds).
+    /// </summary>
+    public int ChunkSeconds { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional CPU encoding fallback override (null = inherit global AllowCpuEncodeFallback).
+    /// </summary>
+    public bool? AllowCpuEncodeFallback { get; set; }
+
+    /// <summary>
+    /// Gets or sets optional administrator notes/tags displayed in the Dashboard UI.
+    /// </summary>
+    public string Notes { get; set; } = string.Empty;
 
     public bool AllowRealtime { get; set; } = true;
 
@@ -348,6 +396,12 @@ public sealed class WorkerNodeConfig
     /// Gets a value indicating whether this worker is locked exclusively to real-time playback (batch queue blocked).
     /// </summary>
     public bool IsRealtimeOnly => AllowRealtime && !AllowBatch;
+
+    /// <summary>
+    /// Returns <c>true</c> if this worker is enabled, allows batch jobs, and satisfies <paramref name="targetHeight"/>.
+    /// </summary>
+    public bool CanHandleBatchJob(int targetHeight)
+        => Enabled && AllowBatch && (MaxTargetHeight <= 0 || targetHeight <= 0 || targetHeight <= MaxTargetHeight);
 
     /// <summary>
     /// Returns the normalized base URL without trailing slash.

@@ -8,6 +8,9 @@ export default function (view) {
   let savedLiveActionModelId = 'auto';
   let configuredWorkers = [];
   let lastWorkerStatuses = [];
+  let lastJobsList = [];
+  let queueFilterWorkerUrl = '';
+  let queuePollTimer = null;
   let editingWorkerIndex = -1;
   let selectedModelsWorkerUrl = '';
   let scannerLoadedOnce = false;
@@ -70,6 +73,35 @@ export default function (view) {
 
     if (triggerScan && target === 'scanner' && !scannerLoadedOnce) {
       runMediaScan(0);
+    }
+
+    if (target === 'queue') {
+      startQueueAutoRefresh();
+    } else {
+      stopQueueAutoRefresh();
+    }
+  }
+
+  function startQueueAutoRefresh() {
+    if (queuePollTimer) return;
+    queuePollTimer = setInterval(() => {
+      const queuePanel = view.querySelector('#TabPanelQueue');
+      if (!queuePanel || !queuePanel.classList.contains('is-active') || document.hidden) {
+        return;
+      }
+      const hasLiveWork = lastJobsList.some((j) =>
+        ['Queued', 'Analyzing', 'Processing', 'Muxing', 'Finalizing'].includes(j.State)
+      );
+      if (hasLiveWork) {
+        refreshJobs();
+      }
+    }, 4000);
+  }
+
+  function stopQueueAutoRefresh() {
+    if (queuePollTimer) {
+      clearInterval(queuePollTimer);
+      queuePollTimer = null;
     }
   }
 
@@ -385,18 +417,47 @@ export default function (view) {
             ToPrefix: String(m.ToPrefix || '').trim(),
           }))
       : [];
+    const parsedGpu = parseInt(raw?.GpuIndex, 10);
+    let cpuFallback = null;
+    if (raw?.AllowCpuEncodeFallback === true || raw?.AllowCpuEncodeFallback === 'true') {
+      cpuFallback = true;
+    } else if (raw?.AllowCpuEncodeFallback === false || raw?.AllowCpuEncodeFallback === 'false') {
+      cpuFallback = false;
+    }
     return {
       Name: String(raw?.Name || 'Worker').trim() || 'Worker',
       Url: String(raw?.Url || '').trim().replace(/\/+$/, ''),
       ApiKey: String(raw?.ApiKey || ''),
       Priority: Number.isFinite(Number(raw?.Priority)) ? parseInt(raw.Priority, 10) : 0,
       MaxConcurrentJobs: Math.max(1, Math.min(16, parseInt(raw?.MaxConcurrentJobs, 10) || 1)),
-      MaxRealtimeSessions: Math.max(0, parseInt(raw?.MaxRealtimeSessions, 10) || 0),
+      MaxRealtimeSessions: Math.max(0, Math.min(16, parseInt(raw?.MaxRealtimeSessions, 10) || 0)),
+      MaxTargetHeight: Math.max(0, parseInt(raw?.MaxTargetHeight, 10) || 0),
+      GpuIndex: Number.isNaN(parsedGpu) ? -1 : Math.max(-1, Math.min(15, parsedGpu)),
+      Precision: String(raw?.Precision || '').trim(),
+      PreferredCodec: String(raw?.PreferredCodec || '').trim(),
+      PreferredPreset: String(raw?.PreferredPreset || '').trim(),
+      ChunkSeconds: Math.max(0, Math.min(300, parseInt(raw?.ChunkSeconds, 10) || 0)),
+      AllowCpuEncodeFallback: cpuFallback,
+      Notes: String(raw?.Notes || '').trim(),
       AllowRealtime: raw?.AllowRealtime !== false,
       AllowBatch: raw?.AllowBatch !== false,
       Enabled: raw?.Enabled !== false,
       PathMappings: mappings,
     };
+  }
+
+  function formatWorkerOverrideBadges(w) {
+    const badges = [];
+    if (w.MaxTargetHeight > 0) badges.push(`≤${w.MaxTargetHeight}p`);
+    if (w.MaxRealtimeSessions > 0) badges.push(`Max ${w.MaxRealtimeSessions} RT`);
+    if (w.GpuIndex !== undefined && w.GpuIndex !== null && w.GpuIndex >= 0) badges.push(`GPU #${w.GpuIndex}`);
+    if (w.Precision) badges.push(w.Precision.toUpperCase());
+    if (w.PreferredCodec) badges.push(w.PreferredCodec);
+    if (w.PreferredPreset) badges.push(w.PreferredPreset);
+    if (w.ChunkSeconds > 0) badges.push(`${w.ChunkSeconds}s chunks`);
+    if (w.AllowCpuEncodeFallback === true) badges.push('CPU enc OK');
+    if (w.AllowCpuEncodeFallback === false) badges.push('NVENC only');
+    return badges;
   }
 
   function syncWorkersJsonFromState() {
@@ -472,6 +533,10 @@ export default function (view) {
     }
     if (maxJobsWrap) {
       maxJobsWrap.style.opacity = allowBatch ? '1' : '0.45';
+    }
+    const maxHeightWrap = view.querySelector('#WorkerEditMaxHeightWrap');
+    if (maxHeightWrap) {
+      maxHeightWrap.style.opacity = allowBatch ? '1' : '0.45';
     }
   }
 
@@ -566,12 +631,23 @@ export default function (view) {
       }
     });
 
+    const cpuRaw = view.querySelector('#WorkerEditCpuFallback')?.value || '';
+    const gpuParsed = parseInt(view.querySelector('#WorkerEditGpuIndex')?.value, 10);
     return normalizeWorkerEntry({
       Name: view.querySelector('#WorkerEditName')?.value?.trim() || 'Remote Worker',
       Url: view.querySelector('#WorkerEditUrl')?.value?.trim() || '',
       ApiKey: view.querySelector('#WorkerEditApiKey')?.value || '',
       Priority: parseInt(view.querySelector('#WorkerEditPriority')?.value, 10) || 0,
       MaxConcurrentJobs: parseInt(view.querySelector('#WorkerEditMaxJobs')?.value, 10) || 1,
+      MaxRealtimeSessions: parseInt(view.querySelector('#WorkerEditMaxRtSessions')?.value, 10) || 0,
+      MaxTargetHeight: parseInt(view.querySelector('#WorkerEditMaxTargetHeight')?.value, 10) || 0,
+      GpuIndex: Number.isNaN(gpuParsed) ? -1 : gpuParsed,
+      Precision: view.querySelector('#WorkerEditPrecision')?.value || '',
+      PreferredCodec: view.querySelector('#WorkerEditPreferredCodec')?.value || '',
+      PreferredPreset: view.querySelector('#WorkerEditPreferredPreset')?.value || '',
+      ChunkSeconds: parseInt(view.querySelector('#WorkerEditChunkSeconds')?.value, 10) || 0,
+      AllowCpuEncodeFallback: cpuRaw === '' ? null : (cpuRaw === 'true'),
+      Notes: view.querySelector('#WorkerEditNotes')?.value?.trim() || '',
       AllowRealtime: view.querySelector('#WorkerEditAllowRealtime')?.checked !== false,
       AllowBatch: view.querySelector('#WorkerEditAllowBatch')?.checked !== false,
       Enabled: view.querySelector('#WorkerEditEnabled')?.checked !== false,
@@ -606,6 +682,15 @@ export default function (view) {
           ApiKey: '',
           Priority: configuredWorkers.length,
           MaxConcurrentJobs: 1,
+          MaxRealtimeSessions: 0,
+          MaxTargetHeight: 0,
+          GpuIndex: -1,
+          Precision: '',
+          PreferredCodec: '',
+          PreferredPreset: '',
+          ChunkSeconds: 0,
+          AllowCpuEncodeFallback: null,
+          Notes: '',
           AllowRealtime: true,
           AllowBatch: true,
           Enabled: true,
@@ -618,6 +703,20 @@ export default function (view) {
     view.querySelector('#WorkerEditApiKey').value = existing.ApiKey || '';
     view.querySelector('#WorkerEditPriority').value = existing.Priority ?? 0;
     view.querySelector('#WorkerEditMaxJobs').value = existing.MaxConcurrentJobs ?? 1;
+    view.querySelector('#WorkerEditMaxRtSessions').value = existing.MaxRealtimeSessions ?? 0;
+    view.querySelector('#WorkerEditMaxTargetHeight').value = String(existing.MaxTargetHeight ?? 0);
+    view.querySelector('#WorkerEditGpuIndex').value = existing.GpuIndex ?? -1;
+    view.querySelector('#WorkerEditPrecision').value = existing.Precision || '';
+    view.querySelector('#WorkerEditPreferredCodec').value = existing.PreferredCodec || '';
+    view.querySelector('#WorkerEditPreferredPreset').value = existing.PreferredPreset || '';
+    view.querySelector('#WorkerEditChunkSeconds').value = existing.ChunkSeconds ?? 0;
+    view.querySelector('#WorkerEditCpuFallback').value =
+      existing.AllowCpuEncodeFallback === true ? 'true' : (existing.AllowCpuEncodeFallback === false ? 'false' : '');
+    view.querySelector('#WorkerEditNotes').value = existing.Notes || '';
+    const overridesDetails = view.querySelector('#WorkerEditOverridesDetails');
+    if (overridesDetails) {
+      overridesDetails.open = formatWorkerOverrideBadges(existing).length > 0 || Boolean(existing.Notes);
+    }
     view.querySelector('#WorkerEditAllowRealtime').checked = existing.AllowRealtime !== false;
     view.querySelector('#WorkerEditAllowBatch').checked = existing.AllowBatch !== false;
     view.querySelector('#WorkerEditEnabled').checked = existing.Enabled !== false;
@@ -711,9 +810,10 @@ export default function (view) {
             : (n.Online ? '0 GPUs' : '-');
           const isRtOnly = Boolean(n.AllowRealtime && !n.AllowBatch);
           const isBatchOnly = Boolean(!n.AllowRealtime && n.AllowBatch);
+          const rtSessionsNote = n.ActiveRealtimeSessions > 0 ? ` · ${n.ActiveRealtimeSessions} live` : '';
           const loadSummary = isRtOnly
-            ? 'Batch Queue Blocked'
-            : `Jobs: ${n.ActiveBatchJobs || 0} / ${n.MaxConcurrentJobs || 1}`;
+            ? `Batch Blocked${rtSessionsNote}`
+            : `Batch: ${n.ActiveBatchJobs || 0} / ${n.MaxConcurrentJobs || 1}${rtSessionsNote}`;
           let rolesHtml;
           if (isRtOnly) {
             rolesHtml = '<span class="aiu-pill aiu-pill-rt">Real-Time Only</span>';
@@ -727,14 +827,35 @@ export default function (view) {
           const mapBadge = n.PathMappingCount > 0
             ? ` <span class="aiu-pill aiu-pill-info" title="${escapeHtml(n.PathMappingCount)} path mapping(s)">${escapeHtml(n.PathMappingCount)} path map</span>`
             : '';
+          const overrideBadges = formatWorkerOverrideBadges(n)
+            .map((b) => `<span class="aiu-pill aiu-pill-muted">${escapeHtml(b)}</span>`)
+            .join('');
+          const notesHtml = n.Notes
+            ? `<div class="fieldDescription" style="font-style:italic;">${escapeHtml(n.Notes)}</div>`
+            : '';
           const freeGb = n.CacheFreeGb !== null && n.CacheFreeGb !== undefined
             ? `${Number(n.CacheFreeGb).toFixed(1)} GB`
             : '-';
+
+          const poolIdx = isExplicitPool
+            ? configuredWorkers.findIndex((w) => w.Url.toLowerCase() === String(n.Url || '').toLowerCase())
+            : -1;
+          const canStepMax = poolIdx >= 0 && !isRtOnly;
+          const stepperHtml = canStepMax
+            ? `<div class="aiu-stepper" style="margin-top:4px;">
+                 <span class="fieldDescription">Max batch:</span>
+                 <button type="button" class="aiu-stepper-btn aiu-step-dec" title="Decrease max concurrent batch jobs">−</button>
+                 <strong>${escapeHtml(n.MaxConcurrentJobs || 1)}</strong>
+                 <button type="button" class="aiu-stepper-btn aiu-step-inc" title="Increase max concurrent batch jobs">+</button>
+               </div>`
+            : '';
 
           tr.innerHTML = `
             <td>
               <strong>${escapeHtml(n.Name)}</strong>${mapBadge}
               <div class="fieldDescription"><code>${escapeHtml(n.Url)}</code></div>
+              ${notesHtml}
+              ${overrideBadges ? `<div class="aiu-badge-row">${overrideBadges}</div>` : ''}
             </td>
             <td>
               ${statusHtml}
@@ -743,6 +864,7 @@ export default function (view) {
             <td>
               <div>${escapeHtml(gpuSummary)}</div>
               <div class="fieldDescription">${escapeHtml(loadSummary)}</div>
+              ${stepperHtml}
             </td>
             <td>
               <div>${rolesHtml}</div>
@@ -751,10 +873,24 @@ export default function (view) {
             <td>${escapeHtml(freeGb)}</td>
             <td class="aiu-actions"></td>`;
 
+          if (canStepMax) {
+            tr.querySelector('.aiu-step-dec')?.addEventListener('click', () => {
+              const cur = configuredWorkers[poolIdx].MaxConcurrentJobs || 1;
+              if (cur > 1) {
+                configuredWorkers[poolIdx].MaxConcurrentJobs = cur - 1;
+                persistConfiguredWorkers();
+              }
+            });
+            tr.querySelector('.aiu-step-inc')?.addEventListener('click', () => {
+              const cur = configuredWorkers[poolIdx].MaxConcurrentJobs || 1;
+              if (cur < 16) {
+                configuredWorkers[poolIdx].MaxConcurrentJobs = cur + 1;
+                persistConfiguredWorkers();
+              }
+            });
+          }
+
           const actionsCell = tr.querySelector('.aiu-actions');
-          const poolIdx = isExplicitPool
-            ? configuredWorkers.findIndex((w) => w.Url.toLowerCase() === String(n.Url || '').toLowerCase())
-            : -1;
 
           if (poolIdx >= 0) {
             const rtLockBtn = document.createElement('button');
@@ -816,6 +952,7 @@ export default function (view) {
 
           tbody.appendChild(tr);
         });
+        renderQueueWorkerBoard(lastJobsList);
       })
       .catch(() => {
         tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">Unable to probe worker pool.</td></tr>';
@@ -1133,6 +1270,292 @@ export default function (view) {
     return `<span class="aiu-pill aiu-pill-warn">${escapeHtml(s)}</span>`;
   }
 
+  function renderQueueWorkerBoard(jobs) {
+    const board = view.querySelector('#QueueWorkerBoard');
+    const filterBadge = view.querySelector('#QueueWorkerFilterBadge');
+    const filterText = view.querySelector('#QueueWorkerFilterText');
+    if (!board) return;
+
+    const jobList = jobs || [];
+    const statusByUrl = new Map();
+    (lastWorkerStatuses || []).forEach((s) => {
+      if (s && s.Url) statusByUrl.set(String(s.Url).toLowerCase().replace(/\/+$/, ''), s);
+    });
+
+    const hosts = [];
+    const seenUrls = new Set();
+    const sourceList = configuredWorkers.length > 0
+      ? configuredWorkers.filter((w) => w.Enabled && w.Url)
+      : (lastWorkerStatuses || []).filter((s) => s.Enabled !== false);
+
+    sourceList.forEach((w) => {
+      const normUrl = String(w.Url || '').toLowerCase().replace(/\/+$/, '');
+      if (!normUrl || seenUrls.has(normUrl)) return;
+      seenUrls.add(normUrl);
+      const live = statusByUrl.get(normUrl);
+      hosts.push({
+        Name: w.Name || live?.Name || normUrl,
+        Url: String(w.Url || '').replace(/\/+$/, ''),
+        NormUrl: normUrl,
+        Online: live ? Boolean(live.Online) : true,
+        AllowRealtime: w.AllowRealtime !== false,
+        AllowBatch: w.AllowBatch !== false,
+        MaxConcurrentJobs: w.MaxConcurrentJobs || live?.MaxConcurrentJobs || 1,
+        MaxTargetHeight: w.MaxTargetHeight || live?.MaxTargetHeight || 0,
+        GpuNames: live?.GpuNames || [],
+        ActiveRealtimeSessions: live?.ActiveRealtimeSessions || 0,
+        Precision: w.Precision || live?.Precision || '',
+        PreferredCodec: w.PreferredCodec || live?.PreferredCodec || '',
+      });
+    });
+
+    // Also surface any worker URLs present on active jobs that weren't in configuredWorkers yet.
+    jobList.forEach((j) => {
+      const u = String(j.WorkerUrl || '').replace(/\/+$/, '');
+      const nu = u.toLowerCase();
+      if (nu && !seenUrls.has(nu)) {
+        seenUrls.add(nu);
+        hosts.push({
+          Name: j.WorkerName || u,
+          Url: u,
+          NormUrl: nu,
+          Online: true,
+          AllowRealtime: true,
+          AllowBatch: true,
+          MaxConcurrentJobs: 1,
+          MaxTargetHeight: 0,
+          GpuNames: [],
+          ActiveRealtimeSessions: 0,
+          Precision: '',
+          PreferredCodec: '',
+        });
+      }
+    });
+
+    if (hosts.length === 0) {
+      board.style.display = 'none';
+      if (filterBadge) filterBadge.style.display = 'none';
+      return;
+    }
+
+    board.style.display = 'grid';
+    board.innerHTML = '';
+
+    hosts.forEach((h) => {
+      const activeJobs = jobList.filter((j) =>
+        ['Analyzing', 'Processing', 'Muxing', 'Finalizing'].includes(j.State) &&
+        String(j.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === h.NormUrl
+      );
+      const queuedForHost = jobList.filter((j) =>
+        ['Queued', 'Interrupted', 'Paused'].includes(j.State) &&
+        String(j.PreferredWorkerUrl || '').toLowerCase().replace(/\/+$/, '') === h.NormUrl
+      );
+
+      const isRtOnly = h.AllowRealtime && !h.AllowBatch;
+      const isSelected = queueFilterWorkerUrl && queueFilterWorkerUrl.toLowerCase() === h.NormUrl;
+      const card = document.createElement('div');
+      card.className = [
+        'aiu-worker-card',
+        isSelected ? 'is-selected' : '',
+        !h.Online ? 'is-offline' : (isRtOnly ? 'is-rt-only' : (activeJobs.length > 0 ? 'is-busy' : '')),
+      ].filter(Boolean).join(' ');
+      card.title = isSelected ? 'Click to show jobs from all workers' : `Click to filter queue to ${h.Name}`;
+
+      const dotColor = !h.Online ? '#ff6b6b' : (isRtOnly ? '#ce93d8' : (activeJobs.length > 0 ? '#00a4dc' : '#4caf50'));
+      const slotPill = !h.Online
+        ? '<span class="aiu-pill aiu-pill-err">Offline</span>'
+        : (isRtOnly
+          ? '<span class="aiu-pill aiu-pill-rt">Real-Time Only</span>'
+          : `<span class="aiu-pill ${activeJobs.length > 0 ? 'aiu-pill-info' : 'aiu-pill-ok'}">${activeJobs.length} / ${escapeHtml(h.MaxConcurrentJobs)} active</span>`);
+
+      let bodyHtml;
+      if (!h.Online) {
+        bodyHtml = '<div class="fieldDescription">Host unreachable</div>';
+      } else if (isRtOnly) {
+        const rtText = h.ActiveRealtimeSessions > 0
+          ? `Streaming ${h.ActiveRealtimeSessions} live real-time session(s) · Batch queue blocked`
+          : 'Reserved exclusively for live real-time playback · Batch queue blocked';
+        bodyHtml = `<div class="fieldDescription">${escapeHtml(rtText)}</div>`;
+      } else if (activeJobs.length === 0) {
+        bodyHtml = '<div class="fieldDescription">Idle — ready for next queued job</div>';
+      } else {
+        bodyHtml = `<div class="aiu-worker-card-jobs">${activeJobs.map((j) => {
+          const pct = Math.max(0, Math.min(100, Number(j.ProgressPercent || 0)));
+          const fpsTxt = Number(j.AvgFps || 0) > 0 ? ` · ${Number(j.AvgFps).toFixed(1)} fps` : '';
+          const etaTxt = j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : '';
+          return `
+            <div class="aiu-worker-job-item">
+              <div class="aiu-worker-job-title" title="${escapeHtml(j.ItemName)}">${escapeHtml(j.ItemName)}</div>
+              <div class="aiu-progress-track" style="height:5px; margin: 4px 0;">
+                <div class="aiu-progress-fill" style="width:${pct.toFixed(1)}%"></div>
+              </div>
+              <div class="aiu-progress-meta">${escapeHtml(j.State)} · ${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)})${escapeHtml(fpsTxt)}${escapeHtml(etaTxt)} · ${escapeHtml(j.TargetHeight)}p</div>
+            </div>`;
+        }).join('')}</div>`;
+      }
+
+      const footBits = [];
+      if (h.GpuNames.length > 0) footBits.push(h.GpuNames[0]);
+      if (h.MaxTargetHeight > 0) footBits.push(`≤${h.MaxTargetHeight}p`);
+      if (h.PreferredCodec) footBits.push(h.PreferredCodec);
+      if (h.Precision) footBits.push(h.Precision.toUpperCase());
+      const rightFoot = queuedForHost.length > 0
+        ? `${queuedForHost.length} assigned in queue`
+        : (h.ActiveRealtimeSessions > 0 ? `${h.ActiveRealtimeSessions} live RT` : 'Click to filter');
+
+      card.innerHTML = `
+        <div class="aiu-worker-card-head">
+          <div class="aiu-worker-card-name">
+            <span class="aiu-status-dot" style="background:${dotColor};"></span>
+            <span>${escapeHtml(h.Name)}</span>
+          </div>
+          ${slotPill}
+        </div>
+        ${bodyHtml}
+        <div class="aiu-worker-card-foot">
+          <span>${escapeHtml(footBits.join(' · ') || h.Url)}</span>
+          <span>${escapeHtml(rightFoot)}</span>
+        </div>`;
+
+      card.addEventListener('click', () => {
+        queueFilterWorkerUrl = isSelected ? '' : h.Url;
+        renderQueueJobsTable(lastJobsList);
+      });
+      board.appendChild(card);
+    });
+
+    if (filterBadge && filterText) {
+      if (queueFilterWorkerUrl) {
+        const matched = hosts.find((h) => h.NormUrl === queueFilterWorkerUrl.toLowerCase().replace(/\/+$/, ''));
+        filterBadge.style.display = 'inline-flex';
+        filterText.textContent = `Worker: ${matched ? matched.Name : queueFilterWorkerUrl}`;
+      } else {
+        filterBadge.style.display = 'none';
+      }
+    }
+  }
+
+  function renderQueueJobsTable(jobs) {
+    const tbody = view.querySelector('#JobsTableBody');
+    const list = jobs || [];
+    renderQueueWorkerBoard(list);
+
+    const normFilter = queueFilterWorkerUrl ? queueFilterWorkerUrl.toLowerCase().replace(/\/+$/, '') : '';
+    const filtered = normFilter
+      ? list.filter((j) =>
+          String(j.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normFilter ||
+          String(j.PreferredWorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normFilter
+        )
+      : list;
+
+    tbody.innerHTML = '';
+    if (filtered.length === 0) {
+      tbody.innerHTML = normFilter
+        ? '<tr><td colspan="6" class="aiu-empty">No jobs assigned to this worker. Click the worker card or × above to show all jobs.</td></tr>'
+        : '<tr><td colspan="6" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>';
+      return;
+    }
+
+    const enabledPool = configuredWorkers.filter((w) => w.Enabled && w.Url);
+    const showWorkerPicker = enabledPool.length > 1 || enabledPool.some((w) => !w.AllowBatch);
+
+    filtered.forEach((j) => {
+      const pct = Math.max(0, Math.min(100, Number(j.ProgressPercent || 0)));
+      const fillClass = j.State === 'Completed'
+        ? 'aiu-progress-fill is-done'
+        : (j.State === 'Failed' ? 'aiu-progress-fill is-err' : 'aiu-progress-fill');
+      const fpsInfo = j.State === 'Processing' && Number(j.AvgFps || 0) > 0
+        ? ` · ${Number(j.AvgFps).toFixed(1)} fps${j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : ''}`
+        : '';
+      const isRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(j.State);
+      const canReassign = showWorkerPicker && !isRunning && j.State !== 'Completed';
+      const displayWorkerName = j.WorkerName || j.PreferredWorkerName;
+      const displayWorkerUrl = j.WorkerUrl || j.PreferredWorkerUrl || '';
+      let workerLabel;
+      if (isRunning && displayWorkerName) {
+        workerLabel = `<span class="aiu-pill aiu-pill-info" title="${escapeHtml(displayWorkerUrl)}">● ${escapeHtml(displayWorkerName)}</span>`;
+      } else if (j.State === 'Completed' && displayWorkerName) {
+        workerLabel = `<span class="aiu-pill aiu-pill-ok" title="${escapeHtml(displayWorkerUrl)}">✓ ${escapeHtml(displayWorkerName)}</span>`;
+      } else if (displayWorkerName) {
+        workerLabel = `<span class="aiu-pill aiu-pill-muted" title="${escapeHtml(displayWorkerUrl)}">${escapeHtml(displayWorkerName)}</span>`;
+      } else {
+        workerLabel = '<span class="fieldDescription">Auto</span>';
+      }
+
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><strong>${escapeHtml(j.ItemName)}</strong></td>
+        <td>${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p</td>
+        <td class="aiu-job-worker-cell">${canReassign ? '' : workerLabel}</td>
+        <td>${jobStatePill(j.State)}</td>
+        <td class="aiu-progress-wrap">
+          <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
+          <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(fpsInfo)}</div>
+        </td>
+        <td class="aiu-actions"></td>`;
+
+      if (canReassign) {
+        const cell = tr.querySelector('.aiu-job-worker-cell');
+        const sel = document.createElement('select');
+        sel.className = 'aiu-queue-worker-select';
+        sel.title = 'Assign this queued job to a specific batch worker or leave on Auto (Split)';
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '';
+        autoOpt.textContent = 'Auto (Split)';
+        sel.appendChild(autoOpt);
+        enabledPool.forEach((w) => {
+          const opt = document.createElement('option');
+          opt.value = w.Url;
+          if (!w.AllowBatch) {
+            opt.disabled = true;
+            opt.textContent = `${w.Name} (RT Only)`;
+          } else if (w.MaxTargetHeight > 0 && Number(j.TargetHeight || 0) > w.MaxTargetHeight) {
+            opt.disabled = true;
+            opt.textContent = `${w.Name} (Max ${w.MaxTargetHeight}p)`;
+          } else {
+            opt.textContent = w.Name;
+          }
+          sel.appendChild(opt);
+        });
+        sel.value = j.PreferredWorkerUrl || '';
+        sel.addEventListener('change', () => {
+          sel.disabled = true;
+          apiPostJson(`AIUpscale/Jobs/${encodeURIComponent(j.Id)}/AssignWorker`, {
+            WorkerUrl: sel.value || null,
+          })
+            .then(() => refreshJobs())
+            .catch((err) => {
+              const detail = err?.responseJSON?.error || err?.message || String(err);
+              Dashboard.alert(`Failed to assign worker: ${detail}`);
+              refreshJobs();
+            });
+        });
+        cell.appendChild(sel);
+      }
+
+      const actions = tr.querySelector('.aiu-actions');
+      const addBtn = (label, path, method, extraClass = '') => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `raised emby-button aiu-btn-sm ${extraClass}`.trim();
+        b.textContent = label;
+        b.addEventListener('click', () => apiFetch(path, method).then(refreshJobs));
+        actions.appendChild(b);
+      };
+      if (j.State === 'Processing' || j.State === 'Queued') {
+        addBtn('Pause', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Pause`, 'POST');
+      } else if (j.State === 'Paused' || j.State === 'Interrupted' || j.State === 'Cancelled') {
+        addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume?applyCurrentOptions=true`, 'POST', 'button-submit');
+      } else if (j.State === 'Failed') {
+        addBtn('Retry', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Retry?applyCurrentOptions=true`, 'POST', 'button-submit');
+      }
+      if (j.State !== 'Completed' && j.State !== 'Cancelled') {
+        addBtn('Cancel', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}`, 'DELETE', 'button-delete');
+      }
+      tbody.appendChild(tr);
+    });
+  }
+
   function refreshJobs() {
     const tbody = view.querySelector('#JobsTableBody');
     const statVal = view.querySelector('#StatQueueValue');
@@ -1143,6 +1566,7 @@ export default function (view) {
     ApiClient.getJSON(ApiClient.getUrl('AIUpscale/Jobs'))
       .then((jobs) => {
         const list = jobs || [];
+        lastJobsList = list;
         const activeCount = list.filter((j) =>
           j.State === 'Queued' || j.State === 'Analyzing' || j.State === 'Processing' || j.State === 'Muxing' || j.State === 'Finalizing'
         ).length;
@@ -1199,99 +1623,7 @@ export default function (view) {
             : `${activeCount} active · ${completedCount} completed`;
         }
 
-        tbody.innerHTML = '';
-        if (list.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>';
-          return;
-        }
-
-        const enabledPool = configuredWorkers.filter((w) => w.Enabled && w.Url);
-        const showWorkerPicker = enabledPool.length > 1 || enabledPool.some((w) => !w.AllowBatch);
-
-        list.forEach((j) => {
-          const pct = Math.max(0, Math.min(100, Number(j.ProgressPercent || 0)));
-          const fillClass = j.State === 'Completed'
-            ? 'aiu-progress-fill is-done'
-            : (j.State === 'Failed' ? 'aiu-progress-fill is-err' : 'aiu-progress-fill');
-          const fpsInfo = j.State === 'Processing' && Number(j.AvgFps || 0) > 0
-            ? ` · ${Number(j.AvgFps).toFixed(1)} fps${j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : ''}`
-            : '';
-          const canReassign = showWorkerPicker &&
-            !['Processing', 'Analyzing', 'Muxing', 'Finalizing', 'Completed'].includes(j.State);
-          const displayWorkerName = j.WorkerName || j.PreferredWorkerName;
-          const displayWorkerUrl = j.WorkerUrl || j.PreferredWorkerUrl || '';
-          const workerLabel = displayWorkerName
-            ? `<span class="aiu-pill aiu-pill-muted" title="${escapeHtml(displayWorkerUrl)}">${escapeHtml(displayWorkerName)}</span>`
-            : '<span class="fieldDescription">Auto</span>';
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td><strong>${escapeHtml(j.ItemName)}</strong></td>
-            <td>${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p</td>
-            <td class="aiu-job-worker-cell">${canReassign ? '' : workerLabel}</td>
-            <td>${jobStatePill(j.State)}</td>
-            <td class="aiu-progress-wrap">
-              <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
-              <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(fpsInfo)}</div>
-            </td>
-            <td class="aiu-actions"></td>`;
-
-          if (canReassign) {
-            const cell = tr.querySelector('.aiu-job-worker-cell');
-            const sel = document.createElement('select');
-            sel.className = 'aiu-queue-worker-select';
-            sel.title = 'Assign this queued job to a specific batch worker or leave on Auto (Split)';
-            const autoOpt = document.createElement('option');
-            autoOpt.value = '';
-            autoOpt.textContent = 'Auto (Split)';
-            sel.appendChild(autoOpt);
-            enabledPool.forEach((w) => {
-              const opt = document.createElement('option');
-              opt.value = w.Url;
-              if (!w.AllowBatch) {
-                opt.disabled = true;
-                opt.textContent = `${w.Name} (RT Only)`;
-              } else {
-                opt.textContent = w.Name;
-              }
-              sel.appendChild(opt);
-            });
-            sel.value = j.PreferredWorkerUrl || '';
-            sel.addEventListener('change', () => {
-              sel.disabled = true;
-              apiPostJson(`AIUpscale/Jobs/${encodeURIComponent(j.Id)}/AssignWorker`, {
-                WorkerUrl: sel.value || null,
-              })
-                .then(() => refreshJobs())
-                .catch((err) => {
-                  const detail = err?.responseJSON?.error || err?.message || String(err);
-                  Dashboard.alert(`Failed to assign worker: ${detail}`);
-                  refreshJobs();
-                });
-            });
-            cell.appendChild(sel);
-          }
-
-          const actions = tr.querySelector('.aiu-actions');
-          const addBtn = (label, path, method, extraClass = '') => {
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = `raised emby-button aiu-btn-sm ${extraClass}`.trim();
-            b.textContent = label;
-            b.addEventListener('click', () => apiFetch(path, method).then(refreshJobs));
-            actions.appendChild(b);
-          };
-          if (j.State === 'Processing' || j.State === 'Queued') {
-            addBtn('Pause', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Pause`, 'POST');
-          } else if (j.State === 'Paused' || j.State === 'Interrupted' || j.State === 'Cancelled') {
-            addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume?applyCurrentOptions=true`, 'POST', 'button-submit');
-          } else if (j.State === 'Failed') {
-            addBtn('Retry', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Retry?applyCurrentOptions=true`, 'POST', 'button-submit');
-          }
-          if (j.State !== 'Completed' && j.State !== 'Cancelled') {
-            addBtn('Cancel', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}`, 'DELETE', 'button-delete');
-          }
-          tbody.appendChild(tr);
-        });
+        renderQueueJobsTable(list);
       })
       .catch(() => {
         tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">Failed to load jobs.</td></tr>';
@@ -1690,6 +2022,11 @@ export default function (view) {
 
   setupTabs();
   view.addEventListener('viewshow', loadConfig);
+  view.addEventListener('viewhide', stopQueueAutoRefresh);
+  view.querySelector('#QueueWorkerFilterClearBtn')?.addEventListener('click', () => {
+    queueFilterWorkerUrl = '';
+    renderQueueJobsTable(lastJobsList);
+  });
   view.querySelector('#TestWorkerBtn').addEventListener('click', () => refreshAll(true));
   view.querySelector('#RefreshAllBtn').addEventListener('click', () => refreshAll(true));
   view.querySelector('#RefreshWorkersBtn')?.addEventListener('click', () => refreshWorkerPool(true));

@@ -587,6 +587,22 @@ public sealed class WorkerPoolNodeStatus
 
     public int MaxRealtimeSessions { get; init; }
 
+    public int MaxTargetHeight { get; init; }
+
+    public int GpuIndex { get; init; } = -1;
+
+    public string? Precision { get; init; }
+
+    public string? PreferredCodec { get; init; }
+
+    public string? PreferredPreset { get; init; }
+
+    public int ChunkSeconds { get; init; }
+
+    public bool? AllowCpuEncodeFallback { get; init; }
+
+    public string? Notes { get; init; }
+
     public bool AllowRealtime { get; init; }
 
     public bool AllowBatch { get; init; }
@@ -614,6 +630,8 @@ public sealed class WorkerPoolNodeStatus
     public List<string> GpuNames { get; init; } = [];
 
     public int ActiveBatchJobs { get; init; }
+
+    public int ActiveRealtimeSessions { get; init; }
 
     public int PathMappingCount { get; init; }
 

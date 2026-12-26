@@ -655,6 +655,183 @@ public class MultiHostWorkerPoolTests : IDisposable
     }
 
     [Fact]
+    public async Task PerWorkerFlexibleOverrides_ApplyCodecPrecisionGpuChunkAndRespectMaxTargetHeightAndRealtimeCap()
+    {
+        var submittedPayloadsByHost = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["pascal-1080"] = [],
+            ["ada-4k"] = []
+        };
+        var jobsByHost = new Dictionary<string, Dictionary<string, WorkerJobManifest>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["pascal-1080"] = new(StringComparer.Ordinal),
+            ["ada-4k"] = new(StringComparer.Ordinal)
+        };
+        int sessionSeq = 0;
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            string path = req.RequestUri.AbsolutePath;
+
+            if (path == "/health")
+            {
+                return JsonResponse("""{"status":"ok","version":"0.2.0","runtime_tier":"modern"}""");
+            }
+
+            if (path == "/jobs" && req.Method == HttpMethod.Get)
+            {
+                return JsonResponse(JsonSerializer.Serialize(new { jobs = jobsByHost[host].Values.ToList() }));
+            }
+
+            if (path == "/jobs" && req.Method == HttpMethod.Post)
+            {
+                string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                submittedPayloadsByHost[host].Add(body);
+                using JsonDocument doc = JsonDocument.Parse(body);
+                string jid = doc.RootElement.GetProperty("job_id").GetString()!;
+                var manifest = new WorkerJobManifest { JobId = jid, State = "processing" };
+                jobsByHost[host][jid] = manifest;
+                return JsonResponse(JsonSerializer.Serialize(manifest), HttpStatusCode.Accepted);
+            }
+
+            if (path == "/sessions" && req.Method == HttpMethod.Post)
+            {
+                string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                submittedPayloadsByHost[host].Add(body);
+                return JsonResponse(
+                    $$"""{"session_id":"rt-{{++sessionSeq}}","model_id":"2x_anime","output_width":1920,"output_height":1080,"start_seconds":0,"state":"streaming"}""",
+                    HttpStatusCode.Created);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            DefaultCodec = "hevc_nvenc",
+            Precision = "auto",
+            ChunkSeconds = 45,
+            AllowCpuEncodeFallback = true,
+            Workers =
+            [
+                new WorkerNodeConfig
+                {
+                    Name = "Pascal Box",
+                    Url = "http://pascal-1080:7865",
+                    Priority = 0,
+                    MaxConcurrentJobs = 2,
+                    MaxRealtimeSessions = 1,
+                    MaxTargetHeight = 1080,
+                    GpuIndex = 1,
+                    Precision = "fp32",
+                    PreferredCodec = "h264_nvenc",
+                    PreferredPreset = "p2",
+                    ChunkSeconds = 30,
+                    AllowCpuEncodeFallback = false,
+                    AllowRealtime = true,
+                    AllowBatch = true
+                },
+                new WorkerNodeConfig
+                {
+                    Name = "RTX 4090 Rig",
+                    Url = "http://ada-4k:7865",
+                    Priority = 1,
+                    MaxConcurrentJobs = 2,
+                    MaxRealtimeSessions = 2,
+                    MaxTargetHeight = 2160,
+                    GpuIndex = 0,
+                    Precision = "fp16",
+                    PreferredCodec = "av1_nvenc",
+                    PreferredPreset = "p6",
+                    ChunkSeconds = 60,
+                    AllowCpuEncodeFallback = true,
+                    AllowRealtime = true,
+                    AllowBatch = true
+                }
+            ]
+        };
+
+        var factory = new HandlerClientFactory(handler);
+        var router = new WorkerPoolRouter(factory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var client = new WorkerClient(factory, () => config, NullLogger<WorkerClient>.Instance, router);
+        var store = new JobStore(Path.Combine(_tempDir, "per_worker_overrides.db"));
+        var manager = new JobManager(
+            store,
+            client,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance,
+            poolRouter: router);
+
+        // 1. Pinning a 4K (2160p) job to Pascal Box (MaxTargetHeight=1080) is rejected
+        Assert.Throws<InvalidOperationException>(() =>
+            manager.EnqueueJob(
+                Guid.NewGuid(),
+                "4K Movie",
+                "/media/movie4k.mkv",
+                Guid.NewGuid(),
+                new EnqueueJobRequest { TargetHeight = 2160, PreferredWorkerUrl = "http://pascal-1080:7865" }));
+
+        // 2. Enqueue a 4K job and a 1080p job -> 4K MUST go to RTX 4090 Rig with its AV1/FP16/p6/60s overrides,
+        //    while 1080p goes to Pascal Box (Priority 0) with its H264/FP32/p2/30s/GPU#1/no-CPU overrides!
+        UpscaleJob job4k = manager.EnqueueJob(Guid.NewGuid(), "4K Movie", "/media/movie4k.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 2160 });
+        UpscaleJob job1080 = manager.EnqueueJob(Guid.NewGuid(), "1080p Show", "/media/show1080.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080 });
+
+        await manager.ReconcileAndDispatchAsync();
+
+        Assert.Equal("RTX 4090 Rig", manager.GetJob(job4k.Id)!.WorkerName);
+        Assert.Equal("Pascal Box", manager.GetJob(job1080.Id)!.WorkerName);
+
+        using (JsonDocument adaDoc = JsonDocument.Parse(Assert.Single(submittedPayloadsByHost["ada-4k"])))
+        {
+            JsonElement settings = adaDoc.RootElement.GetProperty("settings");
+            Assert.Equal("av1_nvenc", settings.GetProperty("codec").GetString());
+            Assert.Equal("fp16", settings.GetProperty("precision").GetString());
+            Assert.Equal("p6", settings.GetProperty("preset").GetString());
+            Assert.Equal(60, settings.GetProperty("chunk_seconds").GetInt32());
+            Assert.Equal(0, settings.GetProperty("gpu_index").GetInt32());
+            Assert.True(settings.GetProperty("allow_cpu_fallback").GetBoolean());
+        }
+
+        using (JsonDocument pascalDoc = JsonDocument.Parse(Assert.Single(submittedPayloadsByHost["pascal-1080"])))
+        {
+            JsonElement settings = pascalDoc.RootElement.GetProperty("settings");
+            Assert.Equal("h264_nvenc", settings.GetProperty("codec").GetString());
+            Assert.Equal("fp32", settings.GetProperty("precision").GetString());
+            Assert.Equal("p2", settings.GetProperty("preset").GetString());
+            Assert.Equal(30, settings.GetProperty("chunk_seconds").GetInt32());
+            Assert.Equal(1, settings.GetProperty("gpu_index").GetInt32());
+            Assert.False(settings.GetProperty("allow_cpu_fallback").GetBoolean());
+        }
+
+        // 3. Per-host MaxRealtimeSessions cap:
+        //    Pascal Box has MaxRealtimeSessions=1 -> 1st session lands on Pascal Box (or Ada); 2nd spills over!
+        WorkerRealtimeSessionInfo s1 = await client.StartRealtimeSessionAsync(new WorkerStartSessionRequest
+        {
+            SourcePath = "/media/live1.mkv",
+            ModelId = "2x_anime",
+            TargetHeight = 1080
+        });
+        WorkerRealtimeSessionInfo s2 = await client.StartRealtimeSessionAsync(new WorkerStartSessionRequest
+        {
+            SourcePath = "/media/live2.mkv",
+            ModelId = "2x_anime",
+            TargetHeight = 1080
+        });
+        WorkerRealtimeSessionInfo s3 = await client.StartRealtimeSessionAsync(new WorkerStartSessionRequest
+        {
+            SourcePath = "/media/live3.mkv",
+            ModelId = "2x_anime",
+            TargetHeight = 1080
+        });
+
+        string[] sessionHosts = [s1.WorkerUrl!, s2.WorkerUrl!, s3.WorkerUrl!];
+        Assert.Equal(1, sessionHosts.Count(u => u == "http://pascal-1080:7865"));
+        Assert.Equal(2, sessionHosts.Count(u => u == "http://ada-4k:7865"));
+    }
+
+    [Fact]
     public void TestWorkerNodeEndpoint_RequiresAdministratorElevation()
     {
         MethodInfo? testMethod = typeof(AIUpscaleController).GetMethod(nameof(AIUpscaleController.TestWorkerNode));

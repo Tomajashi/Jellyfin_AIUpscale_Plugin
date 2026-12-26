@@ -183,19 +183,31 @@ public sealed class WorkerClient : IWorkerClient
         };
     }
 
-    private static WorkerStartSessionRequest TranslateSessionPaths(WorkerStartSessionRequest request, WorkerNodeConfig? node)
+    private static WorkerStartSessionRequest ApplySessionNodeOverrides(WorkerStartSessionRequest request, WorkerNodeConfig? node)
     {
-        if (node?.PathMappings is not { Count: > 0 })
+        if (node is null)
+        {
+            return request;
+        }
+
+        bool hasPathMappings = node.PathMappings is { Count: > 0 };
+        bool hasGpuOverride = node.GpuIndex >= 0;
+        bool hasPrecisionOverride = !string.IsNullOrWhiteSpace(node.Precision);
+        bool hasCpuOverride = node.AllowCpuEncodeFallback.HasValue;
+
+        if (!hasPathMappings && !hasGpuOverride && !hasPrecisionOverride && !hasCpuOverride)
         {
             return request;
         }
 
         return new WorkerStartSessionRequest
         {
-            SourcePath = WorkerPathMapping.TranslatePath(request.SourcePath, node.PathMappings),
+            SourcePath = hasPathMappings
+                ? WorkerPathMapping.TranslatePath(request.SourcePath, node.PathMappings)
+                : request.SourcePath,
             ModelId = request.ModelId,
             Backend = request.Backend,
-            Precision = request.Precision,
+            Precision = hasPrecisionOverride ? node.Precision.Trim() : request.Precision,
             TargetHeight = request.TargetHeight,
             TargetWidth = request.TargetWidth,
             StartSeconds = request.StartSeconds,
@@ -205,8 +217,8 @@ public sealed class WorkerClient : IWorkerClient
             AudioPolicy = request.AudioPolicy,
             AudioStreamIndex = request.AudioStreamIndex,
             BurnSubtitleIndex = request.BurnSubtitleIndex,
-            GpuIndex = request.GpuIndex,
-            AllowCpuFallback = request.AllowCpuFallback,
+            GpuIndex = hasGpuOverride ? node.GpuIndex : request.GpuIndex,
+            AllowCpuFallback = hasCpuOverride ? node.AllowCpuEncodeFallback!.Value : request.AllowCpuFallback,
             Deinterlace = request.Deinterlace,
             DedupMode = request.DedupMode
         };
@@ -955,13 +967,30 @@ public sealed class WorkerClient : IWorkerClient
         Exception? lastError = null;
         foreach (WorkerNodeConfig? node in candidates)
         {
+            if (node is not null && node.MaxRealtimeSessions > 0)
+            {
+                string candidateUrl = node.GetEffectiveUrl();
+                int activeOnHost = _sessionWorkerMap.Values.Count(n =>
+                    string.Equals(n.GetEffectiveUrl(), candidateUrl, StringComparison.OrdinalIgnoreCase));
+                if (activeOnHost >= node.MaxRealtimeSessions)
+                {
+                    _logger.LogDebug(
+                        "Skipping worker {Name} ({Url}) for real-time session: at per-host limit ({Active}/{Max}).",
+                        node.Name,
+                        candidateUrl,
+                        activeOnHost,
+                        node.MaxRealtimeSessions);
+                    continue;
+                }
+            }
+
             try
             {
-                WorkerStartSessionRequest translated = TranslateSessionPaths(request, node);
+                WorkerStartSessionRequest prepared = ApplySessionNodeOverrides(request, node);
                 WorkerRealtimeSessionInfo info = await SendAndReadJsonAsync<WorkerRealtimeSessionInfo>(
                     HttpMethod.Post,
                     "sessions",
-                    translated,
+                    prepared,
                     timeout: TimeSpan.FromSeconds(120),
                     targetNode: node,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
