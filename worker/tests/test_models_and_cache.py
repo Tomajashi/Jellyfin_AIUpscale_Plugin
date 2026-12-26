@@ -22,11 +22,15 @@ def test_builtin_catalog_pins_all_sha256s_and_immutable_urls(tmp_path: Path) -> 
     specs = registry.list_specs()
     ids = {s.id for s in specs}
 
+    assert "2x_digitalfilm_superultracompact" in ids
+    assert "2x_hfa2k_compact" in ids
+    assert "2x_parimg_compact" in ids
     assert "2x_animejanai_v2_span" in ids
     assert "3x_realcugan_conservative" in ids
     assert "3x_swinir_s" in ids
     assert "4x_nomos8k_span" in ids
     assert "lanczos_2x" in ids
+    assert registry.get_spec("2x_digitalfilm_superultracompact").scale == 2  # type: ignore[union-attr]
     assert registry.get_spec("3x_realcugan_conservative").scale == 3  # type: ignore[union-attr]
     assert registry.get_spec("3x_swinir_s").scale == 3  # type: ignore[union-attr]
     assert registry.is_installed("lanczos_2x") is True
@@ -41,7 +45,14 @@ def test_builtin_catalog_pins_all_sha256s_and_immutable_urls(tmp_path: Path) -> 
         assert "/resolve/main/" not in spec.download_url, f"Mutable HF ref in {spec.id}"
 
     # Upstream safetensors preferred where provided
-    for sid in ("2x_hfa2k_span", "4x_animesharp", "2x_liveaction_span", "4x_nomos8k_span"):
+    for sid in (
+        "2x_hfa2k_compact",
+        "2x_parimg_compact",
+        "2x_hfa2k_span",
+        "4x_animesharp",
+        "2x_liveaction_span",
+        "4x_nomos8k_span",
+    ):
         spec = registry.get_spec(sid)
         assert spec is not None
         assert spec.filename.endswith(".safetensors")

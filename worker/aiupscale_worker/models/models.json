@@ -1,5 +1,35 @@
 [
   {
+    "id": "2x_digitalfilm_superultracompact",
+    "name": "2x DigitalFilm SuperUltraCompact (Ultra-Fast Anime)",
+    "architecture": "SRVGGNetCompact",
+    "scale": 2,
+    "content_type": "animation",
+    "speed_tier": "realtime",
+    "degradation_tags": ["compressed", "noisy", "clean"],
+    "license": "WTFPL",
+    "non_commercial": false,
+    "filename": "2x-DigitalFlim-SuperUltraCompact.pth",
+    "download_url": "https://objectstorage.us-phoenix-1.oraclecloud.com/n/ax6ygfvpvzka/b/open-modeldb-files/o/2x-DigitalFlim-SuperUltraCompact.pth",
+    "sha256": "c34cae569319688f1fa10aa75c5734040896790e41bb23f128cd633923d850e5",
+    "description": "Ultra-fast 2x SuperUltraCompact SRVGGNetCompact anime denoiser/upscaler (~45K params, 5x faster than SPAN for 1080p real-time TensorRT playback)."
+  },
+  {
+    "id": "2x_hfa2k_compact",
+    "name": "2x HFA2k Compact (Fast Anime)",
+    "architecture": "SRVGGNetCompact",
+    "scale": 2,
+    "content_type": "animation",
+    "speed_tier": "realtime",
+    "degradation_tags": ["compressed", "clean"],
+    "license": "CC-BY-4.0",
+    "non_commercial": false,
+    "filename": "2xHFA2k_compact_multijpg.safetensors",
+    "download_url": "https://github.com/Phhofm/models/releases/download/2xHFA2k_compact_multijpg/2xHFA2k_compact_multijpg.safetensors",
+    "sha256": "9c7146398ede509d354b161b8a7d89ccf46e06d1e135e8579b5544dab14520ff",
+    "description": "Fast 2x SRVGGNetCompact anime restoration model trained on HFA2k (~35% faster than 2x SPAN with strong detail preservation)."
+  },
+  {
     "id": "2x_animejanai_v2_span",
     "name": "2x ModernSpanimation V1 (SPAN)",
     "architecture": "SPAN",
@@ -73,6 +103,21 @@
     "download_url": "https://huggingface.co/Kim2091/AnimeSharp/resolve/7696d95ced82b0c1f2a41f6ac73336133f0a90e1/4x-AnimeSharp.safetensors",
     "sha256": "7fc60054d291579acac4fb537efd91c80611cbd281ef8b90f434048cc1313b39",
     "description": "High-detail 4x RRDBNet model intended for pre-upscaling anime and 2D animation."
+  },
+  {
+    "id": "2x_parimg_compact",
+    "name": "2x Parimg Compact (Fast Live Action)",
+    "architecture": "SRVGGNetCompact",
+    "scale": 2,
+    "content_type": "live_action",
+    "speed_tier": "realtime",
+    "degradation_tags": ["clean", "compressed"],
+    "license": "CC-BY-4.0",
+    "non_commercial": false,
+    "filename": "2xParimgCompact.safetensors",
+    "download_url": "https://github.com/Phhofm/models/releases/download/2xParimgCompact/2xParimgCompact.safetensors",
+    "sha256": "14f46182844d20717a3a498ea8d0a05ace35fe3f67ee5ae3cb6ea4124b4051fd",
+    "description": "Fast 2x SRVGGNetCompact photographic live-action upscaler optimized for real-time TensorRT playback."
   },
   {
     "id": "2x_liveaction_span",

@@ -43,6 +43,13 @@ public class PluginConfiguration : BasePluginConfiguration
     public string RealtimeCodec { get; set; } = "h264_nvenc";
 
     /// <summary>
+    /// Gets or sets the real-time frame-upscaling cadence for animation content
+    /// ("auto", "anime", "anime_aggressive", "every_2nd", "every_3rd", or "off")
+    /// to reduce GPU load and buffering on animation while keeping full FPS and audio sync.
+    /// </summary>
+    public string AnimationRealtimeFrameMode { get; set; } = "auto";
+
+    /// <summary>
     /// Gets or sets the default target vertical resolution (in pixels) for pre-upscaling jobs.
     /// </summary>
     public int DefaultTargetHeight { get; set; } = 1080;

@@ -739,6 +739,7 @@ def test_rgb_to_nv12_and_realtime_pipeline_with_dedup_nv12_and_micro_batching(
             target_size: tuple[int, int] | None = None,
             output_format: OutputPixelFormat = "rgb24",
             color_space: str | None = None,
+            input_format: OutputPixelFormat = "rgb24",
         ) -> np.ndarray:
             self.single_calls += 1
             self.seen_formats.append(output_format)
@@ -753,6 +754,7 @@ def test_rgb_to_nv12_and_realtime_pipeline_with_dedup_nv12_and_micro_batching(
             target_size: tuple[int, int] | None = None,
             output_format: OutputPixelFormat = "rgb24",
             color_space: str | None = None,
+            input_format: OutputPixelFormat = "rgb24",
         ) -> list[np.ndarray]:
             self.batch_calls.append(len(frames_rgb))
             self.seen_formats.append(output_format)
@@ -864,3 +866,144 @@ def test_rgb_to_nv12_and_realtime_pipeline_with_dedup_nv12_and_micro_batching(
         assert total_gpu_frames == 4
     finally:
         session.stop()
+
+
+def test_hls_encoder_uses_cuda_overlay_for_bitmap_subtitles_on_nvenc_and_nv12_decoder_skips_swscale(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    from aiupscale_worker.backends.base import nv12_to_rgb_np, rgb_to_nv12_np
+    from aiupscale_worker.gpu.capabilities import build_gpu_capabilities
+    from aiupscale_worker.pipeline.decoder import build_decoder_command
+    from aiupscale_worker.pipeline.encoder import build_encoder_command
+    from aiupscale_worker.realtime.frame_dedup import FrameDeduplicator
+
+    rtx = build_gpu_capabilities(
+        index=0,
+        name="NVIDIA RTX A3000 12GB Laptop GPU",
+        uuid="GPU-A3000",
+        compute_major=8,
+        compute_minor=6,
+        total_vram_mb=12288,
+        free_vram_mb=11000,
+        runtime_tier="modern",
+    )
+
+    # 1. GPU CUDA subtitle burn-in keeps NV12 pipe and uses overlay_cuda + hwupload_cuda
+    cmd = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=600.0,
+        width=2880,
+        height=1620,
+        fps_rational="24000/1001",
+        codec="h264_nvenc",
+        cq=22,
+        preset="p2",
+        audio_policy="copy",
+        source_audio_codecs=["aac"],
+        burn_subtitle_index=2,
+        segment_seconds=2.0,
+        gpu=rtx,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+        color_space="bt709",
+        input_pix_fmt="nv12",
+    )
+    assert "-init_hw_device" in cmd
+    assert "cuda=cu:0" in cmd
+    assert "-filter_hw_device" in cmd
+    assert "-vn" in cmd
+    assert "-shortest" in cmd
+    assert cmd[cmd.index("-g") + 1] == "48"
+    assert cmd[cmd.index("-forced-idr") + 1] == "1"
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "hwupload_cuda,scale_cuda=format=yuv420p[base]" in fc
+    assert "overlay_cuda=shortest=1:eof_action=pass[vout]" in fc
+    assert "accurate_rnd" not in fc
+
+    # 2. NV12 decoder omits CPU swscale filter completely
+    dec_nv12 = build_decoder_command(
+        "/media/anime.mkv",
+        use_hwaccel_cuda=True,
+        gpu_index=0,
+        color_space="bt709",
+        output_pix_fmt="nv12",
+    )
+    assert "-vf" not in dec_nv12
+    assert dec_nv12[dec_nv12.index("-pix_fmt") + 1] == "nv12"
+
+    # 3. Batch NVENC encoder supports NV12 input without CPU swscale
+    batch_enc = build_encoder_command(
+        tmp_path / "out.mkv",
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="hevc_nvenc",
+        gpu=rtx,
+        color_space="bt709",
+        bit_depth="8",
+        source_bit_depth=8,
+        input_pix_fmt="nv12",
+    )
+    assert "-vf" not in batch_enc
+    in_pix = batch_enc[batch_enc.index("-pix_fmt") + 1]
+    out_pix = batch_enc[len(batch_enc) - 1 - batch_enc[::-1].index("-pix_fmt") + 1]
+    assert in_pix == "nv12"
+    assert out_pix == "nv12"
+
+    # 4. NV12 <-> RGB round-trip & FrameDeduplicator on 2D NV12 luma frames
+    rgb_in = np.zeros((64, 64, 3), dtype=np.uint8)
+    rgb_in[:, :32] = [220, 40, 60]
+    rgb_in[:, 32:] = [30, 180, 210]
+    nv12 = rgb_to_nv12_np(rgb_in, color_space="bt709")
+    rgb_rt = nv12_to_rgb_np(nv12, color_space="bt709")
+    assert rgb_rt.shape == rgb_in.shape
+    assert np.mean(np.abs(rgb_rt.astype(np.int16) - rgb_in.astype(np.int16))) < 3.0
+
+    dedup = FrameDeduplicator(mode="anime")
+    assert dedup.is_duplicate(nv12) is False
+    assert dedup.is_duplicate(nv12.copy()) is True
+    changed = nv12.copy()
+    changed[16:32, 16:32] = 235
+    assert dedup.is_duplicate(changed) is False
+
+
+def test_frame_dedup_partial_frame_modes_and_scene_cut_override() -> None:
+    import numpy as np
+
+    from aiupscale_worker.realtime.frame_dedup import FrameDeduplicator
+
+    # Gentle pan (MAD ~ 6 per step, below scene_cut_mad=18.0): every_2nd skips 1 of 2 frames
+    d2 = FrameDeduplicator(mode="every_2nd")
+    assert d2.effective_mode == "every_2nd"
+    pan_frames = [np.full((64, 64, 3), 40 + i * 6, dtype=np.uint8) for i in range(6)]
+    results_2 = [d2.is_duplicate(f) for f in pan_frames]
+    assert results_2 == [False, True, False, True, False, True]
+    assert d2.unique_frames == 3
+    assert d2.reused_frames == 3
+
+    # Hard scene cut (MAD = 160 >= 18.0) must NEVER be skipped even on a cadence-skip slot
+    d2_cut = FrameDeduplicator(mode="every_2nd")
+    assert d2_cut.is_duplicate(np.full((64, 64, 3), 20, dtype=np.uint8)) is False
+    assert d2_cut.is_duplicate(np.full((64, 64, 3), 180, dtype=np.uint8)) is False
+
+    # every_3rd skips 2 of every 3 frames during continuous motion
+    d3 = FrameDeduplicator(mode="every_3rd")
+    assert d3.effective_mode == "every_3rd"
+    pan_frames_3 = [np.full((64, 64, 3), 30 + i * 5, dtype=np.uint8) for i in range(6)]
+    results_3 = [d3.is_duplicate(f) for f in pan_frames_3]
+    assert results_3 == [False, True, True, False, True, True]
+    assert d3.unique_frames == 2
+    assert d3.reused_frames == 4
+
+    # anime_aggressive tolerates stronger codec noise (~2.5 MAD) than standard anime (1.5 MAD)
+    base = np.full((64, 64, 3), 100, dtype=np.uint8)
+    noisy = np.full((64, 64, 3), 103, dtype=np.uint8)
+    d_std = FrameDeduplicator(mode="anime")
+    d_agg = FrameDeduplicator(mode="anime_aggressive")
+    assert d_std.is_duplicate(base) is False
+    assert d_std.is_duplicate(noisy) is False
+    assert d_agg.is_duplicate(base) is False
+    assert d_agg.is_duplicate(noisy) is True

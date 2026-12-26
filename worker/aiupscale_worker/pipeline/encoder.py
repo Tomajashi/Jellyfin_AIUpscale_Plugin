@@ -9,6 +9,7 @@ from typing import Literal
 
 import numpy as np
 
+from aiupscale_worker.backends.base import OutputPixelFormat
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.pipeline.decoder import Hdr10Metadata, swscale_matrix_name
 
@@ -116,8 +117,9 @@ def build_encoder_command(
     bit_depth: BitDepthMode = "auto",
     source_bit_depth: int = 8,
     hdr10: Hdr10Metadata | None = None,
+    input_pix_fmt: OutputPixelFormat = "rgb24",
 ) -> list[str]:
-    """Build FFmpeg command accepting raw RGB24 frames on stdin and writing video."""
+    """Build FFmpeg command accepting raw RGB24 or NV12 frames on stdin and writing video."""
     resolved_codec, is_nvenc = resolve_encoder_codec(
         codec,
         gpu,
@@ -140,6 +142,10 @@ def build_encoder_command(
         color_primaries = color_primaries or "bt2020"
         color_transfer = color_transfer or "smpte2084"
 
+    effective_in_pix_fmt: OutputPixelFormat = (
+        "nv12" if (input_pix_fmt == "nv12" and not use_10bit) else "rgb24"
+    )
+
     cmd = [
         ffmpeg_path,
         "-hide_banner",
@@ -149,7 +155,7 @@ def build_encoder_command(
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgb24",
+        effective_in_pix_fmt,
         "-s",
         f"{width}x{height}",
         "-r",
@@ -159,12 +165,15 @@ def build_encoder_command(
     ]
 
     matrix = swscale_matrix_name(color_space)
-    if matrix is not None:
+    if effective_in_pix_fmt == "rgb24" and matrix is not None:
         cmd.extend(["-vf", f"scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"])
 
-    out_pix_fmt = (
-        ("p010le" if is_nvenc else "yuv420p10le") if use_10bit else "yuv420p"
-    )
+    if use_10bit:
+        out_pix_fmt = "p010le" if is_nvenc else "yuv420p10le"
+    elif effective_in_pix_fmt == "nv12" and is_nvenc:
+        out_pix_fmt = "nv12"
+    else:
+        out_pix_fmt = "yuv420p"
     cmd.extend(["-c:v", resolved_codec, "-pix_fmt", out_pix_fmt])
     if use_10bit and resolved_codec in ("hevc_nvenc", "libx265"):
         cmd.extend(["-profile:v", "main10"])

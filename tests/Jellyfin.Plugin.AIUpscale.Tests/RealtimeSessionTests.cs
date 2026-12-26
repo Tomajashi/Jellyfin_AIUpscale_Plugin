@@ -534,4 +534,62 @@ public class RealtimeSessionTests
         Assert.Equal(TimeSpan.FromSeconds(300).Ticks, sought.LastReportedAbsoluteTicks);
         Assert.Equal(0, sought.LastReportedRelativeTicks);
     }
+
+    [Fact]
+    public async Task AnimationRealtimeFrameMode_AppliesOnlyToAnimationUnlessExplicitlyOverridden()
+    {
+        Assert.Equal("every_2nd", RealtimeSessionManager.ResolveRealtimeDedupMode(null, "every_2nd", isAnimation: true));
+        Assert.Equal("auto", RealtimeSessionManager.ResolveRealtimeDedupMode(null, "every_2nd", isAnimation: false));
+        Assert.Equal("every_3rd", RealtimeSessionManager.ResolveRealtimeDedupMode("every_3rd", "every_2nd", isAnimation: false));
+        Assert.Equal("auto", RealtimeSessionManager.ResolveRealtimeDedupMode("bogus_mode", "invalid", isAnimation: true));
+
+        var worker = new StubRealtimeWorker();
+        var config = new PluginConfiguration
+        {
+            RealtimeEnabled = true,
+            MaxRealtimeSessions = 4,
+            AnimationRealtimeFrameMode = "every_2nd"
+        };
+        var mgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        var animeMeta = new ContentMetadataSnapshot { Genres = ["Animation"], Studios = ["Wit Studio"] };
+        var liveMeta = new ContentMetadataSnapshot { Genres = ["Documentary"] };
+        var source = new SourceVideoMetrics { Width = 1920, Height = 1080, Fps = 24.0 };
+
+        RealtimeSessionRecord animeRec = await mgr.StartSessionAsync(
+            Guid.NewGuid(),
+            "/media/anime/ep1.mkv",
+            Guid.NewGuid(),
+            animeMeta,
+            source,
+            new StartRealtimeUpscaleRequest { ModelId = "lanczos_2x" });
+
+        RealtimeSessionRecord liveRec = await mgr.StartSessionAsync(
+            Guid.NewGuid(),
+            "/media/movies/doc.mkv",
+            Guid.NewGuid(),
+            liveMeta,
+            source,
+            new StartRealtimeUpscaleRequest { ModelId = "lanczos_2x" });
+
+        RealtimeSessionRecord overrideRec = await mgr.StartSessionAsync(
+            Guid.NewGuid(),
+            "/media/anime/ep2.mkv",
+            Guid.NewGuid(),
+            animeMeta,
+            source,
+            new StartRealtimeUpscaleRequest { ModelId = "lanczos_2x", DedupMode = "every_3rd" });
+
+        Assert.Equal("every_2nd", animeRec.DedupMode);
+        Assert.Equal("every_2nd", worker.Started[0].DedupMode);
+        Assert.Equal("auto", liveRec.DedupMode);
+        Assert.Equal("auto", worker.Started[1].DedupMode);
+        Assert.Equal("every_3rd", overrideRec.DedupMode);
+        Assert.Equal("every_3rd", worker.Started[2].DedupMode);
+    }
 }

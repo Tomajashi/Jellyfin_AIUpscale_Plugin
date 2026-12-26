@@ -566,4 +566,104 @@ def test_tensorrt_10_backend_supports_micro_batching_and_nv12_output(
         assert np.all(nv12[:90, :] == 235)
         assert np.all(nv12[90:, :] == 128)
 
+    # Also verify NV12 input -> GPU NV12-to-RGB -> TRT -> GPU NV12 output path
+    assert backend.supports_nv12_input is True
+    nv12_inputs = [
+        np.full((96, 64), 128, dtype=np.uint8),
+        np.full((96, 64), 128, dtype=np.uint8),
+    ]
+    nv12_outputs = backend.upscale_batch(
+        nv12_inputs,
+        target_size=(120, 90),
+        output_format="nv12",
+        color_space="bt709",
+        input_format="nv12",
+    )
+    assert len(nv12_outputs) == 2
+    assert exec_count == 2  # Single batched TRT invocation for both NV12 frames!
+    assert recorded_shapes[-1] == (2, 3, 64, 64)
+    assert nv12_outputs[0].shape == (135, 120)
+
     backend.unload()
+
+
+def test_build_trt_engine_bytes_sets_fp16_io_when_fast_fp16_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify FP16 builds configure native HALF input/output tensors on the TRT network."""
+    from aiupscale_worker.backends.tensorrt_backend import build_trt_engine_bytes
+
+    in_tensor = types.SimpleNamespace(name="input", dtype="FLOAT")
+    out_tensor = types.SimpleNamespace(name="output", dtype="FLOAT")
+    flags_set: list[str] = []
+
+    class FakeNetwork:
+        num_inputs = 1
+        num_outputs = 1
+
+        def get_input(self, idx: int) -> Any:
+            return in_tensor
+
+        def get_output(self, idx: int) -> Any:
+            return out_tensor
+
+    class FakeProfile:
+        def set_shape(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class FakeConfig:
+        def set_memory_pool_limit(self, *_args: Any) -> None:
+            pass
+
+        def set_flag(self, flag: str) -> None:
+            flags_set.append(flag)
+
+        def add_optimization_profile(self, _prof: Any) -> None:
+            pass
+
+    class FakeBuilder:
+        platform_has_fast_fp16 = True
+
+        def __init__(self, _logger: Any) -> None:
+            pass
+
+        def create_network(self, _flags: int) -> FakeNetwork:
+            return FakeNetwork()
+
+        def create_builder_config(self) -> FakeConfig:
+            return FakeConfig()
+
+        def create_optimization_profile(self) -> FakeProfile:
+            return FakeProfile()
+
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> bytes:
+            return b"fake-fp16-engine"
+
+    class FakeParser:
+        num_errors = 0
+
+        def __init__(self, _net: Any, _logger: Any) -> None:
+            pass
+
+        def parse(self, _data: bytes) -> bool:
+            return True
+
+    fake_trt = types.ModuleType("tensorrt")
+    fake_trt.Logger = type("Logger", (), {"WARNING": 1, "__init__": lambda self, lvl: None})  # type: ignore[attr-defined]
+    fake_trt.Builder = FakeBuilder  # type: ignore[attr-defined]
+    fake_trt.OnnxParser = FakeParser  # type: ignore[attr-defined]
+    fake_trt.NetworkDefinitionCreationFlag = types.SimpleNamespace(EXPLICIT_BATCH=0)  # type: ignore[attr-defined]
+    fake_trt.MemoryPoolType = types.SimpleNamespace(WORKSPACE=0)  # type: ignore[attr-defined]
+    fake_trt.BuilderFlag = types.SimpleNamespace(FP16="FP16", BF16="BF16")  # type: ignore[attr-defined]
+    fake_trt.DataType = types.SimpleNamespace(HALF="HALF", FLOAT="FLOAT")  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    onnx_file = tmp_path / "model.onnx"
+    onnx_file.write_bytes(b"fake-onnx")
+
+    out = build_trt_engine_bytes(onnx_file, precision="fp16")
+    assert out == b"fake-fp16-engine"
+    assert "FP16" in flags_set
+    assert in_tensor.dtype == "HALF"
+    assert out_tensor.dtype == "HALF"

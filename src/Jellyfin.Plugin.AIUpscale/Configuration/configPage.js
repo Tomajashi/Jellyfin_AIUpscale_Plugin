@@ -244,6 +244,10 @@ export default function (view) {
       view.querySelector('#RealtimeEnabled').checked = config.RealtimeEnabled !== false;
       view.querySelector('#MaxRealtimeSessions').value = config.MaxRealtimeSessions || 1;
       view.querySelector('#RealtimeCodec').value = config.RealtimeCodec || 'h264_nvenc';
+      const animFrameModeEl = view.querySelector('#AnimationRealtimeFrameMode');
+      if (animFrameModeEl) {
+        animFrameModeEl.value = config.AnimationRealtimeFrameMode || 'auto';
+      }
       view.querySelector('#DefaultTargetHeight').value = config.DefaultTargetHeight || 1080;
       view.querySelector('#DefaultCodec').value = config.DefaultCodec || 'hevc_nvenc';
       view.querySelector('#DefaultCq').value = config.DefaultCq || 20;
@@ -1197,6 +1201,10 @@ export default function (view) {
       config.RealtimeEnabled = view.querySelector('#RealtimeEnabled').checked;
       config.MaxRealtimeSessions = parseInt(view.querySelector('#MaxRealtimeSessions').value, 10) || 1;
       config.RealtimeCodec = view.querySelector('#RealtimeCodec').value;
+      const animFrameModeEl = view.querySelector('#AnimationRealtimeFrameMode');
+      if (animFrameModeEl) {
+        config.AnimationRealtimeFrameMode = animFrameModeEl.value || 'auto';
+      }
       config.DefaultTargetHeight = parseInt(view.querySelector('#DefaultTargetHeight').value, 10) || 1080;
       config.DefaultCodec = view.querySelector('#DefaultCodec').value;
       config.DefaultCq = parseInt(view.querySelector('#DefaultCq').value, 10) || 20;

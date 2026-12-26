@@ -31,6 +31,8 @@ public sealed class StartRealtimeUpscaleRequest
 
     public string? Deinterlace { get; set; }
 
+    public string? DedupMode { get; set; }
+
     public string? AudioPolicy { get; set; }
 
     public string? MediaSourceId { get; set; }
@@ -92,6 +94,8 @@ public sealed class RealtimeSessionRecord
     public string Codec { get; init; } = "h264_nvenc";
 
     public string Precision { get; init; } = "auto";
+
+    public string DedupMode { get; init; } = "auto";
 
     public string? MediaSourceId { get; init; }
 
@@ -460,11 +464,11 @@ public sealed class RealtimeSessionManager
 
             string modelId = request.ModelId ?? string.Empty;
             string explanation = "User-selected model";
+            ContentClassificationResult cls = _classifier.Classify(metadata);
 
             if (string.IsNullOrWhiteSpace(modelId) ||
                 string.Equals(modelId, "auto", StringComparison.OrdinalIgnoreCase))
             {
-                ContentClassificationResult cls = _classifier.Classify(metadata);
                 List<WorkerModelStatus> models = [];
                 List<WorkerBenchmarkResult> benchmarks = [];
                 try
@@ -509,6 +513,10 @@ public sealed class RealtimeSessionManager
             string resolvedDeinterlace = !string.IsNullOrWhiteSpace(request.Deinterlace)
                 ? request.Deinterlace.Trim()
                 : (string.IsNullOrWhiteSpace(config.DeinterlaceMode) ? "auto" : config.DeinterlaceMode.Trim());
+            string resolvedDedupMode = ResolveRealtimeDedupMode(
+                request.DedupMode,
+                config.AnimationRealtimeFrameMode,
+                cls.ContentClass == ContentClass.Animation);
 
             var workerReq = new WorkerStartSessionRequest
             {
@@ -527,7 +535,8 @@ public sealed class RealtimeSessionManager
                 BurnSubtitleIndex = request.BurnSubtitleOrdinal,
                 GpuIndex = gpuIndex,
                 AllowCpuFallback = config.AllowCpuEncodeFallback,
-                Deinterlace = resolvedDeinterlace
+                Deinterlace = resolvedDeinterlace,
+                DedupMode = resolvedDedupMode
             };
 
             WorkerRealtimeSessionInfo info = await _worker
@@ -543,6 +552,7 @@ public sealed class RealtimeSessionManager
                 ModelExplanation = explanation,
                 Codec = resolvedCodec,
                 Precision = resolvedPrecision,
+                DedupMode = resolvedDedupMode,
                 MediaSourceId = request.MediaSourceId,
                 SubtitleStreamIndex = request.SubtitleStreamIndex,
                 BurnedSubtitleStreamIndex = request.BurnedSubtitleStreamIndex,
@@ -759,6 +769,46 @@ public sealed class RealtimeSessionManager
         return await _worker
             .OpenRealtimeStreamAssetAsync(sessionId, filename, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Resolves the worker <c>dedup_mode</c> from an explicit per-stream request or the configured
+    /// animation frame-upscaling cadence (automatically applied only to animation content).
+    /// </summary>
+    public static string ResolveRealtimeDedupMode(
+        string? requestedMode,
+        string? configuredAnimationMode,
+        bool isAnimation)
+    {
+        static string? Normalize(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            string normalized = raw.Trim().ToLowerInvariant();
+            return normalized is "auto" or "anime" or "anime_aggressive" or "every_2nd" or "every_3rd" or "strict" or "off"
+                ? normalized
+                : null;
+        }
+
+        string? explicitReq = Normalize(requestedMode);
+        if (!string.IsNullOrEmpty(explicitReq) && !string.Equals(explicitReq, "auto", StringComparison.Ordinal))
+        {
+            return explicitReq;
+        }
+
+        if (isAnimation)
+        {
+            string? animCfg = Normalize(configuredAnimationMode);
+            if (!string.IsNullOrEmpty(animCfg))
+            {
+                return animCfg;
+            }
+        }
+
+        return "auto";
     }
 
     private static string GenerateStreamToken()

@@ -2,6 +2,7 @@ using System.Collections;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
+using Jellyfin.Plugin.AIUpscale.Web;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -122,9 +123,9 @@ public sealed class FileTransformationRegistration : IHostedService
 public static class IndexHtmlTransformer
 {
     internal const string ScriptTagMarker = "data-aiupscale-client=\"true\"";
-    internal const string ScriptSnippet =
-        "<link rel=\"stylesheet\" href=\"/AIUpscale/Web/aiupscale.css\" data-aiupscale-client=\"true\" />\n" +
-        "<script defer src=\"/AIUpscale/Web/aiupscale.js\" data-aiupscale-client=\"true\"></script>";
+    internal static readonly string ScriptSnippet =
+        $"<link rel=\"stylesheet\" href=\"/AIUpscale/Web/aiupscale.css?v={WebAssetProvider.AssetVersionTag}\" data-aiupscale-client=\"true\" />\n" +
+        $"<script defer src=\"/AIUpscale/Web/aiupscale.js?v={WebAssetProvider.AssetVersionTag}\" data-aiupscale-client=\"true\"></script>";
 
     /// <summary>
     /// Callback invoked by Jellyfin.Plugin.FileTransformation with either a PatchRequestPayload,

@@ -113,7 +113,7 @@ class RealtimeSessionManager:
         self,
         request: RealtimeSessionRequest,
         *,
-        ready_timeout: float = 20.0,
+        ready_timeout: float = 60.0,
     ) -> RealtimeSessionInfo:
         src = Path(request.source_path)
         if not src.is_file():
@@ -193,7 +193,7 @@ class RealtimeSessionManager:
         session_id: str,
         position_seconds: float,
         *,
-        ready_timeout: float = 20.0,
+        ready_timeout: float = 60.0,
     ) -> RealtimeSessionInfo | None:
         with self._lock:
             session = self._sessions.get(session_id)

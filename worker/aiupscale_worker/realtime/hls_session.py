@@ -27,6 +27,7 @@ from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.decoder import (
     DeinterlaceMode,
     VideoMetadata,
+    _parse_fps_rational,
     adjust_fps_for_deinterlace,
     iter_decoded_frames_with_nvdec_fallback,
     probe_video,
@@ -133,34 +134,54 @@ def build_hls_encoder_command(
         )
     preset = normalized_preset
 
+    has_audio = len(source_audio_codecs) > 0
+    burn_subs = burn_subtitle_index is not None and burn_subtitle_index >= 0
+    use_cuda_overlay = bool(burn_subs and is_nvenc and input_pix_fmt == "nv12" and gpu is not None)
+
     cmd = [
         ffmpeg_path,
         "-hide_banner",
         "-loglevel",
         "error",
         "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        input_pix_fmt,
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        fps_rational,
-        "-i",
-        "pipe:0",
     ]
+    if use_cuda_overlay and gpu is not None:
+        cmd.extend(["-init_hw_device", f"cuda=cu:{gpu.index}", "-filter_hw_device", "cu"])
 
-    has_audio = len(source_audio_codecs) > 0
-    burn_subs = burn_subtitle_index is not None and burn_subtitle_index >= 0
+    cmd.extend(
+        [
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            input_pix_fmt,
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            fps_rational,
+            "-i",
+            "pipe:0",
+        ]
+    )
+
     if has_audio or burn_subs:
+        cmd.append("-vn")
         if start_seconds > 0:
             cmd.extend(["-ss", f"{start_seconds:.6f}"])
         cmd.extend(["-i", source_path])
 
     matrix = swscale_matrix_name(color_space)
-    if burn_subs:
-        # Overlay bitmap subtitles (PGS / DVD VobSub) scaled onto the already-upscaled video.
+    if use_cuda_overlay:
+        # Keep video frames on GPU (hwupload_cuda -> scale_cuda -> overlay_cuda -> NVENC)
+        # to eliminate CPU swscale + CPU overlay bottlenecks on PGS/VobSub subtitle burn-in.
+        filter_expr = (
+            "[0:v:0]hwupload_cuda,scale_cuda=format=yuv420p[base];"
+            f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=fast_bilinear,"
+            "format=yuva420p,hwupload_cuda[sub];"
+            "[base][sub]overlay_cuda=shortest=1:eof_action=pass[vout]"
+        )
+        cmd.extend(["-filter_complex", filter_expr, "-map", "[vout]"])
+    elif burn_subs:
+        # CPU fallback when NVENC/CUDA is unavailable (e.g. libx264 CPU encoding).
         post_matrix = (
             f",scale=out_color_matrix={matrix}:flags=accurate_rnd+full_chroma_int"
             if (matrix is not None and input_pix_fmt == "rgb24")
@@ -191,24 +212,61 @@ def build_hls_encoder_command(
         )
         cmd.extend(["-map", f"1:a:{audio_idx}?"])
 
-    enc_pix_fmt = "nv12" if (input_pix_fmt == "nv12" and is_nvenc) else "yuv420p"
-    cmd.extend(["-c:v", resolved_codec, "-pix_fmt", enc_pix_fmt])
+    if use_cuda_overlay:
+        # Output frames from overlay_cuda are already CUDA hardware surfaces for NVENC.
+        cmd.extend(["-c:v", resolved_codec])
+    else:
+        enc_pix_fmt = "nv12" if (input_pix_fmt == "nv12" and is_nvenc) else "yuv420p"
+        cmd.extend(["-c:v", resolved_codec, "-pix_fmt", enc_pix_fmt])
     if color_space:
         cmd.extend(["-colorspace", color_space])
     if color_primaries:
         cmd.extend(["-color_primaries", color_primaries])
     if color_transfer:
         cmd.extend(["-color_trc", color_transfer])
+    fps_val = max(1.0, _parse_fps_rational(fps_rational))
+    gop_frames = max(1, int(round(fps_val * segment_seconds)))
+
     if is_nvenc:
         if gpu is not None:
             cmd.extend(["-gpu", str(gpu.index)])
-        cmd.extend(["-preset", preset, "-rc", "vbr", "-cq", str(cq), "-b:v", "0"])
+        cmd.extend(
+            [
+                "-preset",
+                preset,
+                "-rc",
+                "vbr",
+                "-cq",
+                str(cq),
+                "-b:v",
+                "0",
+                "-g",
+                str(gop_frames),
+                "-forced-idr",
+                "1",
+                "-no-scenecut",
+                "1",
+            ]
+        )
         if resolved_codec == "hevc_nvenc" and gpu is not None and not gpu.supports_hevc_bframes:
             cmd.extend(["-bf", "0"])
     elif resolved_codec in ("libx264", "libx265"):
-        cmd.extend(["-preset", "veryfast", "-crf", str(cq)])
+        cmd.extend(
+            [
+                "-preset",
+                "veryfast",
+                "-crf",
+                str(cq),
+                "-g",
+                str(gop_frames),
+                "-keyint_min",
+                str(gop_frames),
+                "-sc_threshold",
+                "0",
+            ]
+        )
     elif resolved_codec == "libsvtav1":
-        cmd.extend(["-crf", str(cq), "-preset", "8"])
+        cmd.extend(["-crf", str(cq), "-preset", "8", "-g", str(gop_frames)])
 
     # Force keyframes at exact segment boundaries and align timestamps cleanly to 0 for HLS
     cmd.extend(
@@ -235,6 +293,9 @@ def build_hls_encoder_command(
                 "512k" if target_channels >= 5 else ("384k" if target_channels >= 3 else "192k")
             )
             cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ac", str(target_channels)])
+
+    if has_audio:
+        cmd.append("-shortest")
 
     cmd.extend(
         [
@@ -401,7 +462,7 @@ class HlsSession:
             auto_batch = 1
         return min(auto_batch, backend_max)
 
-    def start(self, ready_timeout: float = 20.0) -> RealtimeSessionInfo:
+    def start(self, ready_timeout: float = 60.0) -> RealtimeSessionInfo:
         """Load the AI backend, launch the streaming pipeline, and wait for lookahead readiness."""
         spec = self._registry.get_spec(self._request.model_id)
         if spec is None:
@@ -441,7 +502,7 @@ class HlsSession:
         self.wait_until_ready(timeout=ready_timeout)
         return self.info()
 
-    def seek(self, position_seconds: float, ready_timeout: float = 20.0) -> RealtimeSessionInfo:
+    def seek(self, position_seconds: float, ready_timeout: float = 60.0) -> RealtimeSessionInfo:
         """Restart the HLS stream at a new playback offset, clearing old segments."""
         self.touch()
         self._stop_pipeline_only()
@@ -525,9 +586,27 @@ class HlsSession:
             self._meta.fps_rational,
             self._request.deinterlace == "ivtc",
         )
+        _, enc_is_nvenc = resolve_encoder_codec(
+            self._request.codec,
+            self._gpu,
+            allow_cpu_fallback=self._request.allow_cpu_fallback,
+        )
+        can_burn_on_cuda = bool(enc_is_nvenc and self._gpu is not None)
         pipe_pix_fmt: OutputPixelFormat = (
             "nv12"
-            if (self._backend.supports_nv12_output and self._request.burn_subtitle_index is None)
+            if (
+                self._backend.supports_nv12_output
+                and (self._request.burn_subtitle_index is None or can_burn_on_cuda)
+            )
+            else "rgb24"
+        )
+        decode_pix_fmt: OutputPixelFormat = (
+            "nv12"
+            if (
+                self._backend.supports_nv12_input
+                and self._meta.width % 2 == 0
+                and self._meta.height % 2 == 0
+            )
             else "rgb24"
         )
         eff_batch = self._resolve_effective_batch_size()
@@ -588,6 +667,7 @@ class HlsSession:
                     fps_rational=self._meta.fps_rational,
                     deinterlace=self._request.deinterlace,
                     is_interlaced=self._meta.is_interlaced,
+                    output_pix_fmt=decode_pix_fmt,
                     stop_event=stop_flag,
                 ):
                     if stop_flag.is_set() or decode_abort.is_set():
@@ -720,12 +800,19 @@ class HlsSession:
                 if unique_frames:
                     is_first = self._frames_processed == 0
                     if is_first:
+                        in_w = unique_frames[0].shape[1]
+                        in_h = (
+                            (unique_frames[0].shape[0] * 2) // 3
+                            if decode_pix_fmt == "nv12"
+                            else unique_frames[0].shape[0]
+                        )
                         logger.info(
-                            "HLS session %s got first decoded frame (%dx%d); starting %s upscale "
-                            "(pix_fmt=%s, batch=%d, dedup=%s).",
+                            "HLS session %s got first decoded frame (%dx%d, in=%s); starting %s "
+                            "upscale (out=%s, batch=%d, dedup=%s).",
                             self.session_id,
-                            unique_frames[0].shape[1],
-                            unique_frames[0].shape[0],
+                            in_w,
+                            in_h,
+                            decode_pix_fmt,
                             self._backend_name,
                             pipe_pix_fmt,
                             eff_batch,
@@ -741,6 +828,7 @@ class HlsSession:
                                 target_size=(self._out_w, self._out_h),
                                 output_format=pipe_pix_fmt,
                                 color_space=color_space,
+                                input_format=decode_pix_fmt,
                             )
                         ]
                     else:
@@ -749,6 +837,7 @@ class HlsSession:
                             target_size=(self._out_w, self._out_h),
                             output_format=pipe_pix_fmt,
                             color_space=color_space,
+                            input_format=decode_pix_fmt,
                         )
                     if is_first:
                         logger.info(

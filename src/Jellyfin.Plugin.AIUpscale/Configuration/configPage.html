@@ -949,6 +949,17 @@
                     <option value="av1_nvenc">AV1 NVENC (Ada / RTX 40+)</option>
                   </select>
                 </div>
+                <div class="selectContainer">
+                  <label class="selectLabel" for="AnimationRealtimeFrameMode">Animation Partial-Frame Upscaling</label>
+                  <select id="AnimationRealtimeFrameMode" name="AnimationRealtimeFrameMode" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="auto">Auto (Smart duplicate-frame skipping)</option>
+                    <option value="anime_aggressive">Anime Aggressive Dedup (Skip noisy near-duplicates)</option>
+                    <option value="every_2nd">Half Frames — Every 2nd Frame (12 fps AI · ~2× faster)</option>
+                    <option value="every_3rd">Third Frames — Every 3rd Frame (8 fps AI · ~3× faster)</option>
+                    <option value="off">All Frames (Disable frame skipping)</option>
+                  </select>
+                  <div class="fieldDescription">Applies automatically to detected animation/anime real-time streams to cut GPU load and buffering. Partial-frame modes upscale every 2nd or 3rd frame (with instant scene-cut detection) while keeping full FPS and audio sync.</div>
+                </div>
               </div>
 
               <div class="aiu-section">

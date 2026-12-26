@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Security.Cryptography;
 
 namespace Jellyfin.Plugin.AIUpscale.Web;
 
@@ -13,6 +14,13 @@ public static class WebAssetProvider
             ["aiupscale.js"] = (".Web.aiupscale.js", "text/javascript; charset=utf-8"),
             ["aiupscale.css"] = (".Web.aiupscale.css", "text/css; charset=utf-8")
         };
+
+    private static readonly Lazy<string> LazyAssetVersionTag = new(ComputeAssetVersionTag);
+
+    /// <summary>
+    /// Gets a short deterministic content hash of the embedded web assets used for cache-busting query strings.
+    /// </summary>
+    public static string AssetVersionTag => LazyAssetVersionTag.Value;
 
     public static (byte[] Content, string ContentType)? ReadEmbeddedAsset(string filename)
     {
@@ -38,5 +46,20 @@ public static class WebAssetProvider
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
         return (ms.ToArray(), spec.ContentType);
+    }
+
+    private static string ComputeAssetVersionTag()
+    {
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (string key in new[] { "aiupscale.css", "aiupscale.js" })
+        {
+            (byte[] Content, string ContentType)? asset = ReadEmbeddedAsset(key);
+            if (asset is not null)
+            {
+                hasher.AppendData(asset.Value.Content);
+            }
+        }
+
+        return Convert.ToHexString(hasher.GetHashAndReset())[..12].ToLowerInvariant();
     }
 }
