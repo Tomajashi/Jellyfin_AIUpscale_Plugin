@@ -638,6 +638,20 @@ export default function (view) {
         ).length;
         const completedCount = list.filter((j) => j.State === 'Completed').length;
         const clearableCount = list.filter((j) => j.State === 'Failed' || j.State === 'Cancelled').length;
+        const stoppableCount = list.filter((j) =>
+          j.State !== 'Completed' && j.State !== 'Failed' && j.State !== 'Cancelled'
+        ).length;
+
+        const stopAllBtn = view.querySelector('#StopAllJobsBtn');
+        if (stopAllBtn) {
+          stopAllBtn.disabled = stoppableCount === 0;
+          const labelSpan = stopAllBtn.querySelector('span');
+          if (labelSpan) {
+            labelSpan.textContent = stoppableCount > 0
+              ? `Stop All (${stoppableCount})`
+              : 'Stop All';
+          }
+        }
 
         const clearBtn = view.querySelector('#ClearQueueBtn');
         if (clearBtn) {
@@ -1106,6 +1120,16 @@ export default function (view) {
   view.querySelector('#RefreshGpusBtn').addEventListener('click', refreshGpus);
   view.querySelector('#RefreshModelsBtn').addEventListener('click', refreshModels);
   view.querySelector('#RefreshJobsBtn').addEventListener('click', refreshJobs);
+  view.querySelector('#StopAllJobsBtn')?.addEventListener('click', () => {
+    const stopAllBtn = view.querySelector('#StopAllJobsBtn');
+    if (stopAllBtn) stopAllBtn.disabled = true;
+    apiFetch('AIUpscale/Jobs/StopAll', 'POST')
+      .then(() => refreshJobs())
+      .catch((err) => {
+        showActionError('Stop all jobs', err);
+        refreshJobs();
+      });
+  });
   view.querySelector('#ClearQueueBtn')?.addEventListener('click', () => {
     const clearBtn = view.querySelector('#ClearQueueBtn');
     if (clearBtn) clearBtn.disabled = true;

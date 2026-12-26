@@ -348,6 +348,54 @@ public class JobManagerTests : IDisposable
         Assert.Equal(2, manager.GetJobs().Count);
     }
 
+    [Fact]
+    public async Task CancelAllActiveJobsAsync_StopsAllActiveAndQueuedJobsWithoutTouchingCompleted()
+    {
+        string dbPath = Path.Combine(_tempDir, "stop_all.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 4 };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        Guid userA = Guid.NewGuid();
+        Guid userB = Guid.NewGuid();
+
+        UpscaleJob runningA = manager.EnqueueJob(Guid.NewGuid(), "Running A", "/media/ra.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob queuedA = manager.EnqueueJob(Guid.NewGuid(), "Queued A", "/media/qa.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob pausedA = manager.EnqueueJob(Guid.NewGuid(), "Paused A", "/media/pa.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob completedA = manager.EnqueueJob(Guid.NewGuid(), "Completed A", "/media/ca.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob runningB = manager.EnqueueJob(Guid.NewGuid(), "Running B", "/media/rb.mkv", userB, new EnqueueJobRequest());
+
+        runningA.State = UpscaleJobState.Processing;
+        pausedA.State = UpscaleJobState.Paused;
+        completedA.State = UpscaleJobState.Completed;
+        runningB.State = UpscaleJobState.Processing;
+        store.Upsert(runningA);
+        store.Upsert(pausedA);
+        store.Upsert(completedA);
+        store.Upsert(runningB);
+
+        // Non-admin userA stops only their own non-terminal jobs
+        int stoppedA = await manager.CancelAllActiveJobsAsync(onlyForUserId: userA);
+        Assert.Equal(3, stoppedA);
+        Assert.Equal(UpscaleJobState.Cancelled, manager.GetJob(runningA.Id)!.State);
+        Assert.Equal(UpscaleJobState.Cancelled, manager.GetJob(queuedA.Id)!.State);
+        Assert.Equal(UpscaleJobState.Cancelled, manager.GetJob(pausedA.Id)!.State);
+        Assert.Equal(UpscaleJobState.Completed, manager.GetJob(completedA.Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(runningB.Id)!.State);
+
+        // Admin stops remaining active jobs across all users
+        int stoppedRest = await manager.CancelAllActiveJobsAsync();
+        Assert.Equal(1, stoppedRest);
+        Assert.Equal(UpscaleJobState.Cancelled, manager.GetJob(runningB.Id)!.State);
+        Assert.Equal(UpscaleJobState.Completed, manager.GetJob(completedA.Id)!.State);
+    }
+
     public void Dispose()
     {
         try
