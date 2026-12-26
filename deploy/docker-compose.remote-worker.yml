@@ -1,0 +1,65 @@
+# Standalone Docker Compose stack for deploying an aiupscale-worker on a REMOTE GPU host
+# (no Jellyfin container required on this machine).
+#
+# Use this file on secondary GPU servers, desktop PCs, or rack nodes and register the host
+# in Jellyfin Dashboard -> Plugins -> AI Upscale -> Connection -> Multi-Worker GPU Pool.
+#
+# Quick setup on the remote host:
+#   Linux:   ./deploy/detect-gpu-tier.sh --remote
+#            docker compose -f deploy/docker-compose.remote-worker.yml --env-file .env up -d
+#   Windows: .\deploy\windows\setup-docker-worker.ps1 -Remote -MediaDir "\\NAS\media" -StartNow
+#
+# Shared Media Notes:
+#   - Mount your shared NFS/SMB media share to MEDIA_MOUNT_PATH (default: /media).
+#   - If the container path matches Jellyfin's path (e.g. /media on both hosts), no Path Mapping
+#     is needed in Jellyfin. If this host uses a different mount path (e.g. /mnt/nas/media), set
+#     AIUPSCALE_ALLOWED_MEDIA_ROOTS=/mnt/nas/media and add a Path Mapping in the Jellyfin UI:
+#       /media -> /mnt/nas/media
+#   - For security, set AIUPSCALE_BIND_IP to this host's LAN/Tailscale/WireGuard IP instead of 0.0.0.0
+#     and restrict port 7865 to your Jellyfin server's IP via host firewall.
+
+services:
+  aiupscale-worker:
+    image: ghcr.io/tomajashi/aiupscale-worker:${AIUPSCALE_IMAGE_TAG:-latest}
+    build:
+      context: ../worker
+      dockerfile: docker/Dockerfile.${AIUPSCALE_DOCKERFILE_TIER:-modern}
+    container_name: aiupscale-worker
+    restart: unless-stopped
+    environment:
+      - AIUPSCALE_PORT=${AIUPSCALE_PORT:-7865}
+      - AIUPSCALE_API_KEY=${AIUPSCALE_API_KEY:?Set AIUPSCALE_API_KEY in .env (run deploy/detect-gpu-tier.sh --remote)}
+      - AIUPSCALE_DATA_DIR=/data
+      - AIUPSCALE_CACHE_DIR=/aiupscale-cache
+      - AIUPSCALE_ALLOWED_MEDIA_ROOTS=${AIUPSCALE_ALLOWED_MEDIA_ROOTS:-/media}
+      - AIUPSCALE_MAX_SESSIONS=${AIUPSCALE_MAX_SESSIONS:-4}
+      - AIUPSCALE_MIN_FREE_GB=${AIUPSCALE_MIN_FREE_GB:-20}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+    ports:
+      # Bind to this host's LAN/VPN IP (e.g. AIUPSCALE_BIND_IP=192.168.1.50) or 0.0.0.0 on a trusted LAN.
+      - "${AIUPSCALE_BIND_IP:-0.0.0.0}:${AIUPSCALE_PORT:-7865}:${AIUPSCALE_PORT:-7865}"
+    volumes:
+      # Shared NFS/SMB media mount (read-write required when OutputMode is AlongsideAsVersion)
+      - ${MEDIA_DIR:-./media}:${MEDIA_MOUNT_PATH:-/media}
+      - aiupscale_data:/data
+      - aiupscale_cache:/aiupscale-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, video, compute, utility]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${AIUPSCALE_PORT:-7865}/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  aiupscale_data:
+  aiupscale_cache:

@@ -97,6 +97,10 @@ public sealed class RealtimeSessionRecord
 
     public string DedupMode { get; init; } = "auto";
 
+    public string? WorkerName { get; init; }
+
+    public string? WorkerUrl { get; init; }
+
     public string? MediaSourceId { get; init; }
 
     public int? SubtitleStreamIndex { get; init; }
@@ -553,6 +557,8 @@ public sealed class RealtimeSessionManager
                 Codec = resolvedCodec,
                 Precision = resolvedPrecision,
                 DedupMode = resolvedDedupMode,
+                WorkerName = info.WorkerName,
+                WorkerUrl = info.WorkerUrl,
                 MediaSourceId = request.MediaSourceId,
                 SubtitleStreamIndex = request.SubtitleStreamIndex,
                 BurnedSubtitleStreamIndex = request.BurnedSubtitleStreamIndex,

@@ -1,11 +1,16 @@
+using Jellyfin.Plugin.AIUpscale.Configuration;
+
 namespace Jellyfin.Plugin.AIUpscale.Worker;
 
 /// <summary>
-/// Typed HTTP client contract for communicating with the Dockerized aiupscale-worker container.
+/// Typed HTTP client contract for communicating with one or more Dockerized aiupscale-worker hosts.
 /// </summary>
 public interface IWorkerClient
 {
     Task<WorkerHealthResponse> GetHealthAsync(CancellationToken cancellationToken = default);
+
+    Task<WorkerHealthResponse> GetHealthAsync(string? workerUrl, CancellationToken cancellationToken = default)
+        => GetHealthAsync(cancellationToken);
 
     Task<bool> IsHealthyAsync(CancellationToken cancellationToken = default);
 
@@ -13,17 +18,59 @@ public interface IWorkerClient
         bool probeEncoders = false,
         CancellationToken cancellationToken = default);
 
+    Task<WorkerGpuStatusResponse> GetGpuStatusAsync(
+        bool probeEncoders,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => GetGpuStatusAsync(probeEncoders, cancellationToken);
+
+    async Task<List<WorkerNodeGpuStatus>> GetAllGpuStatusesAsync(
+        bool probeEncoders = false,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerGpuStatusResponse single = await GetGpuStatusAsync(probeEncoders, cancellationToken).ConfigureAwait(false);
+        return
+        [
+            new WorkerNodeGpuStatus
+            {
+                Name = "Primary Worker",
+                Online = true,
+                RuntimeTier = single.RuntimeTier,
+                TensorRtVersion = single.TensorRtVersion,
+                Gpus = single.Gpus,
+                Warnings = single.Warnings
+            }
+        ];
+    }
+
     Task<List<WorkerModelStatus>> GetModelsAsync(CancellationToken cancellationToken = default);
+
+    Task<List<WorkerModelStatus>> GetModelsAsync(string? workerUrl, CancellationToken cancellationToken = default)
+        => GetModelsAsync(cancellationToken);
 
     Task InstallModelAsync(string modelId, CancellationToken cancellationToken = default);
 
+    Task InstallModelAsync(string modelId, string? workerUrl, CancellationToken cancellationToken = default)
+        => InstallModelAsync(modelId, cancellationToken);
+
     Task DeleteModelAsync(string modelId, CancellationToken cancellationToken = default);
+
+    Task DeleteModelAsync(string modelId, string? workerUrl, CancellationToken cancellationToken = default)
+        => DeleteModelAsync(modelId, cancellationToken);
 
     Task BuildEngineAsync(
         string modelId,
         int gpuIndex = 0,
         string precision = "auto",
         CancellationToken cancellationToken = default);
+
+    Task BuildEngineAsync(
+        string modelId,
+        int gpuIndex,
+        string precision,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => BuildEngineAsync(modelId, gpuIndex, precision, cancellationToken);
 
     Task<WorkerBenchmarkResult> BenchmarkModelAsync(
         string modelId,
@@ -32,30 +79,91 @@ public interface IWorkerClient
         string precision = "auto",
         CancellationToken cancellationToken = default);
 
+    Task<WorkerBenchmarkResult> BenchmarkModelAsync(
+        string modelId,
+        string inputProfile,
+        int gpuIndex,
+        string precision,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => BenchmarkModelAsync(modelId, inputProfile, gpuIndex, precision, cancellationToken);
+
     Task<List<WorkerBenchmarkResult>> GetBenchmarksAsync(CancellationToken cancellationToken = default);
+
+    Task<List<WorkerBenchmarkResult>> GetBenchmarksAsync(string? workerUrl, CancellationToken cancellationToken = default)
+        => GetBenchmarksAsync(cancellationToken);
 
     Task<WorkerJobManifest> SubmitBatchJobAsync(
         WorkerCreateJobRequest request,
         CancellationToken cancellationToken = default);
 
+    async Task<WorkerJobManifest> SubmitBatchJobAsync(
+        WorkerCreateJobRequest request,
+        WorkerNodeConfig? targetNode,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerJobManifest manifest = await SubmitBatchJobAsync(request, cancellationToken).ConfigureAwait(false);
+        if (targetNode is not null)
+        {
+            manifest.WorkerName ??= targetNode.Name;
+            manifest.WorkerUrl ??= targetNode.GetEffectiveUrl();
+        }
+
+        return manifest;
+    }
+
     Task<List<WorkerJobManifest>> GetBatchJobsAsync(CancellationToken cancellationToken = default);
+
+    async Task<WorkerPoolJobsSnapshot> GetBatchJobsSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        List<WorkerJobManifest> jobs = await GetBatchJobsAsync(cancellationToken).ConfigureAwait(false);
+        return new WorkerPoolJobsSnapshot
+        {
+            Jobs = jobs
+        };
+    }
 
     Task<WorkerJobManifest?> GetBatchJobAsync(
         string jobId,
         CancellationToken cancellationToken = default);
 
+    Task<WorkerJobManifest?> GetBatchJobAsync(
+        string jobId,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => GetBatchJobAsync(jobId, cancellationToken);
+
     Task<WorkerJobManifest?> PauseBatchJobAsync(
         string jobId,
         CancellationToken cancellationToken = default);
+
+    Task<WorkerJobManifest?> PauseBatchJobAsync(
+        string jobId,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => PauseBatchJobAsync(jobId, cancellationToken);
 
     Task<WorkerJobManifest?> ResumeBatchJobAsync(
         string jobId,
         CancellationToken cancellationToken = default);
 
+    Task<WorkerJobManifest?> ResumeBatchJobAsync(
+        string jobId,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => ResumeBatchJobAsync(jobId, cancellationToken);
+
     Task<bool> CancelBatchJobAsync(
         string jobId,
         bool deleteCache = false,
         CancellationToken cancellationToken = default);
+
+    Task<bool> CancelBatchJobAsync(
+        string jobId,
+        bool deleteCache,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => CancelBatchJobAsync(jobId, deleteCache, cancellationToken);
 
     Task<WorkerVisualClassificationResult> ClassifyVisualAsync(
         string videoPath,

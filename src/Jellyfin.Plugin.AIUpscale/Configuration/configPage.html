@@ -666,6 +666,50 @@
         color: rgba(255, 255, 255, 0.48);
         margin-bottom: 4px;
       }
+      #AIUpscaleConfigPage .aiu-path-map-row {
+        display: grid;
+        grid-template-columns: 1fr auto 1fr auto;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      #AIUpscaleConfigPage .aiu-path-map-arrow {
+        color: rgba(255, 255, 255, 0.55);
+        font-weight: 700;
+      }
+      #AIUpscaleConfigPage .aiu-modal-input {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(0, 0, 0, 0.35);
+        color: #f1f5f9;
+        font-family: inherit;
+        font-size: 0.92em;
+        box-sizing: border-box;
+      }
+      #AIUpscaleConfigPage .aiu-details-advanced {
+        margin-top: 12px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        padding-top: 10px;
+      }
+      #AIUpscaleConfigPage .aiu-details-advanced summary {
+        cursor: pointer;
+        font-size: 0.86em;
+        color: rgba(255, 255, 255, 0.65);
+        user-select: none;
+        margin-bottom: 8px;
+      }
+      #AIUpscaleConfigPage .aiu-worker-select-bar {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      #AIUpscaleConfigPage .aiu-worker-select-inline {
+        min-width: 220px;
+        margin: 0 !important;
+      }
 
       @media (max-width: 1024px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
@@ -815,33 +859,43 @@
 
             <div class="aiu-section" style="margin-top: 16px;">
               <div class="aiu-section-header">
-                <h3 class="aiu-section-title">Multi-Worker GPU Pool (Optional)</h3>
-                <button id="RefreshWorkersBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
-                  <span>Probe Worker Pool</span>
-                </button>
+                <h3 class="aiu-section-title">Multi-Worker GPU Pool (Multi-Host)</h3>
+                <div class="aiu-actions">
+                  <button id="AddWorkerNodeBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm">
+                    <span>+ Add Worker Host</span>
+                  </button>
+                  <button id="RefreshWorkersBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                    <span>Probe All Workers</span>
+                  </button>
+                </div>
               </div>
               <div class="fieldDescription" style="margin-bottom: 10px;">
-                Configure multiple GPU worker nodes for real-time lowest-latency routing and batch load balancing. Leave as <code>[]</code> to use the primary Worker URL above.
+                Run GPU workers across multiple machines (e.g. a 24/7 media server + remote desktop/rack GPU hosts). Real-time streams route to the lowest-latency online host with automatic failover, and batch pre-upscaling jobs load-balance across all online hosts respecting each host's concurrency and path mappings. When empty, the Primary Worker URL above is used.
               </div>
-              <div class="aiu-table-wrap" style="margin-bottom: 12px;">
+              <div class="aiu-table-wrap" style="margin-bottom: 10px;">
                 <table class="aiu-table">
                   <thead>
                     <tr>
-                      <th>Node</th>
-                      <th>URL</th>
+                      <th>Host / URL</th>
                       <th>Status</th>
-                      <th>Latency</th>
-                      <th>Roles</th>
+                      <th>Hardware / Load</th>
+                      <th>Roles &amp; Priority</th>
                       <th>Free Cache</th>
+                      <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody id="WorkerPoolTableBody">
-                    <tr><td colspan="6" class="aiu-empty">Click "Probe Worker Pool" to check pool nodes.</td></tr>
+                    <tr><td colspan="6" class="aiu-empty">Click "Probe All Workers" to check pool nodes.</td></tr>
                   </tbody>
                 </table>
               </div>
-              <label class="inputLabel inputLabelUnfocused" for="WorkersJson">Worker Pool JSON Array (<code>Name</code>, <code>Url</code>, <code>ApiKey</code>, <code>Priority</code>, <code>AllowRealtime</code>, <code>AllowBatch</code>, <code>Enabled</code>)</label>
-              <textarea id="WorkersJson" class="aiu-json-textarea" spellcheck="false" placeholder="[]"></textarea>
+              <details class="aiu-details-advanced" id="WorkersJsonDetails">
+                <summary>Advanced: Edit Worker Pool Raw JSON</summary>
+                <div class="fieldDescription" style="margin-bottom: 6px;">
+                  Fields: <code>Name</code>, <code>Url</code>, <code>ApiKey</code>, <code>Priority</code>, <code>MaxConcurrentJobs</code>, <code>AllowRealtime</code>, <code>AllowBatch</code>, <code>Enabled</code>, <code>PathMappings</code> (<code>[{ "FromPrefix": "/media", "ToPrefix": "/mnt/nas/media" }]</code>).
+                </div>
+                <textarea id="WorkersJson" class="aiu-json-textarea" spellcheck="false" placeholder="[]"></textarea>
+              </details>
             </div>
           </div>
 
@@ -859,6 +913,7 @@
                 <table class="aiu-table" id="GpuTable">
                   <thead>
                     <tr>
+                      <th>Host</th>
                       <th>#</th>
                       <th>GPU</th>
                       <th>SM / Arch</th>
@@ -870,7 +925,7 @@
                     </tr>
                   </thead>
                   <tbody id="GpuTableBody">
-                    <tr><td colspan="8" class="aiu-empty">Click "Probe GPUs" to query worker hardware.</td></tr>
+                    <tr><td colspan="9" class="aiu-empty">Click "Probe GPUs" to query worker hardware.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -920,11 +975,16 @@
             <div class="aiu-section">
               <div class="aiu-section-header">
                 <h3 class="aiu-section-title">Model Catalog &amp; TensorRT Engines</h3>
-                <button id="RefreshModelsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
-                  <span>Refresh Catalog</span>
-                </button>
+                <div class="aiu-worker-select-bar">
+                  <div class="selectContainer aiu-worker-select-inline" id="ModelsWorkerSelectWrap" style="display:none;">
+                    <select id="ModelsWorkerSelect" is="emby-select" class="emby-select-withcolor emby-select" aria-label="Target Worker Host"></select>
+                  </div>
+                  <button id="RefreshModelsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                    <span>Refresh Catalog</span>
+                  </button>
+                </div>
               </div>
-              <div class="fieldDescription" style="margin-bottom: 12px;">Models are downloaded on demand with SHA256 verification. Review each model's license before installing, then click <strong>Build TRT</strong> and <strong>Benchmark</strong> to enable real-time gating.</div>
+              <div class="fieldDescription" style="margin-bottom: 12px;">Models are downloaded on demand with SHA256 verification. Review each model's license before installing, then click <strong>Build TRT</strong> and <strong>Benchmark</strong> to enable real-time gating. When multiple worker hosts are configured, select a host above to manage its local weights and TensorRT engines (or click <strong>Install All</strong> to sync across every online host).</div>
               <div class="aiu-table-wrap">
                 <table class="aiu-table">
                   <thead>
@@ -1382,13 +1442,14 @@
                     <tr>
                       <th>Item</th>
                       <th>Model / Target</th>
+                      <th>Worker</th>
                       <th>State</th>
                       <th>Progress</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody id="JobsTableBody">
-                    <tr><td colspan="5" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
+                    <tr><td colspan="6" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -1402,6 +1463,93 @@
             </button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- Add / Edit Remote Worker Host Modal -->
+    <div id="WorkerNodeModal" class="aiu-preview-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-label="Configure GPU Worker Host">
+      <div class="aiu-preview-dialog" style="max-width: 640px;">
+        <div class="aiu-section-header" style="margin-bottom: 12px;">
+          <h3 class="aiu-section-title" id="WorkerNodeModalTitle">Add GPU Worker Host</h3>
+          <button id="WorkerNodeCancelBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+            <span>Close</span>
+          </button>
+        </div>
+
+        <div class="aiu-grid-2" style="margin-bottom: 10px;">
+          <div>
+            <label class="inputLabel" for="WorkerEditName" style="display:block; margin-bottom:4px;">Worker Name</label>
+            <input id="WorkerEditName" type="text" class="aiu-modal-input" placeholder="e.g. Gaming PC (RTX 4090)" />
+          </div>
+          <div>
+            <label class="inputLabel" for="WorkerEditUrl" style="display:block; margin-bottom:4px;">Worker URL</label>
+            <input id="WorkerEditUrl" type="text" class="aiu-modal-input" placeholder="http://192.168.1.50:7865" />
+          </div>
+        </div>
+
+        <div style="margin-bottom: 10px;">
+          <label class="inputLabel" for="WorkerEditApiKey" style="display:block; margin-bottom:4px;">Worker API Key</label>
+          <input id="WorkerEditApiKey" type="password" class="aiu-modal-input" placeholder="Leave blank to inherit Primary Worker API Key" autocomplete="off" />
+          <div class="fieldDescription" style="margin-top:4px;">Matches <code>AIUPSCALE_API_KEY</code> on that remote host.</div>
+        </div>
+
+        <div class="aiu-grid-2" style="margin-bottom: 10px;">
+          <div>
+            <label class="inputLabel" for="WorkerEditPriority" style="display:block; margin-bottom:4px;">Priority (0 = highest)</label>
+            <input id="WorkerEditPriority" type="number" class="aiu-modal-input" min="0" max="100" value="0" />
+          </div>
+          <div>
+            <label class="inputLabel" for="WorkerEditMaxJobs" style="display:block; margin-bottom:4px;">Max Concurrent Batch Jobs</label>
+            <input id="WorkerEditMaxJobs" type="number" class="aiu-modal-input" min="1" max="16" value="1" />
+          </div>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:16px; margin: 12px 0;">
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+            <input id="WorkerEditAllowRealtime" type="checkbox" checked />
+            <span>Allow Real-Time Playback</span>
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+            <input id="WorkerEditAllowBatch" type="checkbox" checked />
+            <span>Allow Batch Pre-Upscaling</span>
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+            <input id="WorkerEditEnabled" type="checkbox" checked />
+            <span>Enabled</span>
+          </label>
+        </div>
+
+        <div style="margin: 14px 0 10px 0; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.08);">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom: 6px;">
+            <strong style="font-size:0.92em;">Path Mappings (Optional — for Different Mount Paths)</strong>
+            <button id="WorkerEditAddMappingBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+              <span>+ Add Mapping</span>
+            </button>
+          </div>
+          <div class="fieldDescription" style="margin-bottom: 8px;">
+            Translate Jellyfin's media path prefix to this host's mounted path (e.g. <code>/media</code> → <code>/mnt/nas/media</code> or <code>Z:\Media</code>). Leave empty if both hosts use the exact same paths.
+          </div>
+          <div id="WorkerEditMappingsList"></div>
+        </div>
+
+        <div class="aiu-status-banner aiu-status-info" id="WorkerEditTestBanner" style="display:none; margin-top: 10px;">
+          <span class="aiu-status-dot"></span>
+          <span id="WorkerEditTestText"></span>
+        </div>
+
+        <div class="aiu-actions" style="justify-content: space-between; margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);">
+          <button id="WorkerEditTestBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+            <span>Test Connection &amp; Auth</span>
+          </button>
+          <div class="aiu-actions">
+            <button id="WorkerEditDiscardBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+              <span>Cancel</span>
+            </button>
+            <button id="WorkerEditSaveBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm">
+              <span>Save Worker Host</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 

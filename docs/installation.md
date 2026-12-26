@@ -64,3 +64,47 @@ Mount your media directories at the **exact same container paths** inside both `
 - **One-click Web Player OSD Toggle & "AI Upscale…" Item Dialog:**
   - Install the community **File Transformation** plugin and restart Jellyfin — AI Upscale registers automatically.
   - Alternatively, paste the snippet shown on the AI Upscale Dashboard page into the **JavaScript Injector** plugin.
+
+---
+
+## Step 5 — Multi-Worker Across Multiple Hosts (Optional)
+
+You can connect multiple GPU workers running on **different machines** (for example, a 24/7 media server with a Tesla P4 plus a gaming PC with an RTX 4090 that is only online part of the day):
+
+### 1. Deploy Standalone Worker on Each Remote GPU Host
+
+- **Linux remote GPU host:**
+  ```bash
+  ./deploy/detect-gpu-tier.sh --remote
+  # Set MEDIA_DIR in .env to your NFS/SMB mount of the Jellyfin media library
+  docker compose -f deploy/docker-compose.remote-worker.yml --env-file .env up -d
+  ```
+- **Windows remote GPU host (Docker Desktop + WSL2 GPU):**
+  ```powershell
+  .\deploy\windows\setup-docker-worker.ps1 -Remote -Port 7865 -MediaDir "Z:\Media" -StartNow
+  ```
+
+> **Firewall & Network:** Bind `AIUPSCALE_BIND_IP` to the host's LAN/Tailscale/WireGuard IP (or `0.0.0.0` on a trusted private network) and allow inbound TCP port `7865` from the Jellyfin server IP.
+
+### 2. Register Remote Hosts in Jellyfin
+
+1. Open **Dashboard → Plugins → AI Upscale → Connection → Multi-Worker GPU Pool (Multi-Host)**.
+2. Click **Add to Pool** on your primary worker (if you want to keep using it alongside remote hosts), then click **+ Add Worker Host** for each additional machine.
+3. Fill in:
+   - **Worker Name** (e.g., `Gaming PC (RTX 4090)`)
+   - **Worker URL** (e.g., `http://192.168.1.50:7865`)
+   - **Worker API Key** (that host's `AIUPSCALE_API_KEY`; leave blank if all hosts share the Primary API Key)
+   - **Priority** (`0` = highest preference) and **Max Concurrent Batch Jobs** (typically `1` per GPU on that host)
+   - **Roles** (`Allow Real-Time Playback`, `Allow Batch Pre-Upscaling`)
+   - **Path Mappings** (optional): Only needed if the remote host mounts media at a different path than Jellyfin — for example `/media` → `/mnt/nas/media` or `/media` → `Z:\Media`. Make sure the mapped root is listed in `AIUPSCALE_ALLOWED_MEDIA_ROOTS` on the remote worker.
+4. Click **Test Connection & Auth** to verify reachability, API key authentication, and GPU detection, then click **Save Worker Host**.
+
+### 3. Install Models & TensorRT Engines Per Host
+
+Because TensorRT engines are compiled for each host's exact GPU architecture and runtime tier (`:latest` vs `:legacy`), open the **Models** tab, pick a host from the **Target Worker** dropdown (or click **Install All** to download weights onto every online host), and click **Build TRT** / **Benchmark** for each host.
+
+### How Multi-Host Routing Works
+
+- **Real-time playback:** Routes to the lowest-latency online host with `Allow Real-Time Playback` enabled, automatically failing over to the next online host if one is busy or unreachable. All HLS segments, seeks, and stops stay pinned to the exact host running that session.
+- **Batch pre-upscaling:** Load-balances queued jobs across all online `Allow Batch` hosts respecting each host's `Max Concurrent Batch Jobs`, persists which host owns each job, maintains live `WS /events` streams to every host, and safely avoids split-brain re-dispatch if a host is temporarily unreachable.
+
