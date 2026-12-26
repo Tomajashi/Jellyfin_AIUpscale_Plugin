@@ -24,6 +24,7 @@ public class PluginConfigurationTests
         Assert.True(config.RealtimeEnabled);
         Assert.Equal(1, config.MaxRealtimeSessions);
         Assert.Equal(1080, config.DefaultTargetHeight);
+        Assert.Equal(0, config.PreferredModelScale);
         Assert.Equal("hevc_nvenc", config.DefaultCodec);
         Assert.Equal(OutputMode.AlongsideAsVersion, config.OutputMode);
         Assert.Equal("{name} - AI {height}p", config.NamingTemplate);

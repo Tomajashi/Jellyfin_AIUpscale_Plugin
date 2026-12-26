@@ -98,6 +98,59 @@ export default function (view) {
     activateTab(initialTab, false);
   }
 
+  const SCALE_SLIDER_VALUES = [0, 2, 3, 4];
+
+  function scaleValueToSliderIndex(scaleVal) {
+    const idx = SCALE_SLIDER_VALUES.indexOf(Number(scaleVal) || 0);
+    return idx >= 0 ? idx : 0;
+  }
+
+  function scaleSliderIndexToValue(sliderIdx) {
+    const idx = Math.max(0, Math.min(SCALE_SLIDER_VALUES.length - 1, parseInt(sliderIdx, 10) || 0));
+    return SCALE_SLIDER_VALUES[idx];
+  }
+
+  function syncUpscaleSliders() {
+    const rtSessions = parseInt(view.querySelector('#MaxRealtimeSessions')?.value, 10) || 1;
+    const rtBadge = view.querySelector('#MaxRealtimeSessionsValue');
+    if (rtBadge) {
+      rtBadge.textContent = rtSessions === 1 ? '1 session' : `${rtSessions} sessions`;
+    }
+
+    const batchJobs = parseInt(view.querySelector('#MaxConcurrentJobs')?.value, 10) || 1;
+    const batchBadge = view.querySelector('#MaxConcurrentJobsValue');
+    if (batchBadge) {
+      batchBadge.textContent = batchJobs === 1 ? '1 job (Recommended)' : `${batchJobs} jobs in parallel`;
+    }
+
+    const scaleVal = scaleSliderIndexToValue(view.querySelector('#PreferredModelScale')?.value);
+    const scaleBadge = view.querySelector('#PreferredModelScaleValue');
+    if (scaleBadge) {
+      if (scaleVal === 2) scaleBadge.textContent = '2× (Fast · 720p→1080p/1440p)';
+      else if (scaleVal === 3) scaleBadge.textContent = '3× (Balanced · 480p→1440p)';
+      else if (scaleVal === 4) scaleBadge.textContent = '4× (Max Detail · Heavy)';
+      else scaleBadge.textContent = 'Auto (Smart)';
+    }
+
+    const targetH = parseInt(view.querySelector('#DefaultTargetHeight')?.value, 10) || 1080;
+    const heightBadge = view.querySelector('#DefaultTargetHeightValue');
+    if (heightBadge) {
+      const tag = targetH === 2160
+        ? ' (4K UHD)'
+        : (targetH === 1440 ? ' (QHD)' : (targetH === 1080 ? ' (Full HD)' : (targetH === 720 ? ' (HD)' : '')));
+      heightBadge.textContent = `${targetH}p${tag}`;
+    }
+
+    const cq = parseInt(view.querySelector('#DefaultCq')?.value, 10) || 20;
+    const cqBadge = view.querySelector('#DefaultCqValue');
+    if (cqBadge) {
+      const tier = cq <= 16
+        ? 'Near Lossless'
+        : (cq <= 22 ? 'High Quality' : (cq <= 26 ? 'Balanced' : 'Smaller Files'));
+      cqBadge.textContent = `${cq} · ${tier}`;
+    }
+  }
+
   function updateOutputFolderState() {
     const mode = view.querySelector('#OutputMode')?.value || 'AlongsideAsVersion';
     const container = view.querySelector('#OutputFolderContainer');
@@ -268,7 +321,11 @@ export default function (view) {
       view.querySelector('#NamingTemplate').value = config.NamingTemplate || '{name} - AI {height}p';
       view.querySelector('#ChunkSeconds').value = config.ChunkSeconds || 45;
       view.querySelector('#CacheRetentionDays').value = config.CacheRetentionDays ?? 7;
-      view.querySelector('#MaxConcurrentJobs').value = config.MaxConcurrentJobs || 1;
+      view.querySelector('#MaxConcurrentJobs').value = Math.max(1, Math.min(8, config.MaxConcurrentJobs || 1));
+      const scaleSlider = view.querySelector('#PreferredModelScale');
+      if (scaleSlider) {
+        scaleSlider.value = String(scaleValueToSliderIndex(config.PreferredModelScale ?? 0));
+      }
       view.querySelector('#PreUpscaleAdminsOnly').checked = config.PreUpscaleAdminsOnly !== false;
 
       const sched = config.BatchScheduleWindow || {};
@@ -299,6 +356,7 @@ export default function (view) {
       }
 
       updateOutputFolderState();
+      syncUpscaleSliders();
       Dashboard.hideLoadingMsg();
       refreshAll();
     });
@@ -1141,6 +1199,10 @@ export default function (view) {
       });
   });
   view.querySelector('#OutputMode').addEventListener('change', updateOutputFolderState);
+  ['#MaxRealtimeSessions', '#MaxConcurrentJobs', '#PreferredModelScale', '#DefaultTargetHeight', '#DefaultCq'].forEach((sel) => {
+    const el = view.querySelector(sel);
+    if (el) el.addEventListener('input', syncUpscaleSliders);
+  });
   view.querySelector('#ScannerPreviewCloseBtn')?.addEventListener('click', () => {
     const modal = view.querySelector('#ScannerPreviewModal');
     if (modal) modal.style.display = 'none';
@@ -1275,6 +1337,10 @@ export default function (view) {
       config.ChunkSeconds = parseInt(view.querySelector('#ChunkSeconds').value, 10) || 45;
       config.CacheRetentionDays = parseInt(view.querySelector('#CacheRetentionDays').value, 10) || 7;
       config.MaxConcurrentJobs = parseInt(view.querySelector('#MaxConcurrentJobs').value, 10) || 1;
+      const scaleSlider = view.querySelector('#PreferredModelScale');
+      if (scaleSlider) {
+        config.PreferredModelScale = scaleSliderIndexToValue(scaleSlider.value);
+      }
       config.PreUpscaleAdminsOnly = view.querySelector('#PreUpscaleAdminsOnly').checked;
 
       config.BatchScheduleWindow = {

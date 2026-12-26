@@ -199,6 +199,17 @@ public sealed class ModelRecommender
             if (!item.Spec.Builtin)
             {
                 rank += 30;
+                if (config.PreferredModelScale is 2 or 3 or 4)
+                {
+                    if (item.Spec.Scale == config.PreferredModelScale)
+                    {
+                        rank += 50;
+                    }
+                    else
+                    {
+                        rank -= 15;
+                    }
+                }
             }
 
             if (item.Installed)
@@ -233,7 +244,10 @@ public sealed class ModelRecommender
 
         WorkerModelStatus winner = ordered[0].Model;
         List<string> alternatives = ordered.Skip(1).Take(3).Select(x => x.Model.Spec.Id).ToList();
-        return BuildResult(winner, classification, source, mode, qualityTier, benchmarks, alternatives, null);
+        string? scaleNote = config.PreferredModelScale is 2 or 3 or 4 && winner.Spec.Scale == config.PreferredModelScale
+            ? $"{config.PreferredModelScale}x preferred scale"
+            : null;
+        return BuildResult(winner, classification, source, mode, qualityTier, benchmarks, alternatives, scaleNote);
     }
 
     public static bool IsCompressedSource(SourceVideoMetrics source)

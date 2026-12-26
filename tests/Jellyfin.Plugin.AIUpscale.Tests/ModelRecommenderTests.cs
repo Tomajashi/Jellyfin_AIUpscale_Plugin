@@ -310,4 +310,80 @@ public class ModelRecommenderTests
 
         Assert.Equal("2x_digitalfilm_superultracompact", rec.RecommendedModelId);
     }
+
+    [Fact]
+    public void Recommend_RespectsPreferredModelScaleMultiplier()
+    {
+        var cls = new ContentClassificationResult
+        {
+            ContentClass = ContentClass.Animation,
+            Score = 70,
+            Reasons = ["genre Anime (+70)"]
+        };
+
+        List<WorkerModelStatus> catalog =
+        [
+            new()
+            {
+                Installed = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "2x_hfa2k_span",
+                    Name = "2x HFA2k SPAN (Anime)",
+                    Architecture = "SPAN",
+                    Scale = 2,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["compressed", "clean"]
+                }
+            },
+            new()
+            {
+                Installed = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "3x_realcugan_conservative",
+                    Name = "Real-CUGAN 3x Conservative (Anime)",
+                    Architecture = "RealCUGAN",
+                    Scale = 3,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["clean", "compressed"]
+                }
+            },
+            new()
+            {
+                Installed = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "4x_animesharp",
+                    Name = "4x AnimeSharp (ESRGAN)",
+                    Architecture = "ESRGAN",
+                    Scale = 4,
+                    ContentType = "animation",
+                    SpeedTier = "quality",
+                    DegradationTags = ["clean", "compressed"]
+                }
+            }
+        ];
+
+        var source = new SourceVideoMetrics { Width = 1280, Height = 720, Fps = 24.0, BitrateBps = 2_000_000 };
+
+        // Default (0 = Auto) picks quality-tier 4x_animesharp for PreUpscale
+        ModelRecommendationResult autoRec = _recommender.Recommend(
+            cls, source, UpscaleMode.PreUpscale, catalog, [], new PluginConfiguration { PreferredModelScale = 0 });
+        Assert.Equal("4x_animesharp", autoRec.RecommendedModelId);
+
+        // PreferredModelScale = 2 steers Auto selection to the 2x model
+        ModelRecommendationResult rec2x = _recommender.Recommend(
+            cls, source, UpscaleMode.PreUpscale, catalog, [], new PluginConfiguration { PreferredModelScale = 2 });
+        Assert.Equal("2x_hfa2k_span", rec2x.RecommendedModelId);
+        Assert.Contains("2x preferred scale", rec2x.Explanation);
+
+        // PreferredModelScale = 3 steers Auto selection to the 3x model
+        ModelRecommendationResult rec3x = _recommender.Recommend(
+            cls, source, UpscaleMode.PreUpscale, catalog, [], new PluginConfiguration { PreferredModelScale = 3 });
+        Assert.Equal("3x_realcugan_conservative", rec3x.RecommendedModelId);
+        Assert.Contains("3x preferred scale", rec3x.Explanation);
+    }
 }

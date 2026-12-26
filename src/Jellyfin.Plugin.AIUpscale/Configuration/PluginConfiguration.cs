@@ -75,6 +75,12 @@ public class PluginConfiguration : BasePluginConfiguration
     public string LiveActionModelId { get; set; } = "auto";
 
     /// <summary>
+    /// Gets or sets the preferred AI model scale multiplier (0 = Auto, 2 = 2x, 3 = 3x, 4 = 4x)
+    /// used by automatic model recommendation when no explicit model override is configured.
+    /// </summary>
+    public int PreferredModelScale { get; set; }
+
+    /// <summary>
     /// Gets or sets where pre-upscaled files are stored.
     /// </summary>
     public OutputMode OutputMode { get; set; } = OutputMode.AlongsideAsVersion;
