@@ -40,6 +40,8 @@ COPY pyproject.toml README.md /app/
 COPY aiupscale_worker /app/aiupscale_worker
 RUN pip install --no-deps .
 
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN groupadd -f render \
     && if id -u ubuntu >/dev/null 2>&1; then userdel -r ubuntu; fi \

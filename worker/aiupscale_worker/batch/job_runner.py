@@ -784,6 +784,17 @@ class BatchJobManager:
                 self._emit("job_progress", manifest)
 
             try:
+                chunk_batch_size = (
+                    2
+                    if (
+                        gpu is not None
+                        and gpu.free_vram_mb >= 14000
+                        and backend.max_batch_size >= 2
+                        and (manifest.source_width or 0) <= 1280
+                        and (manifest.source_height or 0) <= 720
+                    )
+                    else 1
+                )
                 result = run_video_pipeline(
                     manifest.source.path,
                     part_chunk_path,
@@ -800,6 +811,7 @@ class BatchJobManager:
                     start_seconds=chunk.start_seconds,
                     duration_seconds=chunk.duration_seconds if chunk.duration_seconds > 0 else None,
                     metadata=metadata,
+                    batch_size=chunk_batch_size,
                     cancel_event=chunk_cancel,
                     on_progress=_on_frame_progress,
                     extra_output_args=["-f", "matroska"],

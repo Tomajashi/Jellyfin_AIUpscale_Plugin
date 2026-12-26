@@ -33,6 +33,8 @@ public sealed class MediaScanQuery
 
     public int? TargetHeight { get; set; }
 
+    public int? PreferredModelScale { get; set; }
+
     public bool IncludeAiOutputs { get; set; }
 
     public int Offset { get; set; }
@@ -158,6 +160,8 @@ public sealed class BulkEnqueueRequest
     public List<Guid> ItemIds { get; set; } = [];
 
     public int? TargetHeight { get; set; }
+
+    public int? PreferredModelScale { get; set; }
 
     public string? ModelId { get; set; }
 
@@ -341,6 +345,8 @@ public sealed class MediaScanner
             targetHeight = 1080;
         }
 
+        PluginConfiguration effectiveConfig = BuildEffectiveConfigForScale(config, query.PreferredModelScale);
+
         int limit = Math.Clamp(query.Limit <= 0 ? 100 : query.Limit, 1, 500);
         int offset = Math.Max(0, query.Offset);
 
@@ -420,7 +426,7 @@ public sealed class MediaScanner
                 UpscaleMode.PreUpscale,
                 catalog,
                 benchmarks,
-                config);
+                effectiveConfig);
 
             bool hasUpscaledVersion = isAiOutput
                 || completedItemIds.Contains(c.ItemId)
@@ -572,6 +578,28 @@ public sealed class MediaScanner
     /// Computes an aspect-ratio-aware effective vertical resolution so ultrawide 2.39:1 encodes
     /// (e.g. 1920x800 or 3840x1600) are categorized as 1080p / 4K rather than downgraded to 720p.
     /// </summary>
+    /// <summary>
+    /// Returns a configuration view applying an optional Scanner scale multiplier override (2x/3x/4x)
+    /// without mutating the saved plugin configuration.
+    /// </summary>
+    public static PluginConfiguration BuildEffectiveConfigForScale(
+        PluginConfiguration config,
+        int? preferredModelScale)
+    {
+        if (preferredModelScale is not (2 or 3 or 4))
+        {
+            return config;
+        }
+
+        return new PluginConfiguration
+        {
+            DefaultTargetHeight = config.DefaultTargetHeight,
+            PreferredModelScale = preferredModelScale.Value,
+            AnimationModelId = "auto",
+            LiveActionModelId = "auto"
+        };
+    }
+
     public static int ComputeEffectiveHeight(int width, int height)
     {
         if (width <= 0 && height <= 0)

@@ -96,6 +96,7 @@ public class WebAssetsTests
         Assert.Contains("id=\"WorkersDashboardGrid\"", html);
         Assert.Contains("id=\"QueueReassignBar\"", html);
         Assert.Contains("id=\"ScanTargetWorker\"", html);
+        Assert.Contains("id=\"ScanModelScale\"", html);
         Assert.Contains("<th>FPS</th>", html);
         Assert.Contains("formatJobFpsBadge(", js);
 

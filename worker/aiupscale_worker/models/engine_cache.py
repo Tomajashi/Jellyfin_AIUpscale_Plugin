@@ -31,13 +31,13 @@ def select_shape_profile(scale: int, total_vram_mb: int = 0) -> DynamicShapeProf
     while keeping TensorRT engine build memory well under 3 GB.
     """
     if scale >= 4:
-        if total_vram_mb >= 22000:
+        if total_vram_mb >= 16000:
             return DynamicShapeProfile(
-                name="v4_4x_64_to_720p_b2_fp16io",
+                name="v5_4x_64_to_720p_b2_fp16io",
                 min_height=64,
                 min_width=64,
-                opt_height=512,
-                opt_width=512,
+                opt_height=720,
+                opt_width=1280,
                 max_height=720,
                 max_width=1280,
                 max_batch=2,

@@ -1183,6 +1183,7 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] string? search = null,
         [FromQuery] string sortBy = "resolution_asc",
         [FromQuery] int? targetHeight = null,
+        [FromQuery] int? preferredModelScale = null,
         [FromQuery] bool includeAiOutputs = false,
         [FromQuery] int offset = 0,
         [FromQuery] int limit = 100,
@@ -1212,6 +1213,7 @@ public class AIUpscaleController : ControllerBase
             Search = search,
             SortBy = sortBy,
             TargetHeight = targetHeight,
+            PreferredModelScale = preferredModelScale,
             IncludeAiOutputs = includeAiOutputs,
             Offset = offset,
             Limit = limit
@@ -1323,6 +1325,9 @@ public class AIUpscaleController : ControllerBase
             string resolvedModelId = request.ModelId ?? "auto";
             if (useAutoModel)
             {
+                PluginConfiguration effectiveConfig = MediaScanner.BuildEffectiveConfigForScale(
+                    config,
+                    request.PreferredModelScale);
                 ContentClassificationResult cls = _classifier.Classify(ContentMetadataSnapshot.FromBaseItem(item));
                 ModelRecommendationResult rec = _recommender.Recommend(
                     cls,
@@ -1330,7 +1335,7 @@ public class AIUpscaleController : ControllerBase
                     UpscaleMode.PreUpscale,
                     models,
                     benchmarks,
-                    config);
+                    effectiveConfig);
                 resolvedModelId = rec.RecommendedModelId;
             }
 
