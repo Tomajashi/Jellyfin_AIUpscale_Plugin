@@ -84,6 +84,8 @@ public sealed class JobStore
                 error TEXT NULL,
                 worker_name TEXT NULL,
                 worker_url TEXT NULL,
+                preferred_worker_name TEXT NULL,
+                preferred_worker_url TEXT NULL,
                 library_refreshed INTEGER NOT NULL,
                 cache_cleaned INTEGER NOT NULL DEFAULT 0,
                 created_at_utc TEXT NOT NULL,
@@ -158,6 +160,20 @@ public sealed class JobStore
             alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN worker_url TEXT NULL;";
             alter.ExecuteNonQuery();
         }
+
+        if (!existingColumns.Contains("preferred_worker_name"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN preferred_worker_name TEXT NULL;";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("preferred_worker_url"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN preferred_worker_url TEXT NULL;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public void Upsert(UpscaleJob job)
@@ -173,13 +189,13 @@ public sealed class JobStore
                     model_id, backend, precision, target_height, target_width, codec, cq, preset,
                     chunk_seconds, gpu_index, deinterlace, bit_depth, replace_original, bypass_schedule_window,
                     state, progress_percent, completed_chunks, total_chunks,
-                    avg_fps, eta_seconds, error, worker_name, worker_url, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
+                    avg_fps, eta_seconds, error, worker_name, worker_url, preferred_worker_name, preferred_worker_url, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
                 ) VALUES (
                     $id, $item_id, $item_name, $requested_by_user_id, $source_path, $output_path,
                     $model_id, $backend, $precision, $target_height, $target_width, $codec, $cq, $preset,
                     $chunk_seconds, $gpu_index, $deinterlace, $bit_depth, $replace_original, $bypass_schedule_window,
                     $state, $progress_percent, $completed_chunks, $total_chunks,
-                    $avg_fps, $eta_seconds, $error, $worker_name, $worker_url, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
+                    $avg_fps, $eta_seconds, $error, $worker_name, $worker_url, $preferred_worker_name, $preferred_worker_url, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     output_path = excluded.output_path,
@@ -206,6 +222,8 @@ public sealed class JobStore
                     error = excluded.error,
                     worker_name = excluded.worker_name,
                     worker_url = excluded.worker_url,
+                    preferred_worker_name = excluded.preferred_worker_name,
+                    preferred_worker_url = excluded.preferred_worker_url,
                     library_refreshed = excluded.library_refreshed,
                     cache_cleaned = excluded.cache_cleaned,
                     updated_at_utc = excluded.updated_at_utc,
@@ -330,6 +348,8 @@ public sealed class JobStore
         cmd.Parameters.AddWithValue("$error", (object?)job.Error ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$worker_name", (object?)job.WorkerName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$worker_url", (object?)job.WorkerUrl ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$preferred_worker_name", (object?)job.PreferredWorkerName ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$preferred_worker_url", (object?)job.PreferredWorkerUrl ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$library_refreshed", job.LibraryRefreshed ? 1 : 0);
         cmd.Parameters.AddWithValue("$cache_cleaned", job.CacheCleaned ? 1 : 0);
         cmd.Parameters.AddWithValue("$created_at_utc", job.CreatedAtUtc.ToString("O"));
@@ -372,6 +392,8 @@ public sealed class JobStore
             Error = r.IsDBNull(r.GetOrdinal("error")) ? null : r.GetString(r.GetOrdinal("error")),
             WorkerName = r.IsDBNull(r.GetOrdinal("worker_name")) ? null : r.GetString(r.GetOrdinal("worker_name")),
             WorkerUrl = r.IsDBNull(r.GetOrdinal("worker_url")) ? null : r.GetString(r.GetOrdinal("worker_url")),
+            PreferredWorkerName = r.IsDBNull(r.GetOrdinal("preferred_worker_name")) ? null : r.GetString(r.GetOrdinal("preferred_worker_name")),
+            PreferredWorkerUrl = r.IsDBNull(r.GetOrdinal("preferred_worker_url")) ? null : r.GetString(r.GetOrdinal("preferred_worker_url")),
             LibraryRefreshed = r.GetInt32(r.GetOrdinal("library_refreshed")) != 0,
             CacheCleaned = r.GetInt32(r.GetOrdinal("cache_cleaned")) != 0,
             CreatedAtUtc = DateTime.Parse(r.GetString(r.GetOrdinal("created_at_utc"))).ToUniversalTime(),

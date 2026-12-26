@@ -82,7 +82,7 @@ public class WebAssetsTests
         string js = jsReader.ReadToEnd();
 
         // Sub-category tabs and matching tab panels
-        string[] expectedTabs = ["connection", "hardware", "models", "upscaling", "storage", "scanner", "queue"];
+        string[] expectedTabs = ["connection", "workers", "hardware", "models", "upscaling", "storage", "scanner", "queue"];
         foreach (string tab in expectedTabs)
         {
             Assert.Contains($"data-tab=\"{tab}\"", html);
@@ -91,6 +91,11 @@ public class WebAssetsTests
 
         Assert.Contains("AIUpscale/Scanner", js);
         Assert.Contains("AIUpscale/Scanner/Enqueue", js);
+        Assert.Contains("AIUpscale/Jobs/ReassignWorker", js);
+        Assert.Contains("AIUpscale/Workers", js);
+        Assert.Contains("id=\"WorkersDashboardGrid\"", html);
+        Assert.Contains("id=\"QueueReassignBar\"", html);
+        Assert.Contains("id=\"ScanTargetWorker\"", html);
 
         // Green status styling (#4caf50) for Worker reachable indicator & stat card
         Assert.Contains("aiu-status-ok", html);

@@ -209,7 +209,7 @@ public sealed class WorkerEventListener : BackgroundService
                 _logger.LogInformation("Connected to worker '{Name}' event stream at {Uri}.", workerName, wsUri);
                 backoffSeconds = 2;
 
-                await ReceiveLoopAsync(ws, ct).ConfigureAwait(false);
+                await ReceiveLoopAsync(ws, workerName, workerUrl, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -230,7 +230,11 @@ public sealed class WorkerEventListener : BackgroundService
         }
     }
 
-    private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken stoppingToken)
+    private async Task ReceiveLoopAsync(
+        ClientWebSocket ws,
+        string workerName,
+        string workerUrl,
+        CancellationToken stoppingToken)
     {
         byte[] buffer = new byte[8192];
         using var messageBuffer = new MemoryStream();
@@ -277,6 +281,9 @@ public sealed class WorkerEventListener : BackgroundService
             {
                 continue;
             }
+
+            evt.WorkerName = workerName;
+            evt.WorkerUrl = workerUrl;
 
             try
             {

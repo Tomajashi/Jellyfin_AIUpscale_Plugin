@@ -46,6 +46,44 @@ public sealed class EnqueueJobRequest
     /// even outside <see cref="BatchScheduleWindow"/>. Automated library watch rules set this to <c>false</c>.
     /// </summary>
     public bool? BypassScheduleWindow { get; set; }
+
+    /// <summary>
+    /// Optional target worker host URL to pin this job to (must be an enabled batch-capable host).
+    /// Leave null/empty to let the pool split queued jobs automatically across batch workers.
+    /// </summary>
+    public string? PreferredWorkerUrl { get; set; }
+}
+
+/// <summary>
+/// Summary returned after splitting queued batch jobs across online batch-capable worker hosts.
+/// </summary>
+public sealed class QueueDistributionResult
+{
+    public string Mode { get; init; } = "split_balanced";
+
+    public int DistributedCount { get; init; }
+
+    public Dictionary<string, int> AssignmentsByWorker { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public List<string> RealtimeOnlyBlockedWorkers { get; init; } = [];
+}
+
+/// <summary>
+/// Summary returned after bulk-reassigning jobs to a target batch worker host (or Auto).
+/// </summary>
+public sealed class BulkReassignWorkerResult
+{
+    public int ReassignedCount { get; init; }
+
+    public int MigratedActiveCount { get; init; }
+
+    public int SkippedCount { get; init; }
+
+    public string? TargetWorkerName { get; init; }
+
+    public string? TargetWorkerUrl { get; init; }
+
+    public List<string> SkippedReasons { get; init; } = [];
 }
 
 /// <summary>
@@ -164,6 +202,39 @@ public sealed class JobManager
             codec: codec,
             overrideMode: effectiveOutputMode);
 
+        string? preferredWorkerUrl = null;
+        string? preferredWorkerName = null;
+        if (!string.IsNullOrWhiteSpace(request.PreferredWorkerUrl))
+        {
+            WorkerNodeConfig? pinned = _poolRouter?.FindNodeByUrl(request.PreferredWorkerUrl);
+            if (pinned is not null)
+            {
+                if (!pinned.Enabled)
+                {
+                    throw new InvalidOperationException($"Worker '{pinned.Name}' is disabled and cannot accept queued jobs.");
+                }
+
+                if (!pinned.AllowBatch)
+                {
+                    throw new InvalidOperationException($"Worker '{pinned.Name}' is locked to Real-Time Only and cannot accept batch queue jobs.");
+                }
+
+                if (pinned.MaxTargetHeight > 0 && targetHeight > pinned.MaxTargetHeight)
+                {
+                    throw new InvalidOperationException(
+                        $"Worker '{pinned.Name}' is limited to {pinned.MaxTargetHeight}p max target height (job targets {targetHeight}p).");
+                }
+
+                preferredWorkerUrl = pinned.GetEffectiveUrl();
+                preferredWorkerName = pinned.Name;
+            }
+            else
+            {
+                preferredWorkerUrl = request.PreferredWorkerUrl.Trim().TrimEnd('/');
+                preferredWorkerName = preferredWorkerUrl;
+            }
+        }
+
         var job = new UpscaleJob
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -186,6 +257,8 @@ public sealed class JobManager
             BitDepth = bitDepth,
             ReplaceOriginal = effectiveOutputMode == OutputMode.ReplaceOriginalWithTrash,
             BypassScheduleWindow = request.BypassScheduleWindow ?? true,
+            PreferredWorkerName = preferredWorkerName,
+            PreferredWorkerUrl = preferredWorkerUrl,
             State = UpscaleJobState.Queued
         };
 
@@ -526,6 +599,444 @@ public sealed class JobManager
     }
 
     /// <summary>
+    /// Assigns (or clears when <paramref name="workerUrl"/> is null/empty) a target batch worker host
+    /// for any non-completed job, including actively running jobs (which are cleanly stopped on the
+    /// current host with chunk cache preserved and immediately queued for the new host).
+    /// Strictly rejects hosts locked to Real-Time Only.
+    /// </summary>
+    public async Task<UpscaleJob?> AssignJobWorkerAsync(
+        string jobId,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+    {
+        UpscaleJob? job = _store.GetById(jobId);
+        if (job is null)
+        {
+            return null;
+        }
+
+        if (job.State == UpscaleJobState.Completed)
+        {
+            throw new InvalidOperationException("Cannot reassign a completed job.");
+        }
+
+        string? targetUrl = null;
+        string? targetName = null;
+        if (!string.IsNullOrWhiteSpace(workerUrl))
+        {
+            WorkerNodeConfig target = ValidateBatchTargetWorker(workerUrl, job.TargetHeight);
+            targetUrl = target.GetEffectiveUrl();
+            targetName = target.Name;
+        }
+
+        if (job.IsActiveOnWorker)
+        {
+            string? currentUrl = job.WorkerUrl?.Trim().TrimEnd('/');
+            bool sameActiveWorker = !string.IsNullOrWhiteSpace(targetUrl) &&
+                !string.IsNullOrWhiteSpace(currentUrl) &&
+                string.Equals(currentUrl, targetUrl, StringComparison.OrdinalIgnoreCase);
+
+            if (sameActiveWorker)
+            {
+                job.PreferredWorkerUrl = targetUrl;
+                job.PreferredWorkerName = targetName;
+                _store.Upsert(job);
+                return job;
+            }
+
+            // Stop active execution on the previous worker (keeping chunk cache intact) before migrating.
+            try
+            {
+                await _worker
+                    .CancelBatchJobAsync(job.Id, deleteCache: false, currentUrl, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Cancel on previous worker {OldWorker} failed while reassigning active job {JobId}; continuing reassignment.",
+                    job.WorkerName ?? currentUrl ?? "unknown",
+                    job.Id);
+            }
+
+            job.WorkerUrl = null;
+            job.WorkerName = null;
+            job.Error = null;
+            job.AvgFps = 0.0;
+            job.EtaSeconds = null;
+            job.State = UpscaleJobState.Queued;
+        }
+
+        job.PreferredWorkerUrl = targetUrl;
+        job.PreferredWorkerName = targetName;
+        _store.Upsert(job);
+
+        try
+        {
+            await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Immediate dispatch after reassigning job {JobId} skipped.", jobId);
+        }
+
+        return _store.GetById(jobId) ?? job;
+    }
+
+    /// <summary>
+    /// Bulk-reassigns matching jobs (by explicit <paramref name="jobIds"/> or optional <paramref name="sourceWorkerUrl"/>)
+    /// to <paramref name="targetWorkerUrl"/> (or Auto when null/empty), strictly excluding Real-Time Only hosts.
+    /// </summary>
+    public async Task<BulkReassignWorkerResult> ReassignJobsWorkerAsync(
+        string? targetWorkerUrl,
+        IEnumerable<string>? jobIds = null,
+        string? sourceWorkerUrl = null,
+        bool includeActive = false,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerNodeConfig? targetNode = null;
+        string? normalizedTargetUrl = null;
+        string? targetName = null;
+        if (!string.IsNullOrWhiteSpace(targetWorkerUrl))
+        {
+            targetNode = ValidateBatchTargetWorker(targetWorkerUrl, requiredTargetHeight: 0);
+            normalizedTargetUrl = targetNode.GetEffectiveUrl();
+            targetName = targetNode.Name;
+        }
+
+        HashSet<string>? explicitIds = jobIds is not null
+            ? jobIds.Where(IsValidJobId).ToHashSet(StringComparer.Ordinal)
+            : null;
+        if (explicitIds is { Count: 0 })
+        {
+            explicitIds = null;
+        }
+
+        string? normalizedSourceUrl = string.IsNullOrWhiteSpace(sourceWorkerUrl)
+            ? null
+            : sourceWorkerUrl.Trim().TrimEnd('/');
+
+        List<UpscaleJob> candidates = _store.GetAll()
+            .Where(j => j.State != UpscaleJobState.Completed)
+            .Where(j =>
+            {
+                if (explicitIds is not null)
+                {
+                    return explicitIds.Contains(j.Id);
+                }
+
+                bool stateEligible = j.State is UpscaleJobState.Queued or UpscaleJobState.Interrupted or UpscaleJobState.Paused
+                    || (includeActive && j.IsActiveOnWorker);
+                if (!stateEligible)
+                {
+                    return false;
+                }
+
+                if (normalizedSourceUrl is not null)
+                {
+                    string? activeUrl = j.WorkerUrl?.Trim().TrimEnd('/');
+                    string? prefUrl = j.PreferredWorkerUrl?.Trim().TrimEnd('/');
+                    return string.Equals(activeUrl, normalizedSourceUrl, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prefUrl, normalizedSourceUrl, StringComparison.OrdinalIgnoreCase);
+                }
+
+                return true;
+            })
+            .ToList();
+
+        int reassigned = 0;
+        int migratedActive = 0;
+        var skippedReasons = new List<string>();
+
+        foreach (UpscaleJob job in candidates)
+        {
+            if (targetNode is not null && !targetNode.CanHandleBatchJob(job.TargetHeight))
+            {
+                skippedReasons.Add(
+                    $"'{job.ItemName}' targets {job.TargetHeight}p which exceeds {targetNode.Name}'s {targetNode.MaxTargetHeight}p limit.");
+                continue;
+            }
+
+            if (job.IsActiveOnWorker)
+            {
+                string? currentUrl = job.WorkerUrl?.Trim().TrimEnd('/');
+                if (!string.IsNullOrWhiteSpace(normalizedTargetUrl) &&
+                    !string.IsNullOrWhiteSpace(currentUrl) &&
+                    string.Equals(currentUrl, normalizedTargetUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    job.PreferredWorkerUrl = normalizedTargetUrl;
+                    job.PreferredWorkerName = targetName;
+                    _store.Upsert(job);
+                    reassigned++;
+                    continue;
+                }
+
+                try
+                {
+                    await _worker
+                        .CancelBatchJobAsync(job.Id, deleteCache: false, currentUrl, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Cancel on previous worker {OldWorker} failed during bulk reassignment of job {JobId}.",
+                        job.WorkerName ?? currentUrl ?? "unknown",
+                        job.Id);
+                }
+
+                job.WorkerUrl = null;
+                job.WorkerName = null;
+                job.Error = null;
+                job.AvgFps = 0.0;
+                job.EtaSeconds = null;
+                job.State = UpscaleJobState.Queued;
+                migratedActive++;
+            }
+
+            job.PreferredWorkerUrl = normalizedTargetUrl;
+            job.PreferredWorkerName = targetName;
+            _store.Upsert(job);
+            reassigned++;
+        }
+
+        if (reassigned > 0)
+        {
+            try
+            {
+                await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Immediate dispatch after bulk worker reassignment skipped.");
+            }
+        }
+
+        return new BulkReassignWorkerResult
+        {
+            ReassignedCount = reassigned,
+            MigratedActiveCount = migratedActive,
+            SkippedCount = skippedReasons.Count,
+            TargetWorkerName = targetName,
+            TargetWorkerUrl = normalizedTargetUrl,
+            SkippedReasons = skippedReasons
+        };
+    }
+
+    private WorkerNodeConfig ValidateBatchTargetWorker(string workerUrl, int requiredTargetHeight)
+    {
+        WorkerNodeConfig? target = _poolRouter?.FindNodeByUrl(workerUrl);
+        if (target is null)
+        {
+            throw new InvalidOperationException($"Worker host '{workerUrl}' was not found in the configured worker pool.");
+        }
+
+        if (!target.Enabled)
+        {
+            throw new InvalidOperationException($"Worker '{target.Name}' is disabled.");
+        }
+
+        if (!target.AllowBatch)
+        {
+            throw new InvalidOperationException($"Worker '{target.Name}' is locked to Real-Time Only and cannot accept batch queue jobs.");
+        }
+
+        if (requiredTargetHeight > 0 && target.MaxTargetHeight > 0 && requiredTargetHeight > target.MaxTargetHeight)
+        {
+            throw new InvalidOperationException(
+                $"Worker '{target.Name}' is limited to {target.MaxTargetHeight}p max target height (job targets {requiredTargetHeight}p).");
+        }
+
+        return target;
+    }
+
+    /// <summary>
+    /// Explicitly splits all currently queued/interrupted jobs across eligible batch-capable worker hosts
+    /// according to <paramref name="modeOverride"/> (or <see cref="PluginConfiguration.QueueDistributionMode"/>),
+    /// strictly excluding workers locked to Real-Time Only, then immediately dispatches ready slots.
+    /// Pass <c>"auto"</c> or <c>"clear"</c> to clear pre-assignments back to dynamic pool dispatch.
+    /// </summary>
+    public async Task<QueueDistributionResult> DistributeQueuedJobsAsync(
+        string? modeOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        PluginConfiguration config = _configProvider();
+        string rawMode = (modeOverride ?? config.QueueDistributionMode ?? "split_balanced").Trim().ToLowerInvariant();
+        bool clearOnly = rawMode is "auto" or "clear";
+        string effectiveMode = clearOnly ? "auto" : WorkerPoolRouter.NormalizeDistributionMode(rawMode);
+
+        List<WorkerNodeConfig> allEnabled = _poolRouter?.GetConfiguredNodes() ?? [];
+        List<string> blockedRtOnly = allEnabled
+            .Where(n => !n.AllowBatch)
+            .Select(n => n.Name)
+            .ToList();
+
+        List<UpscaleJob> allJobs = _store.GetAll();
+        List<UpscaleJob> queuedJobs = allJobs
+            .Where(j => j.State is UpscaleJobState.Queued or UpscaleJobState.Interrupted)
+            .OrderBy(j => j.State == UpscaleJobState.Interrupted ? 0 : 1)
+            .ThenBy(j => j.CreatedAtUtc)
+            .ToList();
+
+        var assignmentsByWorker = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        if (clearOnly)
+        {
+            foreach (UpscaleJob job in queuedJobs)
+            {
+                job.PreferredWorkerUrl = null;
+                job.PreferredWorkerName = null;
+                _store.Upsert(job);
+            }
+
+            try
+            {
+                await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Immediate dispatch after clearing worker assignments skipped.");
+            }
+
+            return new QueueDistributionResult
+            {
+                Mode = "auto",
+                DistributedCount = queuedJobs.Count,
+                AssignmentsByWorker = assignmentsByWorker,
+                RealtimeOnlyBlockedWorkers = blockedRtOnly
+            };
+        }
+
+        List<WorkerNodeConfig> batchHosts = _poolRouter is not null
+            ? await _poolRouter.GetOnlineBatchWorkersAsync(cancellationToken).ConfigureAwait(false)
+            : [];
+        if (batchHosts.Count == 0 && _poolRouter is not null)
+        {
+            // If all batch hosts are momentarily offline, still allow planning the split across enabled batch hosts
+            // (strictly excluding Real-Time Only hosts).
+            batchHosts = _poolRouter.GetBatchCapableNodes();
+        }
+
+        if (batchHosts.Count == 0)
+        {
+            // Clear any stale pins to Real-Time Only workers.
+            foreach (UpscaleJob job in queuedJobs)
+            {
+                if (!string.IsNullOrWhiteSpace(job.PreferredWorkerUrl))
+                {
+                    job.PreferredWorkerUrl = null;
+                    job.PreferredWorkerName = null;
+                    _store.Upsert(job);
+                }
+            }
+
+            return new QueueDistributionResult
+            {
+                Mode = effectiveMode,
+                DistributedCount = 0,
+                AssignmentsByWorker = assignmentsByWorker,
+                RealtimeOnlyBlockedWorkers = blockedRtOnly
+            };
+        }
+
+        // Track currently active load per batch host so balanced/weighted splits account for in-flight jobs.
+        var assignedLoad = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (WorkerNodeConfig host in batchHosts)
+        {
+            string url = host.GetEffectiveUrl();
+            int active = allJobs.Count(j =>
+                j.IsActiveOnWorker &&
+                string.Equals(j.WorkerUrl?.TrimEnd('/'), url, StringComparison.OrdinalIgnoreCase));
+            assignedLoad[url] = active;
+        }
+
+        int rrIndex = 0;
+        int distributedCount = 0;
+        foreach (UpscaleJob job in queuedJobs)
+        {
+            List<WorkerNodeConfig> compatibleHosts = batchHosts
+                .Where(h => h.CanHandleBatchJob(job.TargetHeight))
+                .ToList();
+            if (compatibleHosts.Count == 0)
+            {
+                continue;
+            }
+
+            WorkerNodeConfig chosen;
+            if (string.Equals(effectiveMode, "single_worker", StringComparison.Ordinal))
+            {
+                chosen = compatibleHosts[0];
+            }
+            else if (string.Equals(effectiveMode, "split_round_robin", StringComparison.Ordinal))
+            {
+                chosen = compatibleHosts[rrIndex % compatibleHosts.Count];
+                rrIndex++;
+            }
+            else if (string.Equals(effectiveMode, "split_weighted", StringComparison.Ordinal))
+            {
+                chosen = compatibleHosts
+                    .OrderBy(h => (double)assignedLoad[h.GetEffectiveUrl()] / Math.Max(1, h.MaxConcurrentJobs))
+                    .ThenByDescending(h => Math.Max(1, h.MaxConcurrentJobs))
+                    .ThenBy(h => h.Priority)
+                    .First();
+            }
+            else if (string.Equals(effectiveMode, "priority_fill", StringComparison.Ordinal))
+            {
+                WorkerNodeConfig? underCap = compatibleHosts
+                    .OrderBy(h => h.Priority)
+                    .FirstOrDefault(h => assignedLoad[h.GetEffectiveUrl()] < Math.Max(1, h.MaxConcurrentJobs));
+                chosen = underCap ?? compatibleHosts
+                    .OrderBy(h => assignedLoad[h.GetEffectiveUrl()])
+                    .ThenBy(h => h.Priority)
+                    .First();
+            }
+            else
+            {
+                // split_balanced: keep active + queued count evenly balanced across all compatible batch hosts
+                chosen = compatibleHosts
+                    .OrderBy(h => assignedLoad[h.GetEffectiveUrl()])
+                    .ThenBy(h => (double)assignedLoad[h.GetEffectiveUrl()] / Math.Max(1, h.MaxConcurrentJobs))
+                    .ThenBy(h => h.Priority)
+                    .First();
+            }
+
+            string chosenUrl = chosen.GetEffectiveUrl();
+            job.PreferredWorkerUrl = chosenUrl;
+            job.PreferredWorkerName = chosen.Name;
+            _store.Upsert(job);
+
+            assignedLoad[chosenUrl] = assignedLoad.GetValueOrDefault(chosenUrl, 0) + 1;
+            assignmentsByWorker[chosen.Name] = assignmentsByWorker.GetValueOrDefault(chosen.Name, 0) + 1;
+            distributedCount++;
+        }
+
+        try
+        {
+            await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Immediate dispatch after distributing queue failed; scheduled task will retry.");
+        }
+
+        _logger.LogInformation(
+            "Distributed {Count} queued job(s) across {HostCount} batch worker(s) using mode '{Mode}'.",
+            distributedCount,
+            batchHosts.Count,
+            effectiveMode);
+
+        return new QueueDistributionResult
+        {
+            Mode = effectiveMode,
+            DistributedCount = distributedCount,
+            AssignmentsByWorker = assignmentsByWorker,
+            RealtimeOnlyBlockedWorkers = blockedRtOnly
+        };
+    }
+
+    /// <summary>
     /// Applies a real-time job update pushed over the worker's <c>WS /events</c> stream,
     /// immediately refreshing the item's parent folder on completion and dispatching the next queued job.
     /// </summary>
@@ -543,6 +1054,24 @@ public sealed class JobManager
         if (job is null)
         {
             return false;
+        }
+
+        // Ignore stale events arriving from a previous worker after live reassignment.
+        if (!string.IsNullOrWhiteSpace(evt.WorkerUrl))
+        {
+            string evtUrl = evt.WorkerUrl.Trim().TrimEnd('/');
+            if (!string.IsNullOrWhiteSpace(job.WorkerUrl) &&
+                !string.Equals(job.WorkerUrl.Trim().TrimEnd('/'), evtUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (job.State == UpscaleJobState.Queued &&
+                !string.IsNullOrWhiteSpace(job.PreferredWorkerUrl) &&
+                !string.Equals(job.PreferredWorkerUrl.Trim().TrimEnd('/'), evtUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(evt.State))
@@ -668,11 +1197,14 @@ public sealed class JobManager
             {
                 if (workerMap.TryGetValue(job.Id, out WorkerJobManifest? remote))
                 {
-                    // Do not let a stale terminal/paused worker record overwrite a job that was just
-                    // explicitly resumed or retried locally; Step 2 will re-submit it to the worker.
+                    // Do not let a stale terminal/paused worker record or old-worker record overwrite a job
+                    // that was just resumed, retried, or reassigned locally; Step 2 will dispatch it.
                     UpscaleJobState remoteState = UpscaleJob.ParseWorkerState(remote.State);
                     if (job.State == UpscaleJobState.Queued &&
-                        remoteState is UpscaleJobState.Cancelled or UpscaleJobState.Failed or UpscaleJobState.Paused)
+                        (remoteState is UpscaleJobState.Cancelled or UpscaleJobState.Failed or UpscaleJobState.Paused ||
+                         (!string.IsNullOrWhiteSpace(job.PreferredWorkerUrl) &&
+                          !string.IsNullOrWhiteSpace(remote.WorkerUrl) &&
+                          !string.Equals(job.PreferredWorkerUrl.TrimEnd('/'), remote.WorkerUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))))
                     {
                         continue;
                     }
@@ -731,8 +1263,73 @@ public sealed class JobManager
                     activeJobsByNode[key] = activeJobsByNode.GetValueOrDefault(key, 0) + 1;
                 }
 
+                string distributionMode = WorkerPoolRouter.NormalizeDistributionMode(config.QueueDistributionMode);
+
                 foreach (UpscaleJob job in dispatchCandidates)
                 {
+                    // 1. Honor explicit per-job worker assignment (created by manual pinning or Split Queue),
+                    //    strictly enforcing that Real-Time Only hosts (AllowBatch == false) NEVER accept batch jobs.
+                    if (!string.IsNullOrWhiteSpace(job.PreferredWorkerUrl))
+                    {
+                        WorkerNodeConfig? pinnedNode = _poolRouter.FindNodeByUrl(job.PreferredWorkerUrl);
+                        if (pinnedNode is null || !pinnedNode.CanHandleBatchJob(job.TargetHeight))
+                        {
+                            // Host was removed, disabled, locked to Real-Time Only, or capped below job height:
+                            // clear invalid pin so another compatible batch host can take the job instead.
+                            job.PreferredWorkerUrl = null;
+                            job.PreferredWorkerName = null;
+                            _store.Upsert(job);
+                        }
+                        else
+                        {
+                            string pinnedUrl = pinnedNode.GetEffectiveUrl();
+                            bool pinnedOnline =
+                                snapshot.OnlineWorkerUrls.Count == 0 ||
+                                snapshot.OnlineWorkerUrls.Contains(pinnedUrl);
+                            int pinnedActive = activeJobsByNode.GetValueOrDefault(pinnedUrl, 0);
+                            int pinnedCap = Math.Max(1, pinnedNode.MaxConcurrentJobs);
+
+                            if (!pinnedOnline || pinnedActive >= pinnedCap)
+                            {
+                                // Leave this job queued for its assigned host; continue checking other jobs
+                                // assigned to other batch hosts that may have free slots!
+                                continue;
+                            }
+
+                            try
+                            {
+                                WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config, pinnedNode);
+                                WorkerJobManifest submitted = await _worker
+                                    .SubmitBatchJobAsync(createReq, pinnedNode, cancellationToken)
+                                    .ConfigureAwait(false);
+
+                                ApplyWorkerManifest(job, submitted);
+                                job.WorkerName = submitted.WorkerName ?? pinnedNode.Name;
+                                job.WorkerUrl = submitted.WorkerUrl ?? pinnedUrl;
+                                if (job.State == UpscaleJobState.Queued)
+                                {
+                                    job.State = UpscaleJobState.Processing;
+                                }
+
+                                _store.Upsert(job);
+                                activeJobsByNode[pinnedUrl] = pinnedActive + 1;
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogWarning(
+                                    ex,
+                                    "Failed to dispatch pinned upscale job {JobId} to worker {Worker} ({Url}).",
+                                    job.Id,
+                                    pinnedNode.Name,
+                                    pinnedUrl);
+                                job.Error = ex.Message;
+                                _store.Upsert(job);
+                            }
+
+                            continue;
+                        }
+                    }
+
                     var failedNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     bool dispatched = false;
                     Exception? lastError = null;
@@ -740,7 +1337,12 @@ public sealed class JobManager
                     while (true)
                     {
                         WorkerNodeConfig? targetNode = await _poolRouter
-                            .SelectBatchWorkerAsync(activeJobsByNode, failedNodes, cancellationToken)
+                            .SelectBatchWorkerAsync(
+                                activeJobsByNode,
+                                failedNodes,
+                                distributionMode,
+                                cancellationToken,
+                                requiredTargetHeight: job.TargetHeight)
                             .ConfigureAwait(false);
                         if (targetNode is null)
                         {
@@ -750,7 +1352,7 @@ public sealed class JobManager
                         string nodeUrl = targetNode.GetEffectiveUrl();
                         try
                         {
-                            WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config);
+                            WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config, targetNode);
                             WorkerJobManifest submitted = await _worker
                                 .SubmitBatchJobAsync(createReq, targetNode, cancellationToken)
                                 .ConfigureAwait(false);
@@ -781,18 +1383,10 @@ public sealed class JobManager
                         }
                     }
 
-                    if (!dispatched)
+                    if (!dispatched && lastError is not null)
                     {
-                        if (lastError is not null)
-                        {
-                            job.Error = lastError.Message;
-                            _store.Upsert(job);
-                        }
-                        else
-                        {
-                            // All online batch workers are at capacity; stop iterating remaining queued jobs.
-                            break;
-                        }
+                        job.Error = lastError.Message;
+                        _store.Upsert(job);
                     }
                 }
             }
@@ -857,8 +1451,29 @@ public sealed class JobManager
         }
     }
 
-    private static WorkerCreateJobRequest BuildCreateJobRequest(UpscaleJob job, PluginConfiguration config)
-        => new()
+    private static WorkerCreateJobRequest BuildCreateJobRequest(
+        UpscaleJob job,
+        PluginConfiguration config,
+        WorkerNodeConfig? targetNode = null)
+    {
+        string precision = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.Precision)
+            ? targetNode.Precision.Trim()
+            : job.Precision;
+        string codec = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.PreferredCodec)
+            ? targetNode.PreferredCodec.Trim()
+            : job.Codec;
+        string preset = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.PreferredPreset)
+            ? targetNode.PreferredPreset.Trim()
+            : job.Preset;
+        int chunkSeconds = targetNode is not null && targetNode.ChunkSeconds > 0
+            ? Math.Clamp(targetNode.ChunkSeconds, 5, 600)
+            : job.ChunkSeconds;
+        int gpuIndex = targetNode is not null && targetNode.GpuIndex >= 0
+            ? targetNode.GpuIndex
+            : job.GpuIndex;
+        bool allowCpuFallback = targetNode?.AllowCpuEncodeFallback ?? config.AllowCpuEncodeFallback;
+
+        return new WorkerCreateJobRequest
         {
             JobId = job.Id,
             SourcePath = job.SourcePath,
@@ -868,15 +1483,15 @@ public sealed class JobManager
             {
                 ModelId = job.ModelId,
                 Backend = job.Backend,
-                Precision = job.Precision,
+                Precision = precision,
                 TargetHeight = job.TargetHeight,
                 TargetWidth = job.TargetWidth,
-                Codec = job.Codec,
+                Codec = codec,
                 Cq = job.Cq,
-                Preset = job.Preset,
-                ChunkSeconds = job.ChunkSeconds,
-                AllowCpuFallback = config.AllowCpuEncodeFallback,
-                GpuIndex = job.GpuIndex,
+                Preset = preset,
+                ChunkSeconds = chunkSeconds,
+                AllowCpuFallback = allowCpuFallback,
+                GpuIndex = gpuIndex,
                 Deinterlace = string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace,
                 BitDepth = string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth,
                 ReplaceOriginal = job.ReplaceOriginal,
@@ -886,6 +1501,7 @@ public sealed class JobManager
                 TrashRetentionDays = Math.Max(0, config.TrashRetentionDays)
             }
         };
+    }
 
     private static void ApplyWorkerManifest(UpscaleJob job, WorkerJobManifest remote)
     {

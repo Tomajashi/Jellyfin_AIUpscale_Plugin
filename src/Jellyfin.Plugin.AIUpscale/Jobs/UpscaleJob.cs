@@ -80,6 +80,10 @@ public sealed class UpscaleJob
 
     public string? WorkerUrl { get; set; }
 
+    public string? PreferredWorkerName { get; set; }
+
+    public string? PreferredWorkerUrl { get; set; }
+
     public bool LibraryRefreshed { get; set; }
 
     public bool CacheCleaned { get; set; }

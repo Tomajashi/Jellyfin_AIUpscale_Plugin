@@ -186,25 +186,42 @@ public sealed class WorkerPoolRouter
     }
 
     /// <summary>
+    /// Returns the lowest-latency online worker that permits real-time sessions, or <c>null</c>
+    /// when all configured workers disallow real-time playback.
+    /// </summary>
+    public async Task<WorkerNodeConfig?> TrySelectRealtimeWorkerAsync(CancellationToken cancellationToken = default)
+    {
+        List<WorkerNodeConfig> candidates = await SelectRealtimeWorkerCandidatesAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return candidates.Count > 0 ? candidates[0] : null;
+    }
+
+    /// <summary>
     /// Returns the lowest-latency online worker that permits real-time sessions.
     /// </summary>
     public async Task<WorkerNodeConfig> SelectRealtimeWorkerAsync(CancellationToken cancellationToken = default)
     {
-        List<WorkerNodeConfig> candidates = await SelectRealtimeWorkerCandidatesAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return candidates[0];
+        WorkerNodeConfig? selected = await TrySelectRealtimeWorkerAsync(cancellationToken).ConfigureAwait(false);
+        return selected ?? throw new InvalidOperationException("No enabled worker host allows real-time playback.");
     }
 
     /// <summary>
     /// Returns all candidate real-time workers ordered by online status, lowest latency, and priority.
+    /// Strictly excludes workers with <see cref="WorkerNodeConfig.AllowRealtime"/> set to <c>false</c>.
     /// </summary>
     public async Task<List<WorkerNodeConfig>> SelectRealtimeWorkerCandidatesAsync(
         CancellationToken cancellationToken = default)
     {
         List<WorkerNodeConfig> nodes = GetConfiguredNodes();
-        if (nodes.Count == 1)
+        List<WorkerNodeConfig> rtCapable = nodes.Where(n => n.AllowRealtime).ToList();
+        if (rtCapable.Count == 0)
         {
-            return nodes;
+            return [];
+        }
+
+        if (rtCapable.Count == 1)
+        {
+            return rtCapable;
         }
 
         List<WorkerPoolNodeStatus> statuses = await GetPoolStatusAsync(false, cancellationToken).ConfigureAwait(false);
@@ -212,19 +229,13 @@ public sealed class WorkerPoolRouter
             .Where(s => s.Online && s.AllowRealtime)
             .OrderBy(s => s.LatencyMs ?? double.MaxValue)
             .ThenBy(s => s.Priority)
-            .Select(s => nodes.FirstOrDefault(n =>
+            .Select(s => rtCapable.FirstOrDefault(n =>
                 string.Equals(n.GetEffectiveUrl(), s.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
             .Where(n => n is not null)
             .Select(n => n!)
             .ToList();
 
-        if (online.Count > 0)
-        {
-            return online;
-        }
-
-        List<WorkerNodeConfig> configuredRt = nodes.Where(n => n.AllowRealtime).ToList();
-        return configuredRt.Count > 0 ? configuredRt : [nodes[0]];
+        return online.Count > 0 ? online : rtCapable;
     }
 
     /// <summary>
@@ -265,55 +276,89 @@ public sealed class WorkerPoolRouter
     }
 
     /// <summary>
+    /// Returns all enabled batch-capable workers (strictly excluding Real-Time Only hosts with <c>AllowBatch == false</c>).
+    /// </summary>
+    public List<WorkerNodeConfig> GetBatchCapableNodes()
+        => GetConfiguredNodes().Where(n => n.AllowBatch).ToList();
+
+    /// <summary>
+    /// Returns all currently online enabled batch-capable workers ordered by priority then latency.
+    /// Strictly excludes workers blocked as Real-Time Only (<c>AllowBatch == false</c>).
+    /// </summary>
+    public async Task<List<WorkerNodeConfig>> GetOnlineBatchWorkersAsync(CancellationToken cancellationToken = default)
+    {
+        List<WorkerNodeConfig> batchNodes = GetBatchCapableNodes();
+        if (batchNodes.Count == 0)
+        {
+            return [];
+        }
+
+        List<WorkerPoolNodeStatus> statuses = await GetPoolStatusAsync(false, cancellationToken).ConfigureAwait(false);
+        return statuses
+            .Where(s => s.Online && s.AllowBatch)
+            .OrderBy(s => s.Priority)
+            .ThenBy(s => s.LatencyMs ?? double.MaxValue)
+            .Select(s => batchNodes.FirstOrDefault(n =>
+                string.Equals(n.GetEffectiveUrl(), s.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+            .Where(n => n is not null)
+            .Select(n => n!)
+            .ToList();
+    }
+
+    /// <summary>
     /// Selects an online batch-capable worker (round-robin across online nodes ordered by priority).
+    /// Never selects a worker blocked as Real-Time Only (<c>AllowBatch == false</c>).
     /// </summary>
     public async Task<WorkerNodeConfig> SelectBatchWorkerAsync(CancellationToken cancellationToken = default)
     {
         WorkerNodeConfig? selected = await SelectBatchWorkerAsync(
             activeJobsByWorkerUrl: null,
             excludeUrls: null,
+            distributionMode: null,
             cancellationToken: cancellationToken).ConfigureAwait(false);
         if (selected is not null)
         {
             return selected;
         }
 
-        List<WorkerNodeConfig> nodes = GetConfiguredNodes();
-        return nodes.FirstOrDefault(n => n.AllowBatch) ?? nodes[0];
+        List<WorkerNodeConfig> batchNodes = GetBatchCapableNodes();
+        return batchNodes.Count > 0
+            ? batchNodes[0]
+            : throw new InvalidOperationException("No enabled worker host allows batch pre-upscaling (all workers are locked to Real-Time Only).");
     }
 
     /// <summary>
-    /// Capacity- and load-aware batch worker selection across all online batch-capable hosts.
-    /// When <paramref name="activeJobsByWorkerUrl"/> is provided, skips nodes that have already
-    /// reached their <see cref="WorkerNodeConfig.MaxConcurrentJobs"/> limit and returns <c>null</c>
-    /// if all eligible nodes are full.
+    /// Capacity- and strategy-aware batch worker selection across all online batch-capable hosts.
+    /// Strictly ignores any worker with <see cref="WorkerNodeConfig.AllowBatch"/> set to <c>false</c>.
     /// </summary>
-    public async Task<WorkerNodeConfig?> SelectBatchWorkerAsync(
+    public Task<WorkerNodeConfig?> SelectBatchWorkerAsync(
         IReadOnlyDictionary<string, int>? activeJobsByWorkerUrl,
         IReadOnlySet<string>? excludeUrls = null,
         CancellationToken cancellationToken = default)
+        => SelectBatchWorkerAsync(activeJobsByWorkerUrl, excludeUrls, distributionMode: null, cancellationToken);
+
+    /// <summary>
+    /// Capacity- and strategy-aware batch worker selection across all online batch-capable hosts,
+    /// honoring <see cref="PluginConfiguration.QueueDistributionMode"/> (or <paramref name="distributionMode"/>)
+    /// and optional <paramref name="requiredTargetHeight"/> cap.
+    /// Strictly excludes workers locked to Real-Time Only (<c>AllowBatch == false</c>).
+    /// </summary>
+    public async Task<WorkerNodeConfig?> SelectBatchWorkerAsync(
+        IReadOnlyDictionary<string, int>? activeJobsByWorkerUrl,
+        IReadOnlySet<string>? excludeUrls,
+        string? distributionMode,
+        CancellationToken cancellationToken = default,
+        int? requiredTargetHeight = null)
     {
-        List<WorkerNodeConfig> nodes = GetConfiguredNodes();
-        if (nodes.Count == 1)
+        List<WorkerNodeConfig> batchNodes = GetBatchCapableNodes()
+            .Where(n => n.CanHandleBatchJob(requiredTargetHeight ?? 0))
+            .ToList();
+        if (batchNodes.Count == 0)
         {
-            WorkerNodeConfig single = nodes[0];
-            string singleUrl = single.GetEffectiveUrl();
-            if (excludeUrls is not null && excludeUrls.Contains(singleUrl))
-            {
-                return null;
-            }
-
-            if (activeJobsByWorkerUrl is not null)
-            {
-                int active = activeJobsByWorkerUrl.GetValueOrDefault(singleUrl, 0);
-                if (active >= Math.Max(1, single.MaxConcurrentJobs))
-                {
-                    return null;
-                }
-            }
-
-            return single;
+            return null;
         }
+
+        string mode = NormalizeDistributionMode(distributionMode ?? _configProvider().QueueDistributionMode);
 
         List<WorkerPoolNodeStatus> statuses = await GetPoolStatusAsync(false, cancellationToken).ConfigureAwait(false);
         var onlineBatch = statuses
@@ -321,7 +366,7 @@ public sealed class WorkerPoolRouter
             .Select(s => new
             {
                 Status = s,
-                Node = nodes.FirstOrDefault(n =>
+                Node = batchNodes.FirstOrDefault(n =>
                     string.Equals(n.GetEffectiveUrl(), s.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
             })
             .Where(x => x.Node is not null)
@@ -331,6 +376,25 @@ public sealed class WorkerPoolRouter
         if (onlineBatch.Count == 0)
         {
             return null;
+        }
+
+        // In SingleWorker mode, restrict batch dispatch to only the highest-priority online batch host.
+        if (string.Equals(mode, "single_worker", StringComparison.Ordinal))
+        {
+            var primary = onlineBatch
+                .OrderBy(x => x.Status.Priority)
+                .ThenBy(x => x.Status.LatencyMs ?? double.MaxValue)
+                .First();
+            if (activeJobsByWorkerUrl is not null)
+            {
+                int active = activeJobsByWorkerUrl.GetValueOrDefault(primary.Node!.GetEffectiveUrl(), 0);
+                if (active >= Math.Max(1, primary.Node.MaxConcurrentJobs))
+                {
+                    return null;
+                }
+            }
+
+            return primary.Node;
         }
 
         if (activeJobsByWorkerUrl is null)
@@ -356,13 +420,11 @@ public sealed class WorkerPoolRouter
                     x.Status,
                     Active = active,
                     Capacity = cap,
+                    Remaining = cap - active,
                     Utilization = (double)active / cap
                 };
             })
             .Where(x => x.Active < x.Capacity)
-            .OrderBy(x => x.Utilization)
-            .ThenBy(x => x.Status.Priority)
-            .ThenBy(x => x.Status.LatencyMs ?? double.MaxValue)
             .ToList();
 
         if (withCapacity.Count == 0)
@@ -370,10 +432,50 @@ public sealed class WorkerPoolRouter
             return null;
         }
 
-        // Break exact utilization+priority ties via round-robin so identical hosts split evenly.
-        var best = withCapacity[0];
-        var tied = withCapacity
+        if (string.Equals(mode, "priority_fill", StringComparison.Ordinal))
+        {
+            return withCapacity
+                .OrderBy(x => x.Status.Priority)
+                .ThenBy(x => x.Status.LatencyMs ?? double.MaxValue)
+                .First()
+                .Node;
+        }
+
+        if (string.Equals(mode, "split_round_robin", StringComparison.Ordinal))
+        {
+            var orderedRr = withCapacity
+                .OrderBy(x => x.Status.Priority)
+                .ThenBy(x => x.Node!.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            int idx = (Interlocked.Increment(ref _batchRoundRobin) - 1) % orderedRr.Count;
+            return orderedRr[idx].Node;
+        }
+
+        if (string.Equals(mode, "split_weighted", StringComparison.Ordinal))
+        {
+            // Weighted capacity split: prefer lowest utilization ratio, then largest remaining slots,
+            // so a 2-GPU host (cap=2) absorbs proportionally more jobs than a 1-GPU host (cap=1).
+            return withCapacity
+                .OrderBy(x => x.Utilization)
+                .ThenByDescending(x => x.Remaining)
+                .ThenBy(x => x.Status.Priority)
+                .ThenBy(x => x.Status.LatencyMs ?? double.MaxValue)
+                .First()
+                .Node;
+        }
+
+        // Default: split_balanced — pick host with lowest active-job utilization, breaking exact ties round-robin.
+        var balanced = withCapacity
+            .OrderBy(x => x.Active)
+            .ThenBy(x => x.Utilization)
+            .ThenBy(x => x.Status.Priority)
+            .ThenBy(x => x.Status.LatencyMs ?? double.MaxValue)
+            .ToList();
+
+        var best = balanced[0];
+        var tied = balanced
             .Where(x =>
+                x.Active == best.Active &&
                 Math.Abs(x.Utilization - best.Utilization) < 1e-6 &&
                 x.Status.Priority == best.Status.Priority)
             .ToList();
@@ -385,6 +487,21 @@ public sealed class WorkerPoolRouter
         }
 
         return best.Node;
+    }
+
+    /// <summary>
+    /// Normalizes a queue distribution mode string to one of the supported canonical values.
+    /// </summary>
+    public static string NormalizeDistributionMode(string? raw)
+    {
+        return (raw ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "split_round_robin" or "round_robin" => "split_round_robin",
+            "split_weighted" or "weighted" => "split_weighted",
+            "priority_fill" or "priority" => "priority_fill",
+            "single_worker" or "single" => "single_worker",
+            _ => "split_balanced"
+        };
     }
 
     /// <summary>
@@ -400,38 +517,12 @@ public sealed class WorkerPoolRouter
 
         if (!node.Enabled && !includeDetails)
         {
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = false,
-                Online = false,
-                PathMappingCount = pathMappingCount,
-                Error = "Disabled"
-            };
+            return CreateNodeStatus(node, baseUrl, enabled: false, online: false, error: "Disabled");
         }
 
         if (string.IsNullOrWhiteSpace(baseUrl) || !Uri.TryCreate(baseUrl + "/", UriKind.Absolute, out Uri? baseUri))
         {
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = node.Enabled,
-                Online = false,
-                PathMappingCount = pathMappingCount,
-                Error = "Invalid worker URL"
-            };
+            return CreateNodeStatus(node, baseUrl, enabled: node.Enabled, online: false, error: "Invalid worker URL");
         }
 
         var sw = Stopwatch.StartNew();
@@ -444,21 +535,13 @@ public sealed class WorkerPoolRouter
             sw.Stop();
             if (!res.IsSuccessStatusCode)
             {
-                return new WorkerPoolNodeStatus
-                {
-                    Name = node.Name,
-                    Url = baseUrl,
-                    Priority = node.Priority,
-                    MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                    MaxRealtimeSessions = node.MaxRealtimeSessions,
-                    AllowRealtime = node.AllowRealtime,
-                    AllowBatch = node.AllowBatch,
-                    Enabled = node.Enabled,
-                    Online = false,
-                    LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                    PathMappingCount = pathMappingCount,
-                    Error = $"HTTP {(int)res.StatusCode}"
-                };
+                return CreateNodeStatus(
+                    node,
+                    baseUrl,
+                    enabled: node.Enabled,
+                    online: false,
+                    latencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                    error: $"HTTP {(int)res.StatusCode}");
             }
 
             WorkerHealthResponse? health = await res.Content
@@ -511,51 +594,82 @@ public sealed class WorkerPoolRouter
                 }
             }
 
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = node.Enabled,
-                Online = ok,
-                AuthValid = authValid,
-                LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                Version = health?.Version,
-                RuntimeTier = health?.RuntimeTier,
-                TensorRtVersion = health?.TensorRtVersion,
-                CacheFreeGb = health?.CacheFreeGb,
-                MinFreeGb = health?.MinFreeGb,
-                GpuCount = gpuCount,
-                GpuNames = gpuNames,
-                PathMappingCount = pathMappingCount,
-                Error = detailError
-            };
+            return CreateNodeStatus(
+                node,
+                baseUrl,
+                enabled: node.Enabled,
+                online: ok,
+                authValid: authValid,
+                latencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                version: health?.Version,
+                runtimeTier: health?.RuntimeTier,
+                tensorRtVersion: health?.TensorRtVersion,
+                cacheFreeGb: health?.CacheFreeGb,
+                minFreeGb: health?.MinFreeGb,
+                gpuCount: gpuCount,
+                gpuNames: gpuNames,
+                error: detailError);
         }
         catch (Exception ex)
         {
             sw.Stop();
             _logger.LogDebug(ex, "Health probe failed for worker node {Name} ({Url}).", node.Name, baseUrl);
-            return new WorkerPoolNodeStatus
-            {
-                Name = node.Name,
-                Url = baseUrl,
-                Priority = node.Priority,
-                MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
-                MaxRealtimeSessions = node.MaxRealtimeSessions,
-                AllowRealtime = node.AllowRealtime,
-                AllowBatch = node.AllowBatch,
-                Enabled = node.Enabled,
-                Online = false,
-                LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                PathMappingCount = pathMappingCount,
-                Error = ex.Message
-            };
+            return CreateNodeStatus(
+                node,
+                baseUrl,
+                enabled: node.Enabled,
+                online: false,
+                latencyMs: Math.Round(sw.Elapsed.TotalMilliseconds, 1),
+                error: ex.Message);
         }
     }
+
+    private static WorkerPoolNodeStatus CreateNodeStatus(
+        WorkerNodeConfig node,
+        string baseUrl,
+        bool enabled,
+        bool online,
+        bool? authValid = null,
+        double? latencyMs = null,
+        string? version = null,
+        string? runtimeTier = null,
+        string? tensorRtVersion = null,
+        double? cacheFreeGb = null,
+        double? minFreeGb = null,
+        int gpuCount = 0,
+        List<string>? gpuNames = null,
+        string? error = null)
+        => new()
+        {
+            Name = node.Name,
+            Url = baseUrl,
+            Priority = node.Priority,
+            MaxConcurrentJobs = Math.Max(1, node.MaxConcurrentJobs),
+            MaxRealtimeSessions = Math.Max(0, node.MaxRealtimeSessions),
+            MaxTargetHeight = Math.Max(0, node.MaxTargetHeight),
+            GpuIndex = node.GpuIndex,
+            Precision = string.IsNullOrWhiteSpace(node.Precision) ? null : node.Precision.Trim(),
+            PreferredCodec = string.IsNullOrWhiteSpace(node.PreferredCodec) ? null : node.PreferredCodec.Trim(),
+            PreferredPreset = string.IsNullOrWhiteSpace(node.PreferredPreset) ? null : node.PreferredPreset.Trim(),
+            ChunkSeconds = Math.Max(0, node.ChunkSeconds),
+            AllowCpuEncodeFallback = node.AllowCpuEncodeFallback,
+            Notes = string.IsNullOrWhiteSpace(node.Notes) ? null : node.Notes.Trim(),
+            AllowRealtime = node.AllowRealtime,
+            AllowBatch = node.AllowBatch,
+            Enabled = enabled,
+            Online = online,
+            AuthValid = authValid,
+            LatencyMs = latencyMs,
+            Version = version,
+            RuntimeTier = runtimeTier,
+            TensorRtVersion = tensorRtVersion,
+            CacheFreeGb = cacheFreeGb,
+            MinFreeGb = minFreeGb,
+            GpuCount = gpuCount,
+            GpuNames = gpuNames ?? [],
+            PathMappingCount = node.PathMappings?.Count ?? 0,
+            Error = error
+        };
 
     private static WorkerNodeConfig CreateLegacyPrimaryNode(PluginConfiguration config)
     {
