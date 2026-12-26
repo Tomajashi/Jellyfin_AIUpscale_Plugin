@@ -710,6 +710,39 @@
         min-width: 220px;
         margin: 0 !important;
       }
+      #AIUpscaleConfigPage .aiu-pill-rt {
+        background: rgba(156, 39, 176, 0.24);
+        color: #ce93d8;
+        border: 1px solid rgba(186, 104, 200, 0.4);
+      }
+      #AIUpscaleConfigPage .aiu-queue-split-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 14px;
+        margin-bottom: 14px;
+        border-radius: 8px;
+        background: rgba(0, 164, 220, 0.07);
+        border: 1px solid rgba(0, 164, 220, 0.25);
+      }
+      #AIUpscaleConfigPage .aiu-queue-split-summary {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-size: 0.88em;
+      }
+      #AIUpscaleConfigPage .aiu-queue-worker-select {
+        padding: 4px 8px;
+        border-radius: 5px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(0, 0, 0, 0.35);
+        color: #e2e8f0;
+        font-size: 0.84em;
+        max-width: 185px;
+      }
 
       @media (max-width: 1024px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
@@ -870,7 +903,18 @@
                 </div>
               </div>
               <div class="fieldDescription" style="margin-bottom: 10px;">
-                Run GPU workers across multiple machines (e.g. a 24/7 media server + remote desktop/rack GPU hosts). Real-time streams route to the lowest-latency online host with automatic failover, and batch pre-upscaling jobs load-balance across all online hosts respecting each host's concurrency and path mappings. When empty, the Primary Worker URL above is used.
+                Run GPU workers across multiple machines (e.g. a 24/7 media server + remote desktop/rack GPU hosts). You can <strong>split queued batch jobs across multiple hosts</strong> and <strong>lock any host to Real-Time Only</strong> to block batch queue work from touching its GPU. Leave empty to use the Primary Worker URL above.
+              </div>
+              <div class="selectContainer" style="max-width: 440px; margin-bottom: 12px;">
+                <label class="selectLabel" for="QueueDistributionMode">Queue Work Splitting Strategy (Batch Workers)</label>
+                <select id="QueueDistributionMode" name="QueueDistributionMode" is="emby-select" class="emby-select-withcolor emby-select">
+                  <option value="split_balanced">Split Evenly Across Batch Workers (Balanced — Recommended)</option>
+                  <option value="split_round_robin">Split Round-Robin (Strict Alternating Between Hosts)</option>
+                  <option value="split_weighted">Split Weighted by Host Capacity (Max Concurrent Jobs)</option>
+                  <option value="priority_fill">Priority Spillover (Fill Highest-Priority Host First)</option>
+                  <option value="single_worker">Single Batch Host (Disable Queue Splitting)</option>
+                </select>
+                <div class="fieldDescription">Controls how queued pre-upscale jobs are split across online batch-capable hosts. Workers locked to <strong>Real-Time Only</strong> are always excluded from the batch queue.</div>
               </div>
               <div class="aiu-table-wrap" style="margin-bottom: 10px;">
                 <table class="aiu-table">
@@ -1356,6 +1400,12 @@
                     <option value="h264_nvenc">H.264 NVENC</option>
                   </select>
                 </div>
+                <div class="selectContainer aiu-bulk-field" id="ScanTargetWorkerWrap" style="display:none;">
+                  <label class="selectLabel" for="ScanTargetWorker">Target Worker Host</label>
+                  <select id="ScanTargetWorker" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="">Auto (Split Across Batch Workers)</option>
+                  </select>
+                </div>
                 <div class="aiu-actions" style="padding-bottom: 4px;">
                   <button id="ScanSelectEligibleBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
                     <span>Select Visible Eligible</span>
@@ -1436,6 +1486,28 @@
                   </button>
                 </div>
               </div>
+              <div id="QueueSplitBar" class="aiu-queue-split-bar" style="display:none;">
+                <div class="aiu-queue-split-summary" id="QueueSplitSummary"></div>
+                <div class="aiu-actions">
+                  <select id="QueueSplitModeSelect" class="aiu-queue-worker-select" style="max-width: 240px;" aria-label="Queue split strategy">
+                    <option value="split_balanced">Split Evenly (Balanced)</option>
+                    <option value="split_round_robin">Split Round-Robin (Alternating)</option>
+                    <option value="split_weighted">Split Weighted (By Capacity)</option>
+                    <option value="priority_fill">Priority Spillover</option>
+                    <option value="single_worker">Single Batch Host</option>
+                  </select>
+                  <button id="SplitQueueNowBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Split all queued jobs across eligible batch workers right now">
+                    <span>Split Queue Across Workers</span>
+                  </button>
+                  <button id="ClearQueuePinsBtn" is="emby-button" type="button" class="raised aiu-btn-sm" title="Clear per-job worker assignments back to automatic dispatch">
+                    <span>Reset to Auto</span>
+                  </button>
+                </div>
+              </div>
+              <div class="aiu-status-banner aiu-status-info" id="QueueSplitFeedback" style="display:none;">
+                <span class="aiu-status-dot"></span>
+                <span id="QueueSplitFeedbackText"></span>
+              </div>
               <div class="aiu-table-wrap">
                 <table class="aiu-table">
                   <thead>
@@ -1493,12 +1565,22 @@
           <div class="fieldDescription" style="margin-top:4px;">Matches <code>AIUPSCALE_API_KEY</code> on that remote host.</div>
         </div>
 
+        <div style="margin-bottom: 10px;">
+          <label class="inputLabel" for="WorkerEditRoleMode" style="display:block; margin-bottom:4px;">Worker Role / Queue Access</label>
+          <select id="WorkerEditRoleMode" class="aiu-modal-input">
+            <option value="shared">Shared — Real-Time Playback + Batch Queue</option>
+            <option value="realtime_only">Real-Time Only — Block Batch Queue (Dedicated Live GPU)</option>
+            <option value="batch_only">Batch Queue Only — Block Real-Time Playback</option>
+          </select>
+          <div class="fieldDescription" style="margin-top:4px;">Choose <strong>Real-Time Only</strong> to permanently block this host from taking any queued batch jobs so its GPU stays free for live playback.</div>
+        </div>
+
         <div class="aiu-grid-2" style="margin-bottom: 10px;">
           <div>
             <label class="inputLabel" for="WorkerEditPriority" style="display:block; margin-bottom:4px;">Priority (0 = highest)</label>
             <input id="WorkerEditPriority" type="number" class="aiu-modal-input" min="0" max="100" value="0" />
           </div>
-          <div>
+          <div id="WorkerEditMaxJobsWrap">
             <label class="inputLabel" for="WorkerEditMaxJobs" style="display:block; margin-bottom:4px;">Max Concurrent Batch Jobs</label>
             <input id="WorkerEditMaxJobs" type="number" class="aiu-modal-input" min="1" max="16" value="1" />
           </div>

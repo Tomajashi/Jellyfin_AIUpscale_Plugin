@@ -103,8 +103,8 @@ You can connect multiple GPU workers running on **different machines** (for exam
 
 Because TensorRT engines are compiled for each host's exact GPU architecture and runtime tier (`:latest` vs `:legacy`), open the **Models** tab, pick a host from the **Target Worker** dropdown (or click **Install All** to download weights onto every online host), and click **Build TRT** / **Benchmark** for each host.
 
-### How Multi-Host Routing Works
+### How Multi-Host Routing & Queue Splitting Work
 
-- **Real-time playback:** Routes to the lowest-latency online host with `Allow Real-Time Playback` enabled, automatically failing over to the next online host if one is busy or unreachable. All HLS segments, seeks, and stops stay pinned to the exact host running that session.
-- **Batch pre-upscaling:** Load-balances queued jobs across all online `Allow Batch` hosts respecting each host's `Max Concurrent Batch Jobs`, persists which host owns each job, maintains live `WS /events` streams to every host, and safely avoids split-brain re-dispatch if a host is temporarily unreachable.
+- **Real-time playback & Real-Time Only lock:** Routes to the lowest-latency online host with `Allow Real-Time Playback` enabled, automatically failing over to the next online host if one is busy or unreachable. All HLS segments, seeks, and stops stay pinned to the exact host running that session. Click **Lock RT Only** on any host (or choose **Real-Time Only — Block Batch Queue** in the host editor) to permanently prevent batch queue jobs from running on that GPU.
+- **Splitting batch queue work across hosts:** Choose a **Queue Work Splitting Strategy** (`Split Evenly`, `Split Round-Robin`, `Split Weighted by Capacity`, `Priority Spillover`, or `Single Batch Host`) in the **Connection** or **Queue** tab, click **Split Queue Across Workers** to visibly divide queued items across all online batch hosts, or assign individual queued items to a specific batch host directly in the **Queue** or **Scanner** tab. Real-time-only hosts are strictly excluded from batch splitting and assignment.
 

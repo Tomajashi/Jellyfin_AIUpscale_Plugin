@@ -748,7 +748,20 @@ public class AIUpscaleController : ControllerBase
             request.ModelId = rec.RecommendedModelId;
         }
 
-        UpscaleJob job = _jobManager.EnqueueJob(item.Id, item.Name ?? item.Id.ToString("N"), item.Path, userId, request);
+        if (!isAdmin)
+        {
+            request.PreferredWorkerUrl = null;
+        }
+
+        UpscaleJob job;
+        try
+        {
+            job = _jobManager.EnqueueJob(item.Id, item.Name ?? item.Id.ToString("N"), item.Path, userId, request);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
 
         try
         {
@@ -1061,6 +1074,55 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
+    /// Splits all currently queued/interrupted batch jobs across eligible batch-capable worker hosts
+    /// (strictly excluding workers locked to Real-Time Only) and triggers immediate dispatch (Admin only).
+    /// </summary>
+    [HttpPost("Jobs/Distribute")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<QueueDistributionResult>> DistributeQueuedJobs(
+        [FromQuery] string? mode = null,
+        CancellationToken cancellationToken = default)
+    {
+        QueueDistributionResult result = await _jobManager
+            .DistributeQueuedJobsAsync(mode, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Assigns (or clears) a target batch worker host for a queued/paused/interrupted/failed job (Admin only).
+    /// Strictly rejects hosts locked to Real-Time Only.
+    /// </summary>
+    [HttpPost("Jobs/{jobId}/AssignWorker")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UpscaleJob>> AssignJobWorker(
+        [FromRoute] string jobId,
+        [FromBody] AssignJobWorkerRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
+        try
+        {
+            UpscaleJob? updated = await _jobManager
+                .AssignJobWorkerAsync(jobId, request?.WorkerUrl, cancellationToken)
+                .ConfigureAwait(false);
+            return updated is null ? NotFound() : Ok(updated);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
     /// Scans Jellyfin video libraries to report present media, resolutions, content classes,
     /// existing upscaled versions, and active queue state (Admin only).
     /// </summary>
@@ -1237,7 +1299,8 @@ public class AIUpscaleController : ControllerBase
                 OutputMode = request.OutputMode,
                 Deinterlace = request.Deinterlace,
                 BitDepth = request.BitDepth,
-                BypassScheduleWindow = request.BypassScheduleWindow ?? true
+                BypassScheduleWindow = request.BypassScheduleWindow ?? true,
+                PreferredWorkerUrl = isAdmin ? request.PreferredWorkerUrl : null
             };
 
             UpscaleJob job = _jobManager.EnqueueJob(item.Id, displayName, item.Path, userId, jobReq);
@@ -2416,6 +2479,14 @@ public sealed class TestWorkerNodeRequest
     public bool AllowBatch { get; set; } = true;
 
     public List<WorkerPathMapping>? PathMappings { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Jobs/{jobId}/AssignWorker</c>.
+/// </summary>
+public sealed class AssignJobWorkerRequest
+{
+    public string? WorkerUrl { get; set; }
 }
 
 /// <summary>

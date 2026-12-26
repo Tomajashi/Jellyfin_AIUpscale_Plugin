@@ -348,7 +348,13 @@ export default function (view) {
       if (workersEl) {
         workersEl.value = JSON.stringify(configuredWorkers, null, 2);
       }
+      const distMode = config.QueueDistributionMode || 'split_balanced';
+      const distSel = view.querySelector('#QueueDistributionMode');
+      if (distSel) distSel.value = distMode;
+      const queueSplitSel = view.querySelector('#QueueSplitModeSelect');
+      if (queueSplitSel) queueSplitSel.value = distMode;
       populateModelsWorkerSelect();
+      populateQueueAndScannerWorkerControls();
 
       savedAnimationModelId = config.AnimationModelId || 'auto';
       savedLiveActionModelId = config.LiveActionModelId || 'auto';
@@ -399,6 +405,91 @@ export default function (view) {
       workersEl.value = JSON.stringify(configuredWorkers, null, 2);
     }
     populateModelsWorkerSelect();
+    populateQueueAndScannerWorkerControls();
+  }
+
+  function populateQueueAndScannerWorkerControls() {
+    const enabledWorkers = configuredWorkers.filter((w) => w.Enabled && w.Url);
+    const batchWorkers = enabledWorkers.filter((w) => w.AllowBatch);
+    const rtOnlyWorkers = enabledWorkers.filter((w) => w.AllowRealtime && !w.AllowBatch);
+
+    // Queue Split Control Bar
+    const splitBar = view.querySelector('#QueueSplitBar');
+    const summaryEl = view.querySelector('#QueueSplitSummary');
+    const splitBtn = view.querySelector('#SplitQueueNowBtn');
+    if (splitBar && summaryEl) {
+      if (enabledWorkers.length > 1 || rtOnlyWorkers.length > 0) {
+        splitBar.style.display = 'flex';
+        const batchHtml = batchWorkers.length > 0
+          ? batchWorkers.map((w) => `<span class="aiu-pill aiu-pill-info">${escapeHtml(w.Name)} (max ${escapeHtml(w.MaxConcurrentJobs)})</span>`).join(' ')
+          : '<span class="aiu-pill aiu-pill-err">No Batch Workers Available</span>';
+        const rtHtml = rtOnlyWorkers.length > 0
+          ? ` <span style="opacity:0.55;">|</span> ${rtOnlyWorkers.map((w) => `<span class="aiu-pill aiu-pill-rt" title="Blocked from batch queue">${escapeHtml(w.Name)}: RT Only</span>`).join(' ')}`
+          : '';
+        summaryEl.innerHTML = `<strong>Batch Pool:</strong> ${batchHtml}${rtHtml}`;
+        if (splitBtn) splitBtn.disabled = batchWorkers.length === 0;
+      } else {
+        splitBar.style.display = 'none';
+      }
+    }
+
+    // Scanner Target Worker dropdown
+    const scanWrap = view.querySelector('#ScanTargetWorkerWrap');
+    const scanSel = view.querySelector('#ScanTargetWorker');
+    if (scanWrap && scanSel) {
+      if (enabledWorkers.length > 1 || rtOnlyWorkers.length > 0) {
+        scanWrap.style.display = 'block';
+        const prev = scanSel.value || '';
+        scanSel.innerHTML = '<option value="">Auto (Split Across Batch Workers)</option>';
+        enabledWorkers.forEach((w) => {
+          const opt = document.createElement('option');
+          opt.value = w.Url;
+          if (!w.AllowBatch) {
+            opt.disabled = true;
+            opt.textContent = `${w.Name} (Real-Time Only — Blocked)`;
+          } else {
+            opt.textContent = `${w.Name} (max ${w.MaxConcurrentJobs} jobs)`;
+          }
+          scanSel.appendChild(opt);
+        });
+        scanSel.value = Array.from(scanSel.options).some((o) => !o.disabled && o.value === prev) ? prev : '';
+      } else {
+        scanWrap.style.display = 'none';
+        scanSel.value = '';
+      }
+    }
+  }
+
+  function syncModalRoleFromCheckboxes() {
+    const allowRt = view.querySelector('#WorkerEditAllowRealtime')?.checked !== false;
+    const allowBatch = view.querySelector('#WorkerEditAllowBatch')?.checked !== false;
+    const roleSel = view.querySelector('#WorkerEditRoleMode');
+    const maxJobsWrap = view.querySelector('#WorkerEditMaxJobsWrap');
+    if (roleSel) {
+      if (allowRt && !allowBatch) roleSel.value = 'realtime_only';
+      else if (!allowRt && allowBatch) roleSel.value = 'batch_only';
+      else roleSel.value = 'shared';
+    }
+    if (maxJobsWrap) {
+      maxJobsWrap.style.opacity = allowBatch ? '1' : '0.45';
+    }
+  }
+
+  function applyModalRolePreset(role) {
+    const rtEl = view.querySelector('#WorkerEditAllowRealtime');
+    const batchEl = view.querySelector('#WorkerEditAllowBatch');
+    if (!rtEl || !batchEl) return;
+    if (role === 'realtime_only') {
+      rtEl.checked = true;
+      batchEl.checked = false;
+    } else if (role === 'batch_only') {
+      rtEl.checked = false;
+      batchEl.checked = true;
+    } else {
+      rtEl.checked = true;
+      batchEl.checked = true;
+    }
+    syncModalRoleFromCheckboxes();
   }
 
   function persistConfiguredWorkers() {
@@ -530,6 +621,7 @@ export default function (view) {
     view.querySelector('#WorkerEditAllowRealtime').checked = existing.AllowRealtime !== false;
     view.querySelector('#WorkerEditAllowBatch').checked = existing.AllowBatch !== false;
     view.querySelector('#WorkerEditEnabled').checked = existing.Enabled !== false;
+    syncModalRoleFromCheckboxes();
 
     const list = view.querySelector('#WorkerEditMappingsList');
     if (list) {
@@ -617,8 +709,21 @@ export default function (view) {
           const gpuSummary = n.GpuCount > 0
             ? `${n.GpuCount} GPU${n.GpuCount === 1 ? '' : 's'} (${(n.GpuNames || []).slice(0, 2).join(', ')})`
             : (n.Online ? '0 GPUs' : '-');
-          const loadSummary = `Jobs: ${n.ActiveBatchJobs || 0} / ${n.MaxConcurrentJobs || 1}`;
-          const roles = [n.AllowRealtime ? 'Realtime' : '', n.AllowBatch ? 'Batch' : ''].filter(Boolean).join(' · ') || 'None';
+          const isRtOnly = Boolean(n.AllowRealtime && !n.AllowBatch);
+          const isBatchOnly = Boolean(!n.AllowRealtime && n.AllowBatch);
+          const loadSummary = isRtOnly
+            ? 'Batch Queue Blocked'
+            : `Jobs: ${n.ActiveBatchJobs || 0} / ${n.MaxConcurrentJobs || 1}`;
+          let rolesHtml;
+          if (isRtOnly) {
+            rolesHtml = '<span class="aiu-pill aiu-pill-rt">Real-Time Only</span>';
+          } else if (isBatchOnly) {
+            rolesHtml = '<span class="aiu-pill aiu-pill-info">Batch Queue Only</span>';
+          } else if (n.AllowRealtime && n.AllowBatch) {
+            rolesHtml = '<span class="aiu-pill aiu-pill-ok">Realtime + Batch</span>';
+          } else {
+            rolesHtml = '<span class="aiu-pill aiu-pill-muted">No Roles</span>';
+          }
           const mapBadge = n.PathMappingCount > 0
             ? ` <span class="aiu-pill aiu-pill-info" title="${escapeHtml(n.PathMappingCount)} path mapping(s)">${escapeHtml(n.PathMappingCount)} path map</span>`
             : '';
@@ -640,7 +745,7 @@ export default function (view) {
               <div class="fieldDescription">${escapeHtml(loadSummary)}</div>
             </td>
             <td>
-              <div>${escapeHtml(roles)}</div>
+              <div>${rolesHtml}</div>
               <div class="fieldDescription">Priority ${escapeHtml(n.Priority ?? 0)}</div>
             </td>
             <td>${escapeHtml(freeGb)}</td>
@@ -652,6 +757,25 @@ export default function (view) {
             : -1;
 
           if (poolIdx >= 0) {
+            const rtLockBtn = document.createElement('button');
+            rtLockBtn.type = 'button';
+            rtLockBtn.className = 'raised emby-button aiu-btn-sm';
+            rtLockBtn.textContent = isRtOnly ? 'Allow Batch' : 'Lock RT Only';
+            rtLockBtn.title = isRtOnly
+              ? 'Allow this worker to process batch pre-upscaling queue jobs again'
+              : 'Block batch queue jobs on this host so its GPU is reserved exclusively for Real-Time playback';
+            rtLockBtn.addEventListener('click', () => {
+              const target = configuredWorkers[poolIdx];
+              if (target.AllowRealtime && !target.AllowBatch) {
+                target.AllowBatch = true;
+              } else {
+                target.AllowRealtime = true;
+                target.AllowBatch = false;
+              }
+              persistConfiguredWorkers();
+            });
+            actionsCell.appendChild(rtLockBtn);
+
             const editBtn = document.createElement('button');
             editBtn.type = 'button';
             editBtn.className = 'raised emby-button aiu-btn-sm';
@@ -1081,6 +1205,9 @@ export default function (view) {
           return;
         }
 
+        const enabledPool = configuredWorkers.filter((w) => w.Enabled && w.Url);
+        const showWorkerPicker = enabledPool.length > 1 || enabledPool.some((w) => !w.AllowBatch);
+
         list.forEach((j) => {
           const pct = Math.max(0, Math.min(100, Number(j.ProgressPercent || 0)));
           const fillClass = j.State === 'Completed'
@@ -1089,20 +1216,60 @@ export default function (view) {
           const fpsInfo = j.State === 'Processing' && Number(j.AvgFps || 0) > 0
             ? ` · ${Number(j.AvgFps).toFixed(1)} fps${j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : ''}`
             : '';
-          const workerLabel = j.WorkerName
-            ? `<span class="aiu-pill aiu-pill-muted" title="${escapeHtml(j.WorkerUrl || '')}">${escapeHtml(j.WorkerName)}</span>`
+          const canReassign = showWorkerPicker &&
+            !['Processing', 'Analyzing', 'Muxing', 'Finalizing', 'Completed'].includes(j.State);
+          const displayWorkerName = j.WorkerName || j.PreferredWorkerName;
+          const displayWorkerUrl = j.WorkerUrl || j.PreferredWorkerUrl || '';
+          const workerLabel = displayWorkerName
+            ? `<span class="aiu-pill aiu-pill-muted" title="${escapeHtml(displayWorkerUrl)}">${escapeHtml(displayWorkerName)}</span>`
             : '<span class="fieldDescription">Auto</span>';
           const tr = document.createElement('tr');
           tr.innerHTML = `
             <td><strong>${escapeHtml(j.ItemName)}</strong></td>
             <td>${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p</td>
-            <td>${workerLabel}</td>
+            <td class="aiu-job-worker-cell">${canReassign ? '' : workerLabel}</td>
             <td>${jobStatePill(j.State)}</td>
             <td class="aiu-progress-wrap">
               <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
               <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(fpsInfo)}</div>
             </td>
             <td class="aiu-actions"></td>`;
+
+          if (canReassign) {
+            const cell = tr.querySelector('.aiu-job-worker-cell');
+            const sel = document.createElement('select');
+            sel.className = 'aiu-queue-worker-select';
+            sel.title = 'Assign this queued job to a specific batch worker or leave on Auto (Split)';
+            const autoOpt = document.createElement('option');
+            autoOpt.value = '';
+            autoOpt.textContent = 'Auto (Split)';
+            sel.appendChild(autoOpt);
+            enabledPool.forEach((w) => {
+              const opt = document.createElement('option');
+              opt.value = w.Url;
+              if (!w.AllowBatch) {
+                opt.disabled = true;
+                opt.textContent = `${w.Name} (RT Only)`;
+              } else {
+                opt.textContent = w.Name;
+              }
+              sel.appendChild(opt);
+            });
+            sel.value = j.PreferredWorkerUrl || '';
+            sel.addEventListener('change', () => {
+              sel.disabled = true;
+              apiPostJson(`AIUpscale/Jobs/${encodeURIComponent(j.Id)}/AssignWorker`, {
+                WorkerUrl: sel.value || null,
+              })
+                .then(() => refreshJobs())
+                .catch((err) => {
+                  const detail = err?.responseJSON?.error || err?.message || String(err);
+                  Dashboard.alert(`Failed to assign worker: ${detail}`);
+                  refreshJobs();
+                });
+            });
+            cell.appendChild(sel);
+          }
 
           const actions = tr.querySelector('.aiu-actions');
           const addBtn = (label, path, method, extraClass = '') => {
@@ -1420,6 +1587,7 @@ export default function (view) {
     const targetHeight = parseInt(view.querySelector('#ScanTargetHeight')?.value, 10) || 1080;
     const modelId = view.querySelector('#ScanModelId')?.value || 'auto';
     const codec = view.querySelector('#ScanCodec')?.value || null;
+    const preferredWorkerUrl = view.querySelector('#ScanTargetWorker')?.value || null;
     const feedback = view.querySelector('#ScanEnqueueFeedback');
     const feedbackText = view.querySelector('#ScanEnqueueFeedbackText');
 
@@ -1429,6 +1597,7 @@ export default function (view) {
       TargetHeight: targetHeight,
       ModelId: modelId,
       Codec: codec || undefined,
+      PreferredWorkerUrl: preferredWorkerUrl || undefined,
     })
       .then((res) => {
         Dashboard.hideLoadingMsg();
@@ -1528,6 +1697,67 @@ export default function (view) {
   view.querySelector('#WorkerNodeCancelBtn')?.addEventListener('click', closeWorkerNodeModal);
   view.querySelector('#WorkerEditDiscardBtn')?.addEventListener('click', closeWorkerNodeModal);
   view.querySelector('#WorkerEditAddMappingBtn')?.addEventListener('click', () => appendMappingRow('', ''));
+  view.querySelector('#WorkerEditRoleMode')?.addEventListener('change', (e) => applyModalRolePreset(e.target.value));
+  view.querySelector('#WorkerEditAllowRealtime')?.addEventListener('change', syncModalRoleFromCheckboxes);
+  view.querySelector('#WorkerEditAllowBatch')?.addEventListener('change', syncModalRoleFromCheckboxes);
+  view.querySelector('#QueueDistributionMode')?.addEventListener('change', (e) => {
+    const qSel = view.querySelector('#QueueSplitModeSelect');
+    if (qSel) qSel.value = e.target.value;
+  });
+  view.querySelector('#QueueSplitModeSelect')?.addEventListener('change', (e) => {
+    const cSel = view.querySelector('#QueueDistributionMode');
+    if (cSel) cSel.value = e.target.value;
+  });
+  view.querySelector('#SplitQueueNowBtn')?.addEventListener('click', () => {
+    const mode = view.querySelector('#QueueSplitModeSelect')?.value || 'split_balanced';
+    const fb = view.querySelector('#QueueSplitFeedback');
+    const fbText = view.querySelector('#QueueSplitFeedbackText');
+    ApiClient.getPluginConfiguration(AIUpscaleConfig.pluginUniqueId)
+      .then((config) => {
+        config.QueueDistributionMode = mode;
+        return ApiClient.updatePluginConfiguration(AIUpscaleConfig.pluginUniqueId, config);
+      })
+      .then(() => apiFetch(`AIUpscale/Jobs/Distribute?mode=${encodeURIComponent(mode)}`, 'POST'))
+      .then((res) => {
+        if (fb && fbText) {
+          const pairs = Object.entries(res.AssignmentsByWorker || {})
+            .map(([name, count]) => `${name}: ${count}`)
+            .join(', ');
+          const blocked = (res.RealtimeOnlyBlockedWorkers || []).length > 0
+            ? ` · Reserved Real-Time Only: ${res.RealtimeOnlyBlockedWorkers.join(', ')}`
+            : '';
+          fb.style.display = 'flex';
+          fb.classList.remove('aiu-status-err', 'aiu-status-info');
+          fb.classList.add(res.DistributedCount > 0 ? 'aiu-status-ok' : 'aiu-status-info');
+          fbText.textContent = res.DistributedCount > 0
+            ? `Split ${res.DistributedCount} queued job(s) across batch workers (${pairs})${blocked}.`
+            : `No queued jobs to split${blocked}.`;
+        }
+        refreshJobs();
+      })
+      .catch((err) => {
+        const detail = err?.responseJSON?.error || err?.message || String(err);
+        Dashboard.alert(`Failed to split queue: ${detail}`);
+      });
+  });
+  view.querySelector('#ClearQueuePinsBtn')?.addEventListener('click', () => {
+    const fb = view.querySelector('#QueueSplitFeedback');
+    const fbText = view.querySelector('#QueueSplitFeedbackText');
+    apiFetch('AIUpscale/Jobs/Distribute?mode=auto', 'POST')
+      .then((res) => {
+        if (fb && fbText) {
+          fb.style.display = 'flex';
+          fb.classList.remove('aiu-status-err', 'aiu-status-ok');
+          fb.classList.add('aiu-status-info');
+          fbText.textContent = `Cleared manual/split worker pins on ${res.DistributedCount || 0} queued job(s) (back to automatic dispatch).`;
+        }
+        refreshJobs();
+      })
+      .catch((err) => {
+        const detail = err?.responseJSON?.error || err?.message || String(err);
+        Dashboard.alert(`Failed to reset queue assignments: ${detail}`);
+      });
+  });
   view.querySelector('#WorkerEditTestBtn')?.addEventListener('click', () => {
     const candidate = collectModalWorkerEntry();
     if (!candidate.Url) {
@@ -1783,12 +2013,15 @@ export default function (view) {
         return;
       }
 
+      config.QueueDistributionMode = view.querySelector('#QueueDistributionMode')?.value || 'split_balanced';
+
       savedAnimationModelId = config.AnimationModelId;
       savedLiveActionModelId = config.LiveActionModelId;
 
       ApiClient.updatePluginConfiguration(AIUpscaleConfig.pluginUniqueId, config).then((result) => {
         Dashboard.processPluginConfigurationUpdateResult(result);
         populateModelsWorkerSelect();
+        populateQueueAndScannerWorkerControls();
         refreshAll(true);
       });
     });

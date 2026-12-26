@@ -934,12 +934,22 @@ public sealed class WorkerClient : IWorkerClient
         WorkerStartSessionRequest request,
         CancellationToken cancellationToken = default)
     {
-        List<WorkerNodeConfig?> candidates = _poolRouter is not null
-            ? (await _poolRouter.SelectRealtimeWorkerCandidatesAsync(cancellationToken).ConfigureAwait(false)).Cast<WorkerNodeConfig?>().ToList()
-            : [null];
-        if (candidates.Count == 0)
+        List<WorkerNodeConfig?> candidates;
+        if (_poolRouter is not null)
         {
-            candidates.Add(null);
+            List<WorkerNodeConfig> rtNodes = await _poolRouter
+                .SelectRealtimeWorkerCandidatesAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (rtNodes.Count == 0)
+            {
+                throw new InvalidOperationException("No enabled worker host allows real-time playback.");
+            }
+
+            candidates = rtNodes.Cast<WorkerNodeConfig?>().ToList();
+        }
+        else
+        {
+            candidates = [null];
         }
 
         Exception? lastError = null;
@@ -1123,9 +1133,24 @@ public sealed class WorkerClient : IWorkerClient
         WorkerPreviewRequest request,
         CancellationToken cancellationToken = default)
     {
-        List<WorkerNodeConfig?> candidates = _poolRouter is not null
-            ? (await _poolRouter.SelectRealtimeWorkerCandidatesAsync(cancellationToken).ConfigureAwait(false)).Cast<WorkerNodeConfig?>().ToList()
-            : [null];
+        List<WorkerNodeConfig?> candidates;
+        if (_poolRouter is not null)
+        {
+            List<WorkerNodeConfig> rt = await _poolRouter
+                .SelectRealtimeWorkerCandidatesAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (rt.Count == 0)
+            {
+                rt = await _poolRouter.GetOnlineWorkersAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            candidates = rt.Cast<WorkerNodeConfig?>().ToList();
+        }
+        else
+        {
+            candidates = [null];
+        }
+
         if (candidates.Count == 0)
         {
             candidates.Add(null);

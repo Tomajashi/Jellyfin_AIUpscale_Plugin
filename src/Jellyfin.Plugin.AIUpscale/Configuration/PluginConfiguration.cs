@@ -179,6 +179,14 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Gets or sets optional multi-worker GPU pool entries (when empty, <see cref="WorkerUrl"/> is used).
     /// </summary>
     public List<WorkerNodeConfig> Workers { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets how queued batch pre-upscaling jobs are distributed across multiple batch-capable workers:
+    /// <c>"split_balanced"</c> (split evenly by load/capacity), <c>"split_round_robin"</c> (strict alternating),
+    /// <c>"split_weighted"</c> (proportional to each host's MaxConcurrentJobs), <c>"priority_fill"</c> (fill highest-priority host first),
+    /// or <c>"single_worker"</c> (use only the highest-priority online batch host).
+    /// </summary>
+    public string QueueDistributionMode { get; set; } = "split_balanced";
 }
 
 /// <summary>
@@ -335,6 +343,11 @@ public sealed class WorkerNodeConfig
     public bool Enabled { get; set; } = true;
 
     public List<WorkerPathMapping> PathMappings { get; set; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether this worker is locked exclusively to real-time playback (batch queue blocked).
+    /// </summary>
+    public bool IsRealtimeOnly => AllowRealtime && !AllowBatch;
 
     /// <summary>
     /// Returns the normalized base URL without trailing slash.

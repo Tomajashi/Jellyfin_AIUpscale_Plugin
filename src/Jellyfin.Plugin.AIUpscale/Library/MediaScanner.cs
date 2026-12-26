@@ -172,6 +172,8 @@ public sealed class BulkEnqueueRequest
     public string? BitDepth { get; set; }
 
     public bool? BypassScheduleWindow { get; set; }
+
+    public string? PreferredWorkerUrl { get; set; }
 }
 
 /// <summary>
