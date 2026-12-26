@@ -832,6 +832,245 @@ public class MultiHostWorkerPoolTests : IDisposable
     }
 
     [Fact]
+    public async Task AssignJobWorkerAsync_MigratesActiveRunningJobToAnotherWorkerAndIgnoresStaleEvents()
+    {
+        var cancelledOnHostA = new List<string>();
+        var jobsByHost = new Dictionary<string, Dictionary<string, WorkerJobManifest>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["worker-a"] = new(StringComparer.Ordinal),
+            ["worker-b"] = new(StringComparer.Ordinal)
+        };
+        bool hostAOffline = false;
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            string path = req.RequestUri.AbsolutePath;
+
+            if (host == "worker-a" && hostAOffline)
+            {
+                throw new HttpRequestException("Worker A is unreachable");
+            }
+
+            if (path == "/health")
+            {
+                return JsonResponse("""{"status":"ok","version":"0.2.0","runtime_tier":"modern"}""");
+            }
+
+            Dictionary<string, WorkerJobManifest> hostStore = jobsByHost[host];
+            if (path == "/jobs" && req.Method == HttpMethod.Get)
+            {
+                return JsonResponse(JsonSerializer.Serialize(new { jobs = hostStore.Values.ToList() }));
+            }
+
+            if (path == "/jobs" && req.Method == HttpMethod.Post)
+            {
+                string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                using JsonDocument doc = JsonDocument.Parse(body);
+                string jid = doc.RootElement.GetProperty("job_id").GetString()!;
+                var manifest = new WorkerJobManifest { JobId = jid, State = "processing", ProgressPercent = 12.0 };
+                hostStore[jid] = manifest;
+                return JsonResponse(JsonSerializer.Serialize(manifest), HttpStatusCode.Accepted);
+            }
+
+            if (path.StartsWith("/jobs/", StringComparison.Ordinal) && req.Method == HttpMethod.Delete)
+            {
+                string jid = path["/jobs/".Length..];
+                if (host == "worker-a")
+                {
+                    cancelledOnHostA.Add(jid);
+                }
+
+                if (hostStore.TryGetValue(jid, out WorkerJobManifest? existing))
+                {
+                    existing.State = "cancelled";
+                }
+
+                return JsonResponse($$"""{"job_id":"{{jid}}","cancelled":true}""");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            Workers =
+            [
+                new WorkerNodeConfig { Name = "Worker A", Url = "http://worker-a:7865", Priority = 0, MaxConcurrentJobs = 2, AllowBatch = true },
+                new WorkerNodeConfig { Name = "Worker B", Url = "http://worker-b:7865", Priority = 1, MaxConcurrentJobs = 2, AllowBatch = true }
+            ]
+        };
+
+        var factory = new HandlerClientFactory(handler);
+        var router = new WorkerPoolRouter(factory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var client = new WorkerClient(factory, () => config, NullLogger<WorkerClient>.Instance, router);
+        var store = new JobStore(Path.Combine(_tempDir, "live_reassign.db"));
+        var manager = new JobManager(
+            store,
+            client,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance,
+            poolRouter: router);
+
+        // Start a job pinned on Worker A
+        UpscaleJob job = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Live Move Episode",
+            "/media/ep_move.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest { PreferredWorkerUrl = "http://worker-a:7865" });
+        await manager.ReconcileAndDispatchAsync();
+
+        UpscaleJob runningOnA = manager.GetJob(job.Id)!;
+        Assert.Equal(UpscaleJobState.Processing, runningOnA.State);
+        Assert.Equal("http://worker-a:7865", runningOnA.WorkerUrl);
+
+        // Reassign the actively running job from Worker A to Worker B
+        UpscaleJob? migrated = await manager.AssignJobWorkerAsync(job.Id, "http://worker-b:7865");
+        Assert.NotNull(migrated);
+        Assert.Contains(job.Id, cancelledOnHostA);
+        Assert.Equal(UpscaleJobState.Processing, migrated!.State);
+        Assert.Equal("Worker B", migrated.WorkerName);
+        Assert.Equal("http://worker-b:7865", migrated.WorkerUrl);
+        Assert.Equal("http://worker-b:7865", migrated.PreferredWorkerUrl);
+        Assert.Contains(job.Id, jobsByHost["worker-b"].Keys);
+
+        // Late stale WebSocket event from Worker A (e.g. job_cancelled) must be ignored!
+        bool appliedStale = await manager.ApplyWorkerEventAsync(new WorkerEventMessage
+        {
+            Event = "job_cancelled",
+            JobId = job.Id,
+            State = "cancelled",
+            WorkerName = "Worker A",
+            WorkerUrl = "http://worker-a:7865"
+        });
+        Assert.False(appliedStale);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(job.Id)!.State);
+
+        // Rescue scenario: start another job on Worker A, then Worker A goes offline -> reassign to Worker B still succeeds!
+        UpscaleJob rescueJob = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Rescue Episode",
+            "/media/ep_rescue.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest { PreferredWorkerUrl = "http://worker-a:7865" });
+        await manager.ReconcileAndDispatchAsync();
+        Assert.Equal("http://worker-a:7865", manager.GetJob(rescueJob.Id)!.WorkerUrl);
+
+        hostAOffline = true;
+        router.InvalidateCache();
+        UpscaleJob? rescued = await manager.AssignJobWorkerAsync(rescueJob.Id, "http://worker-b:7865");
+        Assert.NotNull(rescued);
+        Assert.Equal(UpscaleJobState.Processing, rescued!.State);
+        Assert.Equal("http://worker-b:7865", rescued.WorkerUrl);
+    }
+
+    [Fact]
+    public async Task ReassignJobsWorkerAsync_BulkReassignsQueuedAndOptionallyRunningRespectingLimits()
+    {
+        var jobsByHost = new Dictionary<string, Dictionary<string, WorkerJobManifest>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["worker-a"] = new(StringComparer.Ordinal),
+            ["worker-b"] = new(StringComparer.Ordinal)
+        };
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            string path = req.RequestUri.AbsolutePath;
+            if (path == "/health")
+            {
+                return JsonResponse("""{"status":"ok","version":"0.2.0","runtime_tier":"modern"}""");
+            }
+
+            Dictionary<string, WorkerJobManifest> hostStore = jobsByHost[host];
+            if (path == "/jobs" && req.Method == HttpMethod.Get)
+            {
+                return JsonResponse(JsonSerializer.Serialize(new { jobs = hostStore.Values.ToList() }));
+            }
+
+            if (path == "/jobs" && req.Method == HttpMethod.Post)
+            {
+                string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                using JsonDocument doc = JsonDocument.Parse(body);
+                string jid = doc.RootElement.GetProperty("job_id").GetString()!;
+                var manifest = new WorkerJobManifest { JobId = jid, State = "processing" };
+                hostStore[jid] = manifest;
+                return JsonResponse(JsonSerializer.Serialize(manifest), HttpStatusCode.Accepted);
+            }
+
+            if (path.StartsWith("/jobs/", StringComparison.Ordinal) && req.Method == HttpMethod.Delete)
+            {
+                string jid = path["/jobs/".Length..];
+                if (hostStore.TryGetValue(jid, out WorkerJobManifest? existing))
+                {
+                    existing.State = "cancelled";
+                }
+
+                return JsonResponse($$"""{"job_id":"{{jid}}","cancelled":true}""");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            Workers =
+            [
+                new WorkerNodeConfig { Name = "Worker A (4K)", Url = "http://worker-a:7865", Priority = 0, MaxConcurrentJobs = 1, MaxTargetHeight = 2160, AllowBatch = true },
+                new WorkerNodeConfig { Name = "Worker B (1080p)", Url = "http://worker-b:7865", Priority = 1, MaxConcurrentJobs = 2, MaxTargetHeight = 1080, AllowBatch = true },
+                new WorkerNodeConfig { Name = "RT Box", Url = "http://rt-only:7865", Priority = 2, AllowRealtime = true, AllowBatch = false }
+            ]
+        };
+
+        var factory = new HandlerClientFactory(handler);
+        var router = new WorkerPoolRouter(factory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var client = new WorkerClient(factory, () => config, NullLogger<WorkerClient>.Instance, router);
+        var store = new JobStore(Path.Combine(_tempDir, "bulk_reassign.db"));
+        var manager = new JobManager(
+            store,
+            client,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance,
+            poolRouter: router);
+
+        UpscaleJob runningA = manager.EnqueueJob(Guid.NewGuid(), "Running 1080p", "/media/r1.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080, PreferredWorkerUrl = "http://worker-a:7865" });
+        UpscaleJob queued1080 = manager.EnqueueJob(Guid.NewGuid(), "Queued 1080p", "/media/q1.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 1080, PreferredWorkerUrl = "http://worker-a:7865" });
+        UpscaleJob queued4k = manager.EnqueueJob(Guid.NewGuid(), "Queued 4K", "/media/q4k.mkv", Guid.NewGuid(), new EnqueueJobRequest { TargetHeight = 2160, PreferredWorkerUrl = "http://worker-a:7865" });
+
+        await manager.ReconcileAndDispatchAsync();
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(runningA.Id)!.State);
+        Assert.Equal(UpscaleJobState.Queued, manager.GetJob(queued1080.Id)!.State);
+
+        // Bulk reassign to Real-Time Only host must be rejected
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.ReassignJobsWorkerAsync("http://rt-only:7865"));
+
+        // Bulk reassign queued jobs from Worker A -> Worker B (1080p max):
+        // queued1080 moves & starts on Worker B; queued4k is skipped (exceeds 1080p); runningA stays on Worker A because includeActive=false
+        BulkReassignWorkerResult queuedOnly = await manager.ReassignJobsWorkerAsync(
+            targetWorkerUrl: "http://worker-b:7865",
+            sourceWorkerUrl: "http://worker-a:7865",
+            includeActive: false);
+        Assert.Equal(1, queuedOnly.ReassignedCount);
+        Assert.Equal(0, queuedOnly.MigratedActiveCount);
+        Assert.Equal(1, queuedOnly.SkippedCount);
+        Assert.Equal("http://worker-b:7865", manager.GetJob(queued1080.Id)!.WorkerUrl);
+        Assert.Equal("http://worker-a:7865", manager.GetJob(runningA.Id)!.WorkerUrl);
+
+        // Now bulk reassign with includeActive=true -> runningA migrates from Worker A to Worker B!
+        BulkReassignWorkerResult withActive = await manager.ReassignJobsWorkerAsync(
+            targetWorkerUrl: "http://worker-b:7865",
+            sourceWorkerUrl: "http://worker-a:7865",
+            includeActive: true);
+        Assert.Equal(1, withActive.ReassignedCount);
+        Assert.Equal(1, withActive.MigratedActiveCount);
+        Assert.Equal("http://worker-b:7865", manager.GetJob(runningA.Id)!.WorkerUrl);
+    }
+
+    [Fact]
     public void TestWorkerNodeEndpoint_RequiresAdministratorElevation()
     {
         MethodInfo? testMethod = typeof(AIUpscaleController).GetMethod(nameof(AIUpscaleController.TestWorkerNode));
@@ -845,6 +1084,10 @@ public class MultiHostWorkerPoolTests : IDisposable
         MethodInfo? assignMethod = typeof(AIUpscaleController).GetMethod(nameof(AIUpscaleController.AssignJobWorker));
         Assert.NotNull(assignMethod);
         Assert.Equal("RequiresElevation", assignMethod!.GetCustomAttribute<AuthorizeAttribute>()?.Policy);
+
+        MethodInfo? bulkReassignMethod = typeof(AIUpscaleController).GetMethod(nameof(AIUpscaleController.ReassignJobsWorker));
+        Assert.NotNull(bulkReassignMethod);
+        Assert.Equal("RequiresElevation", bulkReassignMethod!.GetCustomAttribute<AuthorizeAttribute>()?.Policy);
     }
 
     private static HttpResponseMessage JsonResponse(string json, HttpStatusCode status = HttpStatusCode.OK)

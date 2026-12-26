@@ -1105,7 +1105,8 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Assigns (or clears) a target batch worker host for a queued/paused/interrupted/failed job (Admin only).
+    /// Assigns (or clears) a target batch worker host for any non-completed job, including actively
+    /// running jobs which are stopped cleanly on the previous host and migrated to the target host (Admin only).
     /// Strictly rejects hosts locked to Real-Time Only.
     /// </summary>
     [HttpPost("Jobs/{jobId}/AssignWorker")]
@@ -1129,6 +1130,36 @@ public class AIUpscaleController : ControllerBase
                 .AssignJobWorkerAsync(jobId, request?.WorkerUrl, cancellationToken)
                 .ConfigureAwait(false);
             return updated is null ? NotFound() : Ok(updated);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Bulk-reassigns queued (and optionally active/running) jobs to another batch-capable worker host
+    /// or back to Auto dispatch (Admin only). Strictly rejects hosts locked to Real-Time Only.
+    /// </summary>
+    [HttpPost("Jobs/ReassignWorker")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<BulkReassignWorkerResult>> ReassignJobsWorker(
+        [FromBody] BulkReassignJobsWorkerRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            BulkReassignWorkerResult result = await _jobManager
+                .ReassignJobsWorkerAsync(
+                    request?.TargetWorkerUrl,
+                    request?.JobIds,
+                    request?.SourceWorkerUrl,
+                    request?.IncludeActive ?? false,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return Ok(result);
         }
         catch (InvalidOperationException ex)
         {
@@ -1317,7 +1348,16 @@ public class AIUpscaleController : ControllerBase
                 PreferredWorkerUrl = isAdmin ? request.PreferredWorkerUrl : null
             };
 
-            UpscaleJob job = _jobManager.EnqueueJob(item.Id, displayName, item.Path, userId, jobReq);
+            UpscaleJob job;
+            try
+            {
+                job = _jobManager.EnqueueJob(item.Id, displayName, item.Path, userId, jobReq);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { error = ex.Message });
+            }
+
             activeItemIds.Add(itemId);
             response.Queued.Add(isAdmin ? job : RedactJobForNonAdmin(job));
         }
@@ -2501,6 +2541,20 @@ public sealed class TestWorkerNodeRequest
 public sealed class AssignJobWorkerRequest
 {
     public string? WorkerUrl { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Jobs/ReassignWorker</c>.
+/// </summary>
+public sealed class BulkReassignJobsWorkerRequest
+{
+    public string? TargetWorkerUrl { get; set; }
+
+    public List<string>? JobIds { get; set; }
+
+    public string? SourceWorkerUrl { get; set; }
+
+    public bool IncludeActive { get; set; }
 }
 
 /// <summary>
