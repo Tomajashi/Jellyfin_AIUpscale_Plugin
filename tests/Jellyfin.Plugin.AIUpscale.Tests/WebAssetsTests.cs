@@ -96,6 +96,8 @@ public class WebAssetsTests
         Assert.Contains("id=\"WorkersDashboardGrid\"", html);
         Assert.Contains("id=\"QueueReassignBar\"", html);
         Assert.Contains("id=\"ScanTargetWorker\"", html);
+        Assert.Contains("<th>FPS</th>", html);
+        Assert.Contains("formatJobFpsBadge(", js);
 
         // Green status styling (#4caf50) for Worker reachable indicator & stat card
         Assert.Contains("aiu-status-ok", html);

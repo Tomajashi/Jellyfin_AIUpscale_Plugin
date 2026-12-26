@@ -129,3 +129,71 @@ def test_geforce_reports_consumer_nvenc_session_cap_and_av1_on_ada() -> None:
     assert rtx4070.nvenc_session_limit == 8
     assert "av1_nvenc" in rtx4070.nvenc_codecs
     assert rtx4070.supports_hevc_bframes is True
+
+
+def test_cpu_fallback_maps_nvenc_presets_to_fast_cpu_presets() -> None:
+    cmd_p4 = build_encoder_command(
+        "out.mkv",
+        width=1920,
+        height=1080,
+        fps_rational="24/1",
+        codec="hevc_nvenc",
+        preset="p4",
+        gpu=None,
+        allow_cpu_fallback=True,
+    )
+    assert cmd_p4[cmd_p4.index("-c:v") + 1] == "libx265"
+    assert cmd_p4[cmd_p4.index("-preset") + 1] == "fast"
+
+    cmd_p2 = build_encoder_command(
+        "out.mkv",
+        width=1920,
+        height=1080,
+        fps_rational="24/1",
+        codec="hevc_nvenc",
+        preset="p2",
+        gpu=None,
+        allow_cpu_fallback=True,
+    )
+    assert cmd_p2[cmd_p2.index("-preset") + 1] == "veryfast"
+
+
+def test_detect_gpus_falls_back_to_torch_cuda_when_nvml_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from aiupscale_worker.gpu import nvml_monitor
+
+    fake_pynvml = types.ModuleType("pynvml")
+
+    def _boom() -> None:
+        raise RuntimeError("NVML shared library not found")
+
+    fake_pynvml.nvmlInit = _boom  # type: ignore[attr-defined]
+    fake_pynvml.nvmlShutdown = lambda: None  # type: ignore[attr-defined]
+
+    props = types.SimpleNamespace(
+        name="NVIDIA GeForce RTX 4090",
+        major=8,
+        minor=9,
+        total_memory=24576 * 1024 * 1024,
+        uuid="GPU-TORCH-FALLBACK",
+    )
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        device_count=lambda: 1,
+        get_device_properties=lambda _idx: props,
+        mem_get_info=lambda _idx: (20000 * 1024 * 1024, 24576 * 1024 * 1024),
+    )
+
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    gpus = nvml_monitor.detect_gpus(runtime_tier="modern", probe_encoders=False)
+    assert len(gpus) == 1
+    assert gpus[0].name == "NVIDIA GeForce RTX 4090"
+    assert gpus[0].recommended_precision == "fp16"
+    assert gpus[0].free_vram_mb == 20000

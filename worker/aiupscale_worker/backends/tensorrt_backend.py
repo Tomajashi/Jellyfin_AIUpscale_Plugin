@@ -148,12 +148,13 @@ def export_spandrel_to_onnx(
     opset: int = ONNX_OPSET_VERSION,
     sample_height: int = 128,
     sample_width: int = 128,
+    gpu_index: int = 0,
 ) -> int:
     """Export a Spandrel-compatible .pth/.safetensors super-resolution model to ONNX."""
     import spandrel  # type: ignore[import-untyped]
     import torch  # type: ignore[import-untyped]
 
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = torch.device(f"cuda:{gpu_index}" if torch.cuda.is_available() else "cpu")
     descriptor = spandrel.ModelLoader(device=device).load_from_file(str(model_path))
     if not isinstance(descriptor, spandrel.ImageModelDescriptor):
         raise TypeError(f"Model {model_path.name} is not an image super-resolution model.")
@@ -316,6 +317,10 @@ class TensorRTBackend(UpscaleBackend):
         if self._tile_config.tile_size > 0:
             return 1
         return max(1, self._profile_max_batch)
+
+    @property
+    def device_label(self) -> str:
+        return f"cuda:{self._gpu.index}"
 
     def ensure_engine(self, model_path: Path, scale: int) -> Path:
         """Return cached TensorRT engine path, exporting ONNX and compiling if not yet cached."""
@@ -915,11 +920,12 @@ class TensorRTBackend(UpscaleBackend):
                     tiles_y = math.ceil(height / tile_size)
                     tiles_x = math.ceil(width / tile_size)
 
-                    # Group tiles by padded (H, W) so equal-sized tiles execute in TRT batches!
-                    groups: dict[
-                        tuple[int, int],
-                        list[tuple[Any, int, int, int, int, int, int, int, int]],
-                    ] = {}
+                    # Collect all tiles and pad them to ONE uniform (uniform_h, uniform_w) shape
+                    # so TensorRT never thrashes across 6-12 different dynamic shapes per frame
+                    # and can execute every tile (including border tiles) in full max_batch chunks!
+                    raw_tiles: list[tuple[Any, int, int, int, int, int, int, int, int]] = []
+                    max_th = self._profile_min_h
+                    max_tw = self._profile_min_w
                     for ty in range(tiles_y):
                         for tx in range(tiles_x):
                             ofs_y = ty * tile_size
@@ -935,58 +941,63 @@ class TensorRTBackend(UpscaleBackend):
                             tile_t = full_in[:, :, in_sy:in_ey, in_sx:in_ex]
                             th = in_ey - in_sy
                             tw = in_ex - in_sx
-                            pad_h = max(0, self._profile_min_h - th)
-                            pad_w = max(0, self._profile_min_w - tw)
-                            if pad_h > 0 or pad_w > 0:
-                                tile_t = functional.pad(
-                                    tile_t, (0, pad_w, 0, pad_h), mode="replicate"
-                                )
-                            key = (th + pad_h, tw + pad_w)
-                            groups.setdefault(key, []).append(
+                            max_th = max(max_th, th)
+                            max_tw = max(max_tw, tw)
+                            raw_tiles.append(
                                 (tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw)
                             )
 
+                    uniform_h = min(self._profile_max_h, ((max_th + 7) // 8) * 8)
+                    uniform_w = min(self._profile_max_w, ((max_tw + 7) // 8) * 8)
+                    uniform_h = max(uniform_h, max_th, self._profile_min_h)
+                    uniform_w = max(uniform_w, max_tw, self._profile_min_w)
+
+                    padded_items: list[tuple[Any, int, int, int, int, int, int]] = []
+                    for tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw in raw_tiles:
+                        pad_h = max(0, uniform_h - th)
+                        pad_w = max(0, uniform_w - tw)
+                        if pad_h > 0 or pad_w > 0:
+                            tile_t = functional.pad(
+                                tile_t, (0, pad_w, 0, pad_h), mode="replicate"
+                            )
+                        padded_items.append((tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx))
+
                     canvas: Any = None
                     max_b = max(1, self._profile_max_batch)
-                    for (ph, _pw), items in groups.items():
-                        for idx in range(0, len(items), max_b):
-                            chunk = items[idx : idx + max_b]
-                            batch_t = torch.cat([c[0] for c in chunk], dim=0).contiguous()
-                            out_chunk = self._execute_trt_tensor(
-                                batch_t,
+                    for idx in range(0, len(padded_items), max_b):
+                        chunk = padded_items[idx : idx + max_b]
+                        batch_t = (
+                            chunk[0][0].contiguous()
+                            if len(chunk) == 1
+                            else torch.cat([c[0] for c in chunk], dim=0).contiguous()
+                        )
+                        out_chunk = self._execute_trt_tensor(
+                            batch_t,
+                            device=device,
+                            out_dtype=out_dtype,
+                            stream_ptr=stream_ptr,
+                            torch_mod=torch,
+                        )
+                        actual_scale = max(1, int(out_chunk.shape[2]) // uniform_h)
+                        if actual_scale != self._scale:
+                            self._scale = actual_scale
+                        if canvas is None:
+                            canvas = torch.empty(
+                                (1, 3, height * self._scale, width * self._scale),
                                 device=device,
-                                out_dtype=out_dtype,
-                                stream_ptr=stream_ptr,
-                                torch_mod=torch,
+                                dtype=out_dtype,
                             )
-                            actual_scale = max(1, int(out_chunk.shape[2]) // ph)
-                            if actual_scale != self._scale:
-                                self._scale = actual_scale
-                            if canvas is None:
-                                canvas = torch.empty(
-                                    (1, 3, height * self._scale, width * self._scale),
-                                    device=device,
-                                    dtype=out_dtype,
-                                )
-                            s = self._scale
-                            for b_i, (
-                                _t,
-                                ofs_y,
-                                end_y,
-                                ofs_x,
-                                end_x,
-                                in_sy,
-                                in_sx,
-                                _th,
-                                _tw,
-                            ) in enumerate(chunk):
-                                cy0 = (ofs_y - in_sy) * s
-                                cx0 = (ofs_x - in_sx) * s
-                                cy1 = cy0 + (end_y - ofs_y) * s
-                                cx1 = cx0 + (end_x - ofs_x) * s
-                                canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = (
-                                    out_chunk[b_i, :, cy0:cy1, cx0:cx1]
-                                )
+                        s = self._scale
+                        for b_i, (_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx) in enumerate(
+                            chunk
+                        ):
+                            cy0 = (ofs_y - in_sy) * s
+                            cx0 = (ofs_x - in_sx) * s
+                            cy1 = cy0 + (end_y - ofs_y) * s
+                            cx1 = cx0 + (end_x - ofs_x) * s
+                            canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = (
+                                out_chunk[b_i, :, cy0:cy1, cx0:cx1]
+                            )
 
                     assert canvas is not None
                     return self._finalize_device_output(
@@ -1220,25 +1231,32 @@ def create_backend(
         else ("fp32" if precision == "auto" else precision)
     )
 
-    if preferred in ("auto", "tensorrt") and gpu is not None and get_tensorrt_version() is not None:
-        try:
-            trt_backend = TensorRTBackend(
-                engine_cache=engine_cache,
-                model_id=model_id,
-                gpu=gpu,
-                precision=resolved_precision,
-                tile_config=tile_config,
-            )
-            trt_backend.load_model(model_path, scale)
-            return trt_backend
-        except Exception as exc:
-            if preferred == "tensorrt":
-                raise
-            logger.warning(
-                "TensorRT backend unavailable for %s (%s); falling back to PyTorch CUDA.",
-                model_id,
-                exc,
-            )
+    trt_fallback_reason: str | None = None
+    if preferred in ("auto", "tensorrt"):
+        if gpu is None:
+            trt_fallback_reason = "No NVIDIA GPU detected by worker — TensorRT skipped"
+        elif get_tensorrt_version() is None:
+            trt_fallback_reason = "TensorRT Python package not installed — using PyTorch"
+        else:
+            try:
+                trt_backend = TensorRTBackend(
+                    engine_cache=engine_cache,
+                    model_id=model_id,
+                    gpu=gpu,
+                    precision=resolved_precision,
+                    tile_config=tile_config,
+                )
+                trt_backend.load_model(model_path, scale)
+                return trt_backend
+            except Exception as exc:
+                if preferred == "tensorrt":
+                    raise
+                trt_fallback_reason = f"TensorRT failed ({exc}); fell back to PyTorch"
+                logger.warning(
+                    "TensorRT backend unavailable for %s (%s); falling back to PyTorch CUDA.",
+                    model_id,
+                    exc,
+                )
 
     pt_backend = PyTorchBackend(
         device_index=gpu.index if gpu is not None else 0,
@@ -1246,4 +1264,5 @@ def create_backend(
         tile_config=tile_config,
     )
     pt_backend.load_model(model_path, scale)
+    pt_backend.set_fallback_warning(trt_fallback_reason)
     return pt_backend

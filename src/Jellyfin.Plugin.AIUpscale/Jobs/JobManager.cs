@@ -1104,6 +1104,31 @@ public sealed class JobManager
             job.EtaSeconds = evt.EtaSeconds.Value;
         }
 
+        if (!string.IsNullOrWhiteSpace(evt.ActiveBackend))
+        {
+            job.ActiveBackend = evt.ActiveBackend;
+        }
+
+        if (!string.IsNullOrWhiteSpace(evt.ActiveDevice))
+        {
+            job.ActiveDevice = evt.ActiveDevice;
+        }
+
+        if (!string.IsNullOrWhiteSpace(evt.ActivePrecision))
+        {
+            job.ActivePrecision = evt.ActivePrecision;
+        }
+
+        if (!string.IsNullOrWhiteSpace(evt.ActiveEncoder))
+        {
+            job.ActiveEncoder = evt.ActiveEncoder;
+        }
+
+        if (evt.BackendWarning is not null)
+        {
+            job.BackendWarning = evt.BackendWarning;
+        }
+
         job.Error = evt.Error;
 
         bool completedEvent = string.Equals(evt.Event, "job_completed", StringComparison.OrdinalIgnoreCase)
@@ -1509,6 +1534,31 @@ public sealed class JobManager
         job.ProgressPercent = remote.ProgressPercent;
         job.AvgFps = remote.AvgFps;
         job.EtaSeconds = remote.EtaSeconds;
+        if (!string.IsNullOrWhiteSpace(remote.ActiveBackend))
+        {
+            job.ActiveBackend = remote.ActiveBackend;
+        }
+
+        if (!string.IsNullOrWhiteSpace(remote.ActiveDevice))
+        {
+            job.ActiveDevice = remote.ActiveDevice;
+        }
+
+        if (!string.IsNullOrWhiteSpace(remote.ActivePrecision))
+        {
+            job.ActivePrecision = remote.ActivePrecision;
+        }
+
+        if (!string.IsNullOrWhiteSpace(remote.ActiveEncoder))
+        {
+            job.ActiveEncoder = remote.ActiveEncoder;
+        }
+
+        if (remote.BackendWarning is not null)
+        {
+            job.BackendWarning = remote.BackendWarning;
+        }
+
         job.Error = remote.Error;
         if (!string.IsNullOrWhiteSpace(remote.WorkerName))
         {

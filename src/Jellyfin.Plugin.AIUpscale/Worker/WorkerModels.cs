@@ -337,6 +337,21 @@ public sealed class WorkerJobManifest
     [JsonPropertyName("eta_seconds")]
     public double? EtaSeconds { get; set; }
 
+    [JsonPropertyName("active_backend")]
+    public string? ActiveBackend { get; set; }
+
+    [JsonPropertyName("active_device")]
+    public string? ActiveDevice { get; set; }
+
+    [JsonPropertyName("active_precision")]
+    public string? ActivePrecision { get; set; }
+
+    [JsonPropertyName("active_encoder")]
+    public string? ActiveEncoder { get; set; }
+
+    [JsonPropertyName("backend_warning")]
+    public string? BackendWarning { get; set; }
+
     [JsonPropertyName("error")]
     public string? Error { get; set; }
 
@@ -731,6 +746,21 @@ public sealed class WorkerEventMessage
 
     [JsonPropertyName("eta_seconds")]
     public double? EtaSeconds { get; set; }
+
+    [JsonPropertyName("active_backend")]
+    public string? ActiveBackend { get; set; }
+
+    [JsonPropertyName("active_device")]
+    public string? ActiveDevice { get; set; }
+
+    [JsonPropertyName("active_precision")]
+    public string? ActivePrecision { get; set; }
+
+    [JsonPropertyName("active_encoder")]
+    public string? ActiveEncoder { get; set; }
+
+    [JsonPropertyName("backend_warning")]
+    public string? BackendWarning { get; set; }
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }

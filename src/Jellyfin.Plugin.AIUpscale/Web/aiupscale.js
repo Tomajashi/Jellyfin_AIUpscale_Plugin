@@ -1973,16 +1973,27 @@
 
     const itemsHtml = state.queueExpanded
       ? `<div class="aiu-queue-list">${active
-          .map(
-            (j) => `
+          .map((j) => {
+            const fpsVal = Number(j.AvgFps || 0);
+            const isRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(j.State);
+            const fpsBadge = fpsVal > 0
+              ? `${fpsVal.toFixed(1)} FPS`
+              : (isRunning ? '0.0 FPS' : '—');
+            const etaPart = isRunning && Number(j.EtaSeconds || 0) > 0
+              ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m`
+              : '';
+            return `
           <div>
-            <div><strong>${escapeHtml(j.ItemName)}</strong> (${escapeHtml(j.TargetHeight)}p)</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span><strong>${escapeHtml(j.ItemName)}</strong> (${escapeHtml(j.TargetHeight)}p)</span>
+              <span style="font-family:monospace;font-weight:700;font-size:11px;color:#66d2f7;white-space:nowrap;">${escapeHtml(fpsBadge)}</span>
+            </div>
             <div class="aiu-progress-track">
               <div class="aiu-progress-fill" style="width:${Math.min(100, j.ProgressPercent || 0)}%"></div>
             </div>
-            <div>${escapeHtml(j.State)} · ${(j.ProgressPercent || 0).toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)</div>
-          </div>`
-          )
+            <div>${escapeHtml(j.State)} · ${(j.ProgressPercent || 0).toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(etaPart)}</div>
+          </div>`;
+          })
           .join('')}${clearFailedBtnHtml}</div>`
       : '';
 

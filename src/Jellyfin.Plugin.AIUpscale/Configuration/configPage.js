@@ -1131,20 +1131,22 @@ export default function (view) {
       if (activeJobs.length > 0) {
         activeJobs.forEach((j) => {
           const pct = Math.max(0, Math.min(100, Number(j.ProgressPercent || 0)));
-          const fpsTxt = Number(j.AvgFps || 0) > 0 ? ` · ${Number(j.AvgFps).toFixed(1)} fps` : '';
           const etaTxt = j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : '';
           const jobDiv = document.createElement('div');
           jobDiv.className = 'aiu-worker-job-item';
           jobDiv.innerHTML = `
             <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
               <div class="aiu-worker-job-title" style="margin-bottom:0;" title="${escapeHtml(j.ItemName)}">${escapeHtml(j.ItemName)}</div>
-              ${jobStatePill(j.State)}
+              <div style="display:inline-flex; align-items:center; gap:6px; flex-shrink:0;">
+                ${formatJobFpsBadge(j)}
+                ${jobStatePill(j.State)}
+              </div>
             </div>
             <div class="aiu-progress-track" style="height:6px; margin:6px 0 4px 0;">
               <div class="aiu-progress-fill" style="width:${pct.toFixed(1)}%"></div>
             </div>
             <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-              <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(fpsTxt)}${escapeHtml(etaTxt)} · ${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p</div>
+              <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(etaTxt)} · ${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p${formatJobRuntimeMeta(j)}</div>
               <div class="aiu-actions aiu-worker-job-actions"></div>
             </div>`;
 
@@ -1875,6 +1877,47 @@ export default function (view) {
     return `<span class="aiu-pill aiu-pill-warn">${escapeHtml(s)}</span>`;
   }
 
+  function formatJobRuntimeMeta(job) {
+    const parts = [];
+    if (job?.ActiveBackend) {
+      const be = job.ActiveBackend === 'tensorrt' ? 'TRT' : (job.ActiveBackend === 'pytorch' ? 'PyTorch' : job.ActiveBackend);
+      parts.push(be);
+    }
+    if (job?.ActiveDevice) {
+      parts.push(job.ActiveDevice.toUpperCase());
+    }
+    if (job?.ActivePrecision) {
+      parts.push(job.ActivePrecision.toUpperCase());
+    }
+    if (job?.ActiveEncoder) {
+      parts.push(job.ActiveEncoder);
+    }
+    const summary = parts.join(' · ');
+    const isDegraded = Boolean(job?.BackendWarning) || String(job?.ActiveDevice || '').toLowerCase() === 'cpu';
+    if (isDegraded) {
+      const warnTitle = job?.BackendWarning || 'Running in degraded CPU mode';
+      return `<div class="fieldDescription" style="color:#ff8a80; font-size:0.78em; margin-top:2px;" title="${escapeHtml(warnTitle)}">⚠ ${escapeHtml(summary || 'Degraded mode')}</div>`;
+    }
+    if (!summary) return '';
+    return `<div class="fieldDescription" style="font-size:0.76em; margin-top:2px;">${escapeHtml(summary)}</div>`;
+  }
+
+  function formatJobFpsBadge(job) {
+    const fps = Number(job?.AvgFps || 0);
+    const isRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(job?.State);
+    if (fps > 0) {
+      if (isRunning) {
+        const cls = fps >= 24 ? 'is-fast' : 'is-live';
+        return `<span class="aiu-fps-pill ${cls}" title="Live upscaling throughput">${fps.toFixed(1)} FPS</span>`;
+      }
+      return `<span class="aiu-fps-pill is-avg" title="Average upscaling throughput">${fps.toFixed(1)} FPS</span>`;
+    }
+    if (isRunning) {
+      return '<span class="aiu-fps-pill is-warming" title="Measuring live FPS">0.0 FPS</span>';
+    }
+    return '<span class="aiu-fps-pill is-idle" title="No FPS recorded yet">—</span>';
+  }
+
   function renderQueueWorkerBoard(jobs) {
     const board = view.querySelector('#QueueWorkerBoard');
     const filterBadge = view.querySelector('#QueueWorkerFilterBadge');
@@ -1986,15 +2029,17 @@ export default function (view) {
       } else {
         bodyHtml = `<div class="aiu-worker-card-jobs">${activeJobs.map((j) => {
           const pct = Math.max(0, Math.min(100, Number(j.ProgressPercent || 0)));
-          const fpsTxt = Number(j.AvgFps || 0) > 0 ? ` · ${Number(j.AvgFps).toFixed(1)} fps` : '';
           const etaTxt = j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : '';
           return `
             <div class="aiu-worker-job-item">
-              <div class="aiu-worker-job-title" title="${escapeHtml(j.ItemName)}">${escapeHtml(j.ItemName)}</div>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:3px;">
+                <div class="aiu-worker-job-title" style="margin-bottom:0;" title="${escapeHtml(j.ItemName)}">${escapeHtml(j.ItemName)}</div>
+                ${formatJobFpsBadge(j)}
+              </div>
               <div class="aiu-progress-track" style="height:5px; margin: 4px 0;">
                 <div class="aiu-progress-fill" style="width:${pct.toFixed(1)}%"></div>
               </div>
-              <div class="aiu-progress-meta">${escapeHtml(j.State)} · ${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)})${escapeHtml(fpsTxt)}${escapeHtml(etaTxt)} · ${escapeHtml(j.TargetHeight)}p</div>
+              <div class="aiu-progress-meta">${escapeHtml(j.State)} · ${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)})${escapeHtml(etaTxt)} · ${escapeHtml(j.TargetHeight)}p</div>
             </div>`;
         }).join('')}</div>`;
       }
@@ -2104,8 +2149,8 @@ export default function (view) {
     tbody.innerHTML = '';
     if (filtered.length === 0) {
       tbody.innerHTML = normFilter
-        ? '<tr><td colspan="6" class="aiu-empty">No jobs assigned to this worker. Click the worker card or × above to show all jobs.</td></tr>'
-        : '<tr><td colspan="6" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>';
+        ? '<tr><td colspan="7" class="aiu-empty">No jobs assigned to this worker. Click the worker card or × above to show all jobs.</td></tr>'
+        : '<tr><td colspan="7" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>';
       return;
     }
 
@@ -2117,10 +2162,10 @@ export default function (view) {
       const fillClass = j.State === 'Completed'
         ? 'aiu-progress-fill is-done'
         : (j.State === 'Failed' ? 'aiu-progress-fill is-err' : 'aiu-progress-fill');
-      const fpsInfo = j.State === 'Processing' && Number(j.AvgFps || 0) > 0
-        ? ` · ${Number(j.AvgFps).toFixed(1)} fps${j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : ''}`
-        : '';
       const isRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(j.State);
+      const etaInfo = isRunning && Number(j.EtaSeconds || 0) > 0
+        ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m`
+        : '';
       const canReassign = showWorkerPicker && j.State !== 'Completed';
       const displayWorkerName = j.WorkerName || j.PreferredWorkerName;
       const displayWorkerUrl = j.WorkerUrl || j.PreferredWorkerUrl || '';
@@ -2138,12 +2183,13 @@ export default function (view) {
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><strong>${escapeHtml(j.ItemName)}</strong></td>
-        <td>${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p</td>
+        <td>${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p${formatJobRuntimeMeta(j)}</td>
         <td class="aiu-job-worker-cell">${canReassign ? '' : workerLabel}</td>
         <td>${jobStatePill(j.State)}</td>
+        <td>${formatJobFpsBadge(j)}</td>
         <td class="aiu-progress-wrap">
           <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
-          <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(fpsInfo)}</div>
+          <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(etaInfo)}</div>
         </td>
         <td class="aiu-actions"></td>`;
 
@@ -2261,7 +2307,7 @@ export default function (view) {
         renderQueueJobsTable(list);
       })
       .catch(() => {
-        tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">Failed to load jobs.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="aiu-empty">Failed to load jobs.</td></tr>';
       });
   }
 

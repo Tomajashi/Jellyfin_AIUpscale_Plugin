@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
+import logging
 import queue
 import threading
 import time
@@ -22,8 +24,15 @@ from aiupscale_worker.pipeline.decoder import (
     probe_video,
     resolve_color_metadata,
 )
-from aiupscale_worker.pipeline.encoder import BitDepthMode, FrameEncoder, build_encoder_command
+from aiupscale_worker.pipeline.encoder import (
+    BitDepthMode,
+    FrameEncoder,
+    build_encoder_command,
+    resolve_encoder_codec,
+)
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
+
+logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[int, int | None, float], None]
 
@@ -93,7 +102,6 @@ def run_video_pipeline(
         "nv12"
         if (
             backend.supports_nv12_input
-            and meta.bit_depth < 10
             and meta.width % 2 == 0
             and meta.height % 2 == 0
         )
@@ -108,6 +116,27 @@ def run_video_pipeline(
             and out_h % 2 == 0
         )
         else "rgb24"
+    )
+
+    resolved_encoder, _ = resolve_encoder_codec(
+        codec,
+        gpu,
+        allow_cpu_fallback=allow_cpu_fallback,
+    )
+    logger.info(
+        "Starting pipeline: %dx%d -> %dx%d | backend=%s (%s, %s) | encoder=%s | "
+        "in=%s out=%s | batch=%d",
+        meta.width,
+        meta.height,
+        out_w,
+        out_h,
+        backend.name,
+        backend.device_label,
+        backend.precision,
+        resolved_encoder,
+        decode_pix_fmt,
+        encode_pix_fmt,
+        max(1, batch_size),
     )
 
     enc_cmd = build_encoder_command(
@@ -170,7 +199,9 @@ def run_video_pipeline(
                 fps_rational=meta.fps_rational,
                 deinterlace=deinterlace,
                 is_interlaced=meta.is_interlaced,
-                high_bit_depth=meta.bit_depth >= 10,
+                # Models ingest 8-bit uint8 (normalized to FP16/FP32 on GPU); avoid decoding
+                # 10-bit sources as 16-bit rgb48le (2x pipe traffic + CPU shift >> 8).
+                high_bit_depth=False,
                 output_pix_fmt=decode_pix_fmt,
                 stop_event=stop_flag,
             ):
@@ -187,6 +218,7 @@ def run_video_pipeline(
 
     def encoder_worker() -> None:
         nonlocal frames_done
+        recent_timestamps: collections.deque[float] = collections.deque(maxlen=25)
         try:
             with FrameEncoder(enc_cmd) as enc:
                 while True:
@@ -201,10 +233,17 @@ def run_video_pipeline(
                         break
                     enc.write_frame(frame)
                     frames_done += 1
+                    now = time.perf_counter()
+                    recent_timestamps.append(now)
                     if on_progress is not None:
-                        elapsed = max(time.perf_counter() - started, 1e-6)
+                        if len(recent_timestamps) >= 2:
+                            win_elapsed = max(now - recent_timestamps[0], 1e-6)
+                            live_fps = (len(recent_timestamps) - 1) / win_elapsed
+                        else:
+                            elapsed = max(now - started, 1e-6)
+                            live_fps = frames_done / elapsed
                         total = max_frames or meta.frame_count
-                        on_progress(frames_done, total, frames_done / elapsed)
+                        on_progress(frames_done, total, live_fps)
         except BaseException as exc:
             errors.append(exc)
             stop_flag.set()
