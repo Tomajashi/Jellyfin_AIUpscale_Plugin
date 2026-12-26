@@ -9,6 +9,7 @@ export default function (view) {
   let configuredWorkers = [];
   let lastWorkerStatuses = [];
   let lastGpuList = [];
+  let lastModelsList = [];
   let lastRealtimeSessions = [];
   let lastJobsList = [];
   let queueFilterWorkerUrl = '';
@@ -436,6 +437,11 @@ export default function (view) {
         if (['1080', '1440', '2160'].includes(defH)) {
           scanTargetSelect.value = defH;
         }
+      }
+      const scanScaleSelect = view.querySelector('#ScanModelScale');
+      if (scanScaleSelect) {
+        const defScale = String(config.PreferredModelScale || 0);
+        scanScaleSelect.value = ['0', '2', '3', '4'].includes(defScale) ? defScale : '0';
       }
 
       updateOutputFolderState();
@@ -1736,6 +1742,7 @@ export default function (view) {
     ApiClient.getJSON(ApiClient.getUrl(`AIUpscale/Models${workerQuery}`))
       .then((models) => {
         const list = models || [];
+        lastModelsList = list;
         const installedCount = list.filter((m) => m.installed || (m.spec && m.spec.builtin)).length;
         const trtCount = list.filter((m) => m.engine_ready).length;
 
@@ -2315,24 +2322,37 @@ export default function (view) {
     const selectEl = view.querySelector('#ScanModelId');
     if (!selectEl) return;
     const current = selectEl.value || 'auto';
+    const selectedScale = parseInt(view.querySelector('#ScanModelScale')?.value, 10) || 0;
     selectEl.innerHTML = '';
 
     const autoOpt = document.createElement('option');
     autoOpt.value = 'auto';
-    autoOpt.textContent = 'Auto (Smart Per-Item)';
+    autoOpt.textContent = selectedScale > 0
+      ? `Auto (Smart ${selectedScale}× Per-Item)`
+      : 'Auto (Smart Per-Item)';
     selectEl.appendChild(autoOpt);
 
-    (models || []).forEach((m) => {
+    const list = models || [];
+    const filtered = selectedScale > 0
+      ? list.filter((m) => m.spec && Number(m.spec.scale) === selectedScale)
+      : list;
+    const toShow = filtered.length > 0 ? filtered : list;
+
+    toShow.forEach((m) => {
       if (!m.spec) return;
       const opt = document.createElement('option');
       opt.value = m.spec.id;
       const readiness = m.spec.builtin
         ? 'Built-in'
         : (m.installed ? (m.engine_ready ? 'TRT Ready' : 'Installed') : 'Not Installed');
-      opt.textContent = `${m.spec.name} (${m.spec.content_type}, ${readiness})`;
+      opt.textContent = `${m.spec.name} (${m.spec.scale}× · ${m.spec.content_type}, ${readiness})`;
       selectEl.appendChild(opt);
     });
     selectEl.value = Array.from(selectEl.options).some((o) => o.value === current) ? current : 'auto';
+    const scaleWrap = view.querySelector('#ScanModelScaleWrap');
+    if (scaleWrap) {
+      scaleWrap.style.opacity = selectEl.value === 'auto' ? '1' : '0.7';
+    }
   }
 
   function updateSelectionUi() {
@@ -2583,6 +2603,7 @@ export default function (view) {
     const sortBy = view.querySelector('#ScanSortBy')?.value || 'resolution_asc';
     const search = view.querySelector('#ScanSearchInput')?.value?.trim();
     const targetHeight = view.querySelector('#ScanTargetHeight')?.value || '1080';
+    const preferredModelScale = parseInt(view.querySelector('#ScanModelScale')?.value, 10) || 0;
     const includeAi = view.querySelector('#ScanIncludeAiOutputs')?.checked ? 'true' : 'false';
 
     if (lib && lib !== 'all') params.set('library', lib);
@@ -2593,6 +2614,7 @@ export default function (view) {
     if (search) params.set('search', search);
     params.set('sortBy', sortBy);
     params.set('targetHeight', targetHeight);
+    if (preferredModelScale > 0) params.set('preferredModelScale', String(preferredModelScale));
     params.set('includeAiOutputs', includeAi);
     params.set('offset', String(scannerOffset));
     params.set('limit', String(scannerLimit));
@@ -2619,6 +2641,7 @@ export default function (view) {
     if (!itemIds || itemIds.length === 0) return;
 
     const targetHeight = parseInt(view.querySelector('#ScanTargetHeight')?.value, 10) || 1080;
+    const preferredModelScale = parseInt(view.querySelector('#ScanModelScale')?.value, 10) || 0;
     const modelId = view.querySelector('#ScanModelId')?.value || 'auto';
     const codec = view.querySelector('#ScanCodec')?.value || null;
     const preferredWorkerUrl = overrideWorkerUrl !== undefined
@@ -2635,11 +2658,13 @@ export default function (view) {
     const workerSuffix = matchedWorker
       ? ` → ${matchedWorker.Name}`
       : (preferredWorkerUrl ? ` → ${preferredWorkerUrl}` : '');
+    const scaleSuffix = modelId === 'auto' && preferredModelScale > 0 ? ` (${preferredModelScale}×)` : '';
 
     Dashboard.showLoadingMsg();
     apiPostJson('AIUpscale/Scanner/Enqueue', {
       ItemIds: itemIds,
       TargetHeight: targetHeight,
+      PreferredModelScale: preferredModelScale > 0 ? preferredModelScale : undefined,
       ModelId: modelId,
       Codec: codec || undefined,
       PreferredWorkerUrl: preferredWorkerUrl || undefined,
@@ -2657,7 +2682,7 @@ export default function (view) {
           feedback.classList.add(queuedCount > 0 ? 'aiu-status-ok' : 'aiu-status-checking');
           const skippedMsg = skippedCount > 0 ? ` (${skippedCount} skipped)` : '';
           feedbackText.textContent = queuedCount > 0
-            ? `Queued ${queuedCount} item${queuedCount === 1 ? '' : 's'} for ${targetHeight}p pre-upscaling${workerSuffix}${skippedMsg}.`
+            ? `Queued ${queuedCount} item${queuedCount === 1 ? '' : 's'} for ${targetHeight}p${scaleSuffix} pre-upscaling${workerSuffix}${skippedMsg}.`
             : `No new items queued${skippedMsg}.`;
         }
 
@@ -2949,6 +2974,16 @@ export default function (view) {
   view.querySelector('#ScanTargetHeight')?.addEventListener('change', () => {
     populateQueueAndScannerWorkerControls();
     runMediaScan(0);
+  });
+  view.querySelector('#ScanModelScale')?.addEventListener('change', () => {
+    populateScannerModelSelect(lastModelsList);
+    runMediaScan(0);
+  });
+  view.querySelector('#ScanModelId')?.addEventListener('change', (e) => {
+    const scaleWrap = view.querySelector('#ScanModelScaleWrap');
+    if (scaleWrap) {
+      scaleWrap.style.opacity = e.target.value === 'auto' ? '1' : '0.7';
+    }
   });
   view.querySelector('#ScanTargetWorker')?.addEventListener('change', (e) => {
     const selectedUrl = e.target.value || '';

@@ -359,7 +359,7 @@ class TensorRTBackend(UpscaleBackend):
                 logger.info("Using cached TensorRT engine %s (built by peer)", cached.name)
                 return cached
 
-            workspace_mb = 1024 if scale >= 4 else 2048
+            workspace_mb = 2048 if (scale < 4 or self._gpu.total_vram_mb >= 16000) else 1024
             logger.info(
                 "Building TensorRT %s engine for %s (SM %s, precision=%s, profile=%s, "
                 "workspace=%dMB)...",

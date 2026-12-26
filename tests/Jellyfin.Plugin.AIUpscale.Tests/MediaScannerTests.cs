@@ -265,4 +265,74 @@ public class MediaScannerTests
         Assert.Single(filtered.Items);
         Assert.Equal("Old Anime", filtered.Items[0].Name);
     }
+
+    [Fact]
+    public void ScanCandidates_HonorsPreferredModelScaleOverride()
+    {
+        var scanner = new MediaScanner(new ContentClassifier(), new ModelRecommender());
+        var config = new PluginConfiguration
+        {
+            DefaultTargetHeight = 1080,
+            AnimationModelId = "4x_animesharp"
+        };
+
+        var catalog = new List<WorkerModelStatus>
+        {
+            new()
+            {
+                Installed = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "2x_animejanai_v2_span",
+                    Name = "2x ModernSpanimation V1",
+                    Scale = 2,
+                    ContentType = "animation",
+                    SpeedTier = "realtime",
+                    DegradationTags = ["clean", "compressed"]
+                }
+            },
+            new()
+            {
+                Installed = true,
+                Spec = new WorkerModelSpec
+                {
+                    Id = "4x_animesharp",
+                    Name = "4x AnimeSharp",
+                    Scale = 4,
+                    ContentType = "animation",
+                    SpeedTier = "quality",
+                    DegradationTags = ["clean", "compressed"]
+                }
+            }
+        };
+
+        var candidates = new List<MediaScanCandidate>
+        {
+            new()
+            {
+                ItemId = Guid.NewGuid(),
+                Name = "Anime 720p",
+                ItemType = "Episode",
+                LibraryName = "Anime",
+                Path = "/media/Anime/ep1.mkv",
+                Width = 1280,
+                Height = 720,
+                Metadata = new ContentMetadataSnapshot { Genres = ["Anime"] }
+            }
+        };
+
+        // Without scale override, respects saved AnimationModelId (4x_animesharp)
+        MediaScanResultDto defaultRes = scanner.ScanCandidates(candidates, new MediaScanQuery(), [], catalog, [], config);
+        Assert.Equal("4x_animesharp", Assert.Single(defaultRes.Items).RecommendedModelId);
+
+        // With 2x scale multiplier selected in Scanner tab, overrides to 2x model
+        MediaScanResultDto scale2xRes = scanner.ScanCandidates(
+            candidates,
+            new MediaScanQuery { PreferredModelScale = 2 },
+            [],
+            catalog,
+            [],
+            config);
+        Assert.Equal("2x_animejanai_v2_span", Assert.Single(scale2xRes.Items).RecommendedModelId);
+    }
 }
