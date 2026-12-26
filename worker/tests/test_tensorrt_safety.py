@@ -667,3 +667,103 @@ def test_build_trt_engine_bytes_sets_fp16_io_when_fast_fp16_supported(
     assert "FP16" in flags_set
     assert in_tensor.dtype == "HALF"
     assert out_tensor.dtype == "HALF"
+
+
+def test_4x_profile_tiling_and_concurrent_engine_build_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure 4x models use bounded TRT profiles, auto-tile on 12GB GPUs, and never double-build."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aiupscale_worker.backends import tensorrt_backend as trt_mod
+    from aiupscale_worker.backends.base import choose_tile_size
+    from aiupscale_worker.models.engine_cache import select_shape_profile
+
+    # 1. Scale-aware TRT profiles prevent 4x models from compiling 4x8K profiles (>10 GB OOM)
+    p2 = select_shape_profile(2, total_vram_mb=12288)
+    assert (p2.max_height, p2.max_width, p2.max_batch) == (1080, 1920, 4)
+
+    p3 = select_shape_profile(3, total_vram_mb=12288)
+    assert (p3.max_height, p3.max_width, p3.max_batch) == (720, 1280, 2)
+
+    p4 = select_shape_profile(4, total_vram_mb=12288)
+    assert (p4.max_height, p4.max_width, p4.max_batch) == (544, 960, 2)
+
+    # 2. 4x models must tile on 12GB GPUs at 720p/1080p, while 480p and 2x 1080p stay un-tiled
+    assert choose_tile_size(12288, 720, 1280, 4).tile_size == 512
+    assert choose_tile_size(12288, 1080, 1920, 4).tile_size == 512
+    assert choose_tile_size(12288, 480, 854, 4).tile_size == 0
+    assert choose_tile_size(12288, 1080, 1920, 2).tile_size == 0
+
+    # 3. Concurrent ensure_engine() calls for the same model build exactly once
+    weight = tmp_path / "4x-AnimeSharp.safetensors"
+    weight.write_bytes(b"fake-4x-weights")
+    cache = EngineCache(tmp_path / "data")
+    gpu = GpuCapabilities(
+        index=0,
+        name="NVIDIA RTX A3000 12GB Laptop GPU",
+        uuid="GPU-A3000",
+        compute_major=8,
+        compute_minor=6,
+        architecture="ampere",
+        required_runtime_tier="modern",
+        tier_compatible=True,
+        total_vram_mb=12288,
+        free_vram_mb=11000,
+        recommended_precision="fp16",
+        supports_fp16_fast=True,
+        supports_bf16=True,
+        supports_hevc_bframes=True,
+    )
+
+    build_calls = 0
+    active_builds = 0
+    max_concurrent = 0
+    seen_profiles: list[DynamicShapeProfile] = []
+    seen_workspaces: list[int] = []
+    guard = threading.Lock()
+
+    monkeypatch.setattr(trt_mod, "get_tensorrt_version", lambda: "10.16.1.11")
+    monkeypatch.setattr(
+        trt_mod,
+        "export_spandrel_to_onnx",
+        lambda _src, dst: (dst.write_bytes(b"onnx"), 4)[1],
+    )
+
+    def fake_build(
+        _onnx: Path,
+        *,
+        precision: str = "fp16",
+        profile: DynamicShapeProfile = trt_mod.DEFAULT_SHAPE_PROFILE,
+        workspace_mb: int = 2048,
+    ) -> bytes:
+        nonlocal build_calls, active_builds, max_concurrent
+        with guard:
+            build_calls += 1
+            active_builds += 1
+            max_concurrent = max(max_concurrent, active_builds)
+            seen_profiles.append(profile)
+            seen_workspaces.append(workspace_mb)
+        time.sleep(0.15)
+        with guard:
+            active_builds -= 1
+        return b"serialized-4x-engine"
+
+    monkeypatch.setattr(trt_mod, "build_trt_engine_bytes", fake_build)
+
+    b1 = TensorRTBackend(engine_cache=cache, model_id="4x_animesharp", gpu=gpu, precision="fp16")
+    b2 = TensorRTBackend(engine_cache=cache, model_id="4x_animesharp", gpu=gpu, precision="fp16")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(b1.ensure_engine, weight, 4)
+        f2 = pool.submit(b2.ensure_engine, weight, 4)
+        p_out1 = f1.result()
+        p_out2 = f2.result()
+
+    assert p_out1 == p_out2
+    assert build_calls == 1
+    assert max_concurrent == 1
+    assert seen_profiles == [p4]
+    assert seen_workspaces == [1024]

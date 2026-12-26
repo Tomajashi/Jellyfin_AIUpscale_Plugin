@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from aiupscale_worker.backends.base import UpscaleBackend
+from aiupscale_worker.backends.base import UpscaleBackend, choose_tile_size
 from aiupscale_worker.backends.tensorrt_backend import create_backend
 from aiupscale_worker.batch.chunk_planner import build_chunk_plan
 from aiupscale_worker.batch.finalize import finalize_upscaled_video
@@ -543,6 +543,16 @@ class BatchJobManager:
                 save_manifest_atomic(manifest, mpath)
                 self._emit("job_processing", manifest)
 
+                tile_cfg = (
+                    choose_tile_size(
+                        gpu.free_vram_mb,
+                        manifest.source_height or 1080,
+                        manifest.source_width or 1920,
+                        spec.scale,
+                    )
+                    if gpu is not None
+                    else None
+                )
                 backend = create_backend(
                     model_id=spec.id,
                     model_path=self._registry.get_model_path(spec.id),
@@ -552,6 +562,7 @@ class BatchJobManager:
                     precision=manifest.settings.precision,
                     gpu=gpu,
                     engine_cache=self._engine_cache,
+                    tile_config=tile_cfg,
                 )
 
             fps_samples: list[float] = []
@@ -745,6 +756,11 @@ class BatchJobManager:
                     chunk.attempts,
                     exc,
                 )
+                with contextlib.suppress(Exception):
+                    import torch  # type: ignore[import-untyped]
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
         chunk.status = "failed"
         save_manifest_atomic(manifest, mpath)
