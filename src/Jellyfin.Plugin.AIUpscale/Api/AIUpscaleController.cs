@@ -90,9 +90,13 @@ public class AIUpscaleController : ControllerBase
     {
         (_, bool isAdmin) = GetCallerIdentity();
         PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        Version? asmVersion = typeof(Plugin).Assembly.GetName().Version;
+        string pluginVersion = asmVersion is not null
+            ? (asmVersion.Revision > 0 ? asmVersion.ToString(4) : asmVersion.ToString(3))
+            : "0.1.9";
         var status = new PluginStatusDto
         {
-            PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? "0.1.0.0",
+            PluginVersion = pluginVersion,
             WorkerUrl = isAdmin ? config.WorkerUrl : string.Empty,
             RealtimeEnabled = config.RealtimeEnabled,
             FileTransformationRegistered = FileTransformationRegistration.IsRegistered,
@@ -601,6 +605,33 @@ public class AIUpscaleController : ControllerBase
 
         bool found = await _jobManager.CancelJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
         return found ? Ok(new { jobId, cancelled = true, deleteCache }) : NotFound();
+    }
+
+    /// <summary>
+    /// Removes all failed and cancelled pre-upscaling jobs from the queue (and cleans their worker caches).
+    /// Administrators clear all failed/cancelled jobs; non-admin permitted users clear only their own.
+    /// </summary>
+    [HttpDelete("Jobs/Clear")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<IActionResult> ClearFailedAndCancelledJobs(CancellationToken cancellationToken = default)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        if (!isAdmin && userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
+        int removed = await _jobManager
+            .ClearFailedAndCancelledJobsAsync(isAdmin ? null : userId, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(new { removed });
     }
 
     /// <summary>

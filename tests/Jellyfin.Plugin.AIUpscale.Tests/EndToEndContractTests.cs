@@ -8,11 +8,11 @@ namespace Jellyfin.Plugin.AIUpscale.Tests;
 public class EndToEndContractTests
 {
     [Fact]
-    public void PluginAssembly_MatchesV1ReleaseVersion()
+    public void PluginAssembly_MatchesCurrentReleaseVersion()
     {
         Version? ver = typeof(Plugin).Assembly.GetName().Version;
         Assert.NotNull(ver);
-        Assert.Equal(new Version(1, 0, 0, 0), ver);
+        Assert.Equal(new Version(0, 1, 9, 0), ver);
     }
 
     [Fact]

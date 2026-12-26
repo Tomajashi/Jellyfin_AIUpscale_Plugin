@@ -8,12 +8,12 @@
     "category": "General",
     "versions": [
       {
-        "version": "1.0.0.0",
-        "changelog": "Release for Jellyfin 12.4 (.NET 10) supporting real-time HLS upscaling, crash-safe chunked pre-upscaling, metadata content classification, and modern/legacy NVIDIA GPU Docker worker images.",
+        "version": "0.1.9.0",
+        "changelog": "v0.1.9: Full FFmpeg GPU offload (NV12 end-to-end + overlay_cuda PGS burn-in), native FP16 TensorRT I/O, ultra-fast 2x real-time models, animation partial-frame upscaling, 4x batch VRAM OOM fix, Clear Failed/Cancelled Queue button, and client overlay GPU-RAM hardening.",
         "targetAbi": "12.4.0.0",
-        "sourceUrl": "https://github.com/Tomajashi/Jellyfin_AIUpscale_Plugin/releases/download/v1.0.0/Jellyfin.Plugin.AIUpscale_1.0.0.0.zip",
+        "sourceUrl": "https://github.com/Tomajashi/Jellyfin_AIUpscale_Plugin/releases/download/v0.1.9/Jellyfin.Plugin.AIUpscale_0.1.9.0.zip",
         "checksum": "00000000000000000000000000000000",
-        "timestamp": "2026-12-24T00:00:00Z"
+        "timestamp": "2026-12-26T00:00:00Z"
       }
     ]
   }

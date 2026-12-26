@@ -300,6 +300,54 @@ public class JobManagerTests : IDisposable
         Assert.Equal(UpscaleJobState.Processing, manager.GetJob(scheduledJob.Id)!.State);
     }
 
+    [Fact]
+    public async Task ClearFailedAndCancelledJobsAsync_RemovesOnlyFailedAndCancelledWithUserScoping()
+    {
+        string dbPath = Path.Combine(_tempDir, "clear_queue.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 4 };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        Guid userA = Guid.NewGuid();
+        Guid userB = Guid.NewGuid();
+
+        UpscaleJob failedA = manager.EnqueueJob(Guid.NewGuid(), "Failed A", "/media/fa.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob cancelledA = manager.EnqueueJob(Guid.NewGuid(), "Cancelled A", "/media/ca.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob queuedA = manager.EnqueueJob(Guid.NewGuid(), "Queued A", "/media/qa.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob completedA = manager.EnqueueJob(Guid.NewGuid(), "Completed A", "/media/done.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob failedB = manager.EnqueueJob(Guid.NewGuid(), "Failed B", "/media/fb.mkv", userB, new EnqueueJobRequest());
+
+        failedA.State = UpscaleJobState.Failed;
+        cancelledA.State = UpscaleJobState.Cancelled;
+        completedA.State = UpscaleJobState.Completed;
+        failedB.State = UpscaleJobState.Failed;
+        store.Upsert(failedA);
+        store.Upsert(cancelledA);
+        store.Upsert(completedA);
+        store.Upsert(failedB);
+
+        // Non-admin userA clears only their own Failed + Cancelled jobs
+        int removedA = await manager.ClearFailedAndCancelledJobsAsync(onlyForUserId: userA);
+        Assert.Equal(2, removedA);
+        Assert.Null(manager.GetJob(failedA.Id));
+        Assert.Null(manager.GetJob(cancelledA.Id));
+        Assert.NotNull(manager.GetJob(queuedA.Id));
+        Assert.NotNull(manager.GetJob(completedA.Id));
+        Assert.NotNull(manager.GetJob(failedB.Id));
+
+        // Admin clears remaining Failed/Cancelled jobs across all users without touching Queued/Completed
+        int removedAll = await manager.ClearFailedAndCancelledJobsAsync();
+        Assert.Equal(1, removedAll);
+        Assert.Null(manager.GetJob(failedB.Id));
+        Assert.Equal(2, manager.GetJobs().Count);
+    }
+
     public void Dispose()
     {
         try

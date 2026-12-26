@@ -1966,6 +1966,11 @@
       document.body.appendChild(drawer);
     }
 
+    const failedCount = active.filter((j) => j.State === 'Failed').length;
+    const clearFailedBtnHtml = failedCount > 0
+      ? `<div style="margin-top:8px;text-align:right;"><button type="button" class="aiu-btn aiu-btn-danger" id="aiu-queue-clear-failed" style="padding:4px 10px;font-size:12px;">Clear Failed (${failedCount})</button></div>`
+      : '';
+
     const itemsHtml = state.queueExpanded
       ? `<div class="aiu-queue-list">${active
           .map(
@@ -1978,7 +1983,7 @@
             <div>${escapeHtml(j.State)} · ${(j.ProgressPercent || 0).toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)</div>
           </div>`
           )
-          .join('')}</div>`
+          .join('')}${clearFailedBtnHtml}</div>`
       : '';
 
     drawer.innerHTML = `
@@ -1992,6 +1997,21 @@
       state.queueExpanded = !state.queueExpanded;
       refreshQueueDrawer();
     });
+
+    const clearFailedBtn = drawer.querySelector('#aiu-queue-clear-failed');
+    if (clearFailedBtn) {
+      clearFailedBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        clearFailedBtn.disabled = true;
+        try {
+          await apiJson('AIUpscale/Jobs/Clear', { method: 'DELETE' });
+          await refreshQueueDrawer();
+        } catch (err) {
+          showToast(`Failed to clear queue: ${err.message}`, 5000);
+          clearFailedBtn.disabled = false;
+        }
+      });
+    }
 
     scheduleQueuePoll(8000);
   }

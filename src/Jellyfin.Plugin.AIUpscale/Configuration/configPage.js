@@ -637,6 +637,18 @@ export default function (view) {
           j.State === 'Queued' || j.State === 'Analyzing' || j.State === 'Processing' || j.State === 'Muxing' || j.State === 'Finalizing'
         ).length;
         const completedCount = list.filter((j) => j.State === 'Completed').length;
+        const clearableCount = list.filter((j) => j.State === 'Failed' || j.State === 'Cancelled').length;
+
+        const clearBtn = view.querySelector('#ClearQueueBtn');
+        if (clearBtn) {
+          clearBtn.disabled = clearableCount === 0;
+          const labelSpan = clearBtn.querySelector('span');
+          if (labelSpan) {
+            labelSpan.textContent = clearableCount > 0
+              ? `Clear Failed / Cancelled (${clearableCount})`
+              : 'Clear Failed / Cancelled';
+          }
+        }
 
         if (tabCount) tabCount.textContent = String(activeCount || list.length);
         if (statVal) statVal.textContent = String(activeCount);
@@ -1094,6 +1106,16 @@ export default function (view) {
   view.querySelector('#RefreshGpusBtn').addEventListener('click', refreshGpus);
   view.querySelector('#RefreshModelsBtn').addEventListener('click', refreshModels);
   view.querySelector('#RefreshJobsBtn').addEventListener('click', refreshJobs);
+  view.querySelector('#ClearQueueBtn')?.addEventListener('click', () => {
+    const clearBtn = view.querySelector('#ClearQueueBtn');
+    if (clearBtn) clearBtn.disabled = true;
+    apiFetch('AIUpscale/Jobs/Clear', 'DELETE')
+      .then(() => refreshJobs())
+      .catch((err) => {
+        showActionError('Clear queue', err);
+        refreshJobs();
+      });
+  });
   view.querySelector('#OutputMode').addEventListener('change', updateOutputFolderState);
   view.querySelector('#ScannerPreviewCloseBtn')?.addEventListener('click', () => {
     const modal = view.querySelector('#ScannerPreviewModal');
