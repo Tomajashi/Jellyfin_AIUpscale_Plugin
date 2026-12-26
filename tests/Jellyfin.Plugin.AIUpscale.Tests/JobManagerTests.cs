@@ -396,6 +396,68 @@ public class JobManagerTests : IDisposable
         Assert.Equal(UpscaleJobState.Completed, manager.GetJob(completedA.Id)!.State);
     }
 
+    [Fact]
+    public async Task ResumeJobAndResumeAll_ResumesCancelledJobsWithUpdatedOptionsAndHonorsConcurrency()
+    {
+        string dbPath = Path.Combine(_tempDir, "resume_cancelled.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration
+        {
+            MaxConcurrentJobs = 4,
+            DefaultTargetHeight = 1080,
+            DefaultCodec = "hevc_nvenc",
+            DefaultCq = 20
+        };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        Guid userA = Guid.NewGuid();
+        UpscaleJob job1 = manager.EnqueueJob(Guid.NewGuid(), "Ep 1", "/media/ep1.mkv", userA, new EnqueueJobRequest { ModelId = "4x_animesharp", TargetHeight = 1080 });
+        UpscaleJob job2 = manager.EnqueueJob(Guid.NewGuid(), "Ep 2", "/media/ep2.mkv", userA, new EnqueueJobRequest { ModelId = "4x_animesharp", TargetHeight = 1080 });
+        UpscaleJob doneJob = manager.EnqueueJob(Guid.NewGuid(), "Ep 0", "/media/ep0.mkv", userA, new EnqueueJobRequest { ModelId = "4x_animesharp", TargetHeight = 1080 });
+        doneJob.State = UpscaleJobState.Completed;
+        store.Upsert(doneJob);
+
+        // Simulate both jobs having been cancelled on both Jellyfin and the worker
+        job1.State = UpscaleJobState.Cancelled;
+        job2.State = UpscaleJobState.Cancelled;
+        store.Upsert(job1);
+        store.Upsert(job2);
+        worker.Jobs[job1.Id] = new WorkerJobManifest { JobId = job1.Id, State = "cancelled" };
+        worker.Jobs[job2.Id] = new WorkerJobManifest { JobId = job2.Id, State = "cancelled" };
+
+        // User changes settings (MaxConcurrentJobs = 1, 1440p, CQ 18, 2x model) and clicks Resume All!
+        config.MaxConcurrentJobs = 1;
+        config.DefaultTargetHeight = 1440;
+        config.DefaultCq = 18;
+
+        int resumed = await manager.ResumeAllJobsAsync(
+            applyCurrentOptions: true,
+            modelResolver: (_j, _ct) => Task.FromResult<string?>("2x_hfa2k_span"));
+
+        Assert.Equal(2, resumed);
+        // Only 1 job dispatched due to new MaxConcurrentJobs = 1!
+        Assert.Single(worker.SubmittedRequests);
+        Assert.Equal("2x_hfa2k_span", worker.SubmittedRequests[0].Settings.ModelId);
+        Assert.Equal(1440, worker.SubmittedRequests[0].Settings.TargetHeight);
+        Assert.Equal(18, worker.SubmittedRequests[0].Settings.Cq);
+
+        UpscaleJob updated1 = manager.GetJob(job1.Id)!;
+        UpscaleJob updated2 = manager.GetJob(job2.Id)!;
+        Assert.Equal(UpscaleJobState.Processing, updated1.State);
+        Assert.Equal("2x_hfa2k_span", updated1.ModelId);
+        Assert.Equal(1440, updated1.TargetHeight);
+        // Second job stays Queued (NOT clobbered back to Cancelled by stale workerMap!)
+        Assert.Equal(UpscaleJobState.Queued, updated2.State);
+        Assert.Equal("2x_hfa2k_span", updated2.ModelId);
+        Assert.Equal(UpscaleJobState.Completed, manager.GetJob(doneJob.Id)!.State);
+    }
+
     public void Dispose()
     {
         try

@@ -699,6 +699,20 @@ export default function (view) {
         const stoppableCount = list.filter((j) =>
           j.State !== 'Completed' && j.State !== 'Failed' && j.State !== 'Cancelled'
         ).length;
+        const resumableCount = list.filter((j) =>
+          j.State === 'Paused' || j.State === 'Interrupted' || j.State === 'Cancelled' || j.State === 'Failed'
+        ).length;
+
+        const resumeAllBtn = view.querySelector('#ResumeAllJobsBtn');
+        if (resumeAllBtn) {
+          resumeAllBtn.disabled = resumableCount === 0;
+          const labelSpan = resumeAllBtn.querySelector('span');
+          if (labelSpan) {
+            labelSpan.textContent = resumableCount > 0
+              ? `Resume All (${resumableCount})`
+              : 'Resume All';
+          }
+        }
 
         const stopAllBtn = view.querySelector('#StopAllJobsBtn');
         if (stopAllBtn) {
@@ -744,6 +758,9 @@ export default function (view) {
           const fillClass = j.State === 'Completed'
             ? 'aiu-progress-fill is-done'
             : (j.State === 'Failed' ? 'aiu-progress-fill is-err' : 'aiu-progress-fill');
+          const fpsInfo = j.State === 'Processing' && Number(j.AvgFps || 0) > 0
+            ? ` · ${Number(j.AvgFps).toFixed(1)} fps${j.EtaSeconds > 0 ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m` : ''}`
+            : '';
           const tr = document.createElement('tr');
           tr.innerHTML = `
             <td><strong>${escapeHtml(j.ItemName)}</strong></td>
@@ -751,7 +768,7 @@ export default function (view) {
             <td>${jobStatePill(j.State)}</td>
             <td class="aiu-progress-wrap">
               <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
-              <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)</div>
+              <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(fpsInfo)}</div>
             </td>
             <td class="aiu-actions"></td>`;
 
@@ -766,10 +783,10 @@ export default function (view) {
           };
           if (j.State === 'Processing' || j.State === 'Queued') {
             addBtn('Pause', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Pause`, 'POST');
-          } else if (j.State === 'Paused' || j.State === 'Interrupted') {
-            addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume`, 'POST', 'button-submit');
+          } else if (j.State === 'Paused' || j.State === 'Interrupted' || j.State === 'Cancelled') {
+            addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume?applyCurrentOptions=true`, 'POST', 'button-submit');
           } else if (j.State === 'Failed') {
-            addBtn('Retry', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Retry`, 'POST', 'button-submit');
+            addBtn('Retry', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Retry?applyCurrentOptions=true`, 'POST', 'button-submit');
           }
           if (j.State !== 'Completed' && j.State !== 'Cancelled') {
             addBtn('Cancel', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}`, 'DELETE', 'button-delete');
@@ -1178,6 +1195,16 @@ export default function (view) {
   view.querySelector('#RefreshGpusBtn').addEventListener('click', refreshGpus);
   view.querySelector('#RefreshModelsBtn').addEventListener('click', refreshModels);
   view.querySelector('#RefreshJobsBtn').addEventListener('click', refreshJobs);
+  view.querySelector('#ResumeAllJobsBtn')?.addEventListener('click', () => {
+    const resumeAllBtn = view.querySelector('#ResumeAllJobsBtn');
+    if (resumeAllBtn) resumeAllBtn.disabled = true;
+    apiFetch('AIUpscale/Jobs/ResumeAll?applyCurrentOptions=true', 'POST')
+      .then(() => refreshJobs())
+      .catch((err) => {
+        showActionError('Resume all jobs', err);
+        refreshJobs();
+      });
+  });
   view.querySelector('#StopAllJobsBtn')?.addEventListener('click', () => {
     const stopAllBtn = view.querySelector('#StopAllJobsBtn');
     if (stopAllBtn) stopAllBtn.disabled = true;

@@ -490,3 +490,52 @@ def test_replace_original_verifies_parity_archives_to_trash_and_prunes_expired(
     assert prune_trash_folder(trash_dir, retention_days=7) == 1
     assert not archived_file.exists()
     assert not sidecars[0].exists()
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for cancelled-job resume test",
+)
+def test_cancelled_job_can_be_resumed_with_same_or_updated_settings(tmp_path: Path) -> None:
+    src = tmp_path / "cancel_resume.mkv"
+    out1 = tmp_path / "cancel_resume_360p.mkv"
+    out2 = tmp_path / "cancel_resume_480p.mkv"
+    _generate_av_sample(src, duration=2, fps=24)
+
+    mgr = BatchJobManager(
+        cache_dir=tmp_path / "cache",
+        registry=ModelRegistry(tmp_path / "data"),
+        engine_cache=EngineCache(tmp_path / "data"),
+        runtime_tier="cpu-dev",
+    )
+    settings_360 = JobSettings(
+        model_id="lanczos_2x",
+        backend="lanczos",
+        target_height=360,
+        codec="libx264",
+        chunk_seconds=1,
+    )
+    mgr.submit_job(
+        job_id="cancel-resume-job",
+        source_path=str(src),
+        output_path=str(out1),
+        settings=settings_360,
+        auto_start=False,
+    )
+    assert mgr.cancel_job("cancel-resume-job", delete_cache=False) is True
+    assert mgr.get_job("cancel-resume-job").state == "cancelled"  # type: ignore[union-attr]
+
+    # Re-submitting with updated settings (480p) transitions cancelled -> queued cleanly
+    settings_480 = settings_360.model_copy(update={"target_height": 480})
+    requeued = mgr.submit_job(
+        job_id="cancel-resume-job",
+        source_path=str(src),
+        output_path=str(out2),
+        settings=settings_480,
+        auto_start=False,
+    )
+    assert requeued.state == "queued"
+    done = mgr.run_job_sync("cancel-resume-job")
+    assert done.state == "completed"
+    assert out2.is_file()
+    assert probe_video(out2).height == 480

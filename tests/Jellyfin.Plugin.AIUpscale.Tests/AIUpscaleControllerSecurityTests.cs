@@ -372,8 +372,8 @@ public class AIUpscaleControllerSecurityTests : IDisposable
         Assert.Empty(bobList);
         Assert.IsType<ForbidResult>(controller.GetJob(aliceJob.Id).Result);
         Assert.IsType<ForbidResult>((await controller.PauseJob(aliceJob.Id, CancellationToken.None)).Result);
-        Assert.IsType<ForbidResult>((await controller.ResumeJob(aliceJob.Id, CancellationToken.None)).Result);
-        Assert.IsType<ForbidResult>((await controller.RetryJob(aliceJob.Id, CancellationToken.None)).Result);
+        Assert.IsType<ForbidResult>((await controller.ResumeJob(aliceJob.Id, true, CancellationToken.None)).Result);
+        Assert.IsType<ForbidResult>((await controller.RetryJob(aliceJob.Id, true, CancellationToken.None)).Result);
         Assert.IsType<ForbidResult>(await controller.CancelJob(aliceJob.Id, false, CancellationToken.None));
 
         // Path-traversal jobId is rejected with 400 BadRequest

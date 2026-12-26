@@ -499,11 +499,15 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Resumes a paused or interrupted pre-upscaling job from its last verified chunk.
+    /// Resumes a paused, interrupted, cancelled, or failed pre-upscaling job,
+    /// optionally applying the latest plugin Upscaling settings.
     /// </summary>
     [HttpPost("Jobs/{jobId}/Resume")]
     [Authorize]
-    public async Task<ActionResult<UpscaleJob>> ResumeJob([FromRoute] string jobId, CancellationToken cancellationToken)
+    public async Task<ActionResult<UpscaleJob>> ResumeJob(
+        [FromRoute] string jobId,
+        [FromQuery] bool applyCurrentOptions = true,
+        CancellationToken cancellationToken = default)
     {
         if (!JobManager.IsValidJobId(jobId))
         {
@@ -527,16 +531,36 @@ public class AIUpscaleController : ControllerBase
             return Forbid();
         }
 
-        UpscaleJob? job = await _jobManager.ResumeJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+        string? resolvedModelId = null;
+        if (applyCurrentOptions)
+        {
+            BaseItem? item = _libraryManager.GetItemById(existing.ItemId);
+            if (item is not null)
+            {
+                ModelRecommendationResult rec = await RecommendForItemAsync(
+                    item,
+                    UpscaleMode.PreUpscale,
+                    allowVisualCheck: false,
+                    cancellationToken).ConfigureAwait(false);
+                resolvedModelId = rec.RecommendedModelId;
+            }
+        }
+
+        UpscaleJob? job = await _jobManager
+            .ResumeJobAsync(jobId, applyCurrentOptions, resolvedModelId, cancellationToken)
+            .ConfigureAwait(false);
         return job is null ? NotFound() : Ok(isAdmin ? job : RedactJobForNonAdmin(job));
     }
 
     /// <summary>
-    /// Retries a failed pre-upscaling job.
+    /// Retries a failed or cancelled pre-upscaling job, optionally applying current plugin Upscaling settings.
     /// </summary>
     [HttpPost("Jobs/{jobId}/Retry")]
     [Authorize]
-    public async Task<ActionResult<UpscaleJob>> RetryJob([FromRoute] string jobId, CancellationToken cancellationToken)
+    public async Task<ActionResult<UpscaleJob>> RetryJob(
+        [FromRoute] string jobId,
+        [FromQuery] bool applyCurrentOptions = true,
+        CancellationToken cancellationToken = default)
     {
         if (!JobManager.IsValidJobId(jobId))
         {
@@ -560,15 +584,25 @@ public class AIUpscaleController : ControllerBase
             return Forbid();
         }
 
-        UpscaleJob? job = _jobManager.RetryJob(jobId);
-        if (job is null)
+        string? resolvedModelId = null;
+        if (applyCurrentOptions)
         {
-            return NotFound();
+            BaseItem? item = _libraryManager.GetItemById(existing.ItemId);
+            if (item is not null)
+            {
+                ModelRecommendationResult rec = await RecommendForItemAsync(
+                    item,
+                    UpscaleMode.PreUpscale,
+                    allowVisualCheck: false,
+                    cancellationToken).ConfigureAwait(false);
+                resolvedModelId = rec.RecommendedModelId;
+            }
         }
 
-        await _jobManager.ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
-        UpscaleJob resolved = _jobManager.GetJob(jobId) ?? job;
-        return Ok(isAdmin ? resolved : RedactJobForNonAdmin(resolved));
+        UpscaleJob? job = await _jobManager
+            .ResumeJobAsync(jobId, applyCurrentOptions, resolvedModelId, cancellationToken)
+            .ConfigureAwait(false);
+        return job is null ? NotFound() : Ok(isAdmin ? job : RedactJobForNonAdmin(job));
     }
 
     /// <summary>
@@ -661,6 +695,71 @@ public class AIUpscaleController : ControllerBase
             .CancelAllActiveJobsAsync(deleteCache, isAdmin ? null : userId, cancellationToken)
             .ConfigureAwait(false);
         return Ok(new { stopped, deleteCache });
+    }
+
+    /// <summary>
+    /// Resumes all paused, interrupted, cancelled, and failed pre-upscaling jobs,
+    /// optionally applying the current plugin Upscaling settings and re-evaluating Auto model selection.
+    /// </summary>
+    [HttpPost("Jobs/ResumeAll")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<IActionResult> ResumeAllJobs(
+        [FromQuery] bool applyCurrentOptions = true,
+        CancellationToken cancellationToken = default)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        if (!isAdmin && userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
+        Func<UpscaleJob, CancellationToken, Task<string?>>? modelResolver = null;
+        if (applyCurrentOptions)
+        {
+            PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+            List<WorkerModelStatus> models = [];
+            List<WorkerBenchmarkResult> benchmarks = [];
+            try
+            {
+                models = await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false);
+                benchmarks = await _worker.GetBenchmarksAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Worker model/benchmark fetch skipped during ResumeAll.");
+            }
+
+            modelResolver = (job, _ct) =>
+            {
+                BaseItem? item = _libraryManager.GetItemById(job.ItemId);
+                if (item is null)
+                {
+                    return Task.FromResult<string?>(null);
+                }
+
+                ContentClassificationResult cls = _classifier.Classify(ContentMetadataSnapshot.FromBaseItem(item));
+                ModelRecommendationResult rec = _recommender.Recommend(
+                    cls,
+                    ExtractSourceMetrics(item),
+                    UpscaleMode.PreUpscale,
+                    models,
+                    benchmarks,
+                    config);
+                return Task.FromResult<string?>(rec.RecommendedModelId);
+            };
+        }
+
+        int resumed = await _jobManager
+            .ResumeAllJobsAsync(applyCurrentOptions, modelResolver, isAdmin ? null : userId, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(new { resumed, applyCurrentOptions });
     }
 
     /// <summary>
