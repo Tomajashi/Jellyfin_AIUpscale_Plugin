@@ -22,6 +22,50 @@ class DynamicShapeProfile:
     max_batch: int = 4
 
 
+def select_shape_profile(scale: int, total_vram_mb: int = 0) -> DynamicShapeProfile:
+    """Choose a VRAM-safe TensorRT dynamic shape profile scaled to the model's output factor.
+
+    4x models (e.g. 23-block RRDBNet ESRGAN) at max=(4, 3, 1080, 1920) produce four 8K
+    output tensors and require >10 GB of builder workspace. Bounding 4x profiles to
+    544x960 (batch 2) fits full 480p un-tiled and 512px overlapping tiles for 720p/1080p/4K
+    while keeping TensorRT engine build memory well under 3 GB.
+    """
+    if scale >= 4:
+        if total_vram_mb >= 22000:
+            return DynamicShapeProfile(
+                name="v4_4x_64_to_720p_b2_fp16io",
+                min_height=64,
+                min_width=64,
+                opt_height=512,
+                opt_width=512,
+                max_height=720,
+                max_width=1280,
+                max_batch=2,
+            )
+        return DynamicShapeProfile(
+            name="v4_4x_64_to_544x960_b2_fp16io",
+            min_height=64,
+            min_width=64,
+            opt_height=512,
+            opt_width=512,
+            max_height=544,
+            max_width=960,
+            max_batch=2,
+        )
+    if scale == 3:
+        return DynamicShapeProfile(
+            name="v4_3x_64_to_720p_b2_fp16io",
+            min_height=64,
+            min_width=64,
+            opt_height=512,
+            opt_width=512,
+            max_height=720,
+            max_width=1280,
+            max_batch=2,
+        )
+    return DynamicShapeProfile()
+
+
 @dataclass(frozen=True)
 class EngineKey:
     """Composite identity ensuring engines are rebuilt whenever hardware/TRT/model changes."""

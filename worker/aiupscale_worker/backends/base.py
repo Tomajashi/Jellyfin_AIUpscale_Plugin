@@ -97,16 +97,28 @@ def choose_tile_size(
     input_width: int,
     scale: int,
 ) -> TileConfig:
-    """Choose a conservative tile size based on available VRAM and frame dimensions."""
+    """Choose a conservative tile size based on available VRAM, resolution, and scale factor."""
     pixels = input_height * input_width
     if vram_mb <= 0:
         return TileConfig(tile_size=0, overlap=0)
-    if vram_mb >= 10000 and pixels <= 1920 * 1080 and scale <= 2:
-        return TileConfig(tile_size=0, overlap=0)
-    if vram_mb >= 12000 and pixels <= 1920 * 1080:
+    if scale >= 4:
+        if vram_mb >= 20000 and pixels <= 1920 * 1080:
+            return TileConfig(tile_size=0, overlap=0)
+        if vram_mb >= 8000:
+            if pixels <= 854 * 480:
+                return TileConfig(tile_size=0, overlap=0)
+            return TileConfig(tile_size=512, overlap=16)
+        return TileConfig(tile_size=384, overlap=16)
+    if scale == 3:
+        if vram_mb >= 16000 and pixels <= 1920 * 1080:
+            return TileConfig(tile_size=0, overlap=0)
+        if vram_mb >= 10000 and pixels <= 1280 * 720:
+            return TileConfig(tile_size=0, overlap=0)
+        return TileConfig(tile_size=512 if vram_mb >= 8000 else 384, overlap=16)
+    if vram_mb >= 10000 and pixels <= 1920 * 1080:
         return TileConfig(tile_size=0, overlap=0)
     if vram_mb >= 8000:
-        if pixels <= 1280 * 720 and scale <= 2:
+        if pixels <= 1280 * 720:
             return TileConfig(tile_size=0, overlap=0)
         return TileConfig(tile_size=512, overlap=16)
     return TileConfig(tile_size=384, overlap=16)
