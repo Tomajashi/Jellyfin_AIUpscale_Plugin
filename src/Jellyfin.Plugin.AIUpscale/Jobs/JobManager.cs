@@ -226,33 +226,173 @@ public sealed class JobManager
         return job;
     }
 
-    public async Task<UpscaleJob?> ResumeJobAsync(string jobId, CancellationToken cancellationToken = default)
+    public async Task<UpscaleJob?> ResumeJobAsync(
+        string jobId,
+        bool applyCurrentOptions = false,
+        string? resolvedModelId = null,
+        CancellationToken cancellationToken = default)
     {
         UpscaleJob? job = _store.GetById(jobId);
-        if (job is null || job.IsTerminal)
+        if (job is null || job.State == UpscaleJobState.Completed)
         {
             return job;
         }
 
+        if (applyCurrentOptions)
+        {
+            ApplyCurrentSettingsToJob(job, _configProvider(), resolvedModelId);
+        }
+
         job.State = UpscaleJobState.Queued;
         job.Error = null;
+        job.CompletedAtUtc = null;
+        job.CacheCleaned = false;
         _store.Upsert(job);
 
         try
         {
-            WorkerJobManifest? workerJob = await _worker.ResumeBatchJobAsync(jobId, cancellationToken).ConfigureAwait(false);
-            if (workerJob is not null)
-            {
-                ApplyWorkerManifest(job, workerJob);
-                _store.Upsert(job);
-            }
+            await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Worker resume failed for {JobId}; queue task will re-dispatch it.", jobId);
+            _logger.LogWarning(ex, "Immediate dispatch after resuming job {JobId} failed; scheduled task will retry.", jobId);
         }
 
-        return job;
+        return _store.GetById(jobId) ?? job;
+    }
+
+    /// <summary>
+    /// Resumes all paused, interrupted, cancelled, and failed jobs, optionally applying the latest
+    /// plugin Upscaling configuration (target height, codec, quality, precision, model selection, etc.)
+    /// and dispatching strictly up to <see cref="PluginConfiguration.MaxConcurrentJobs"/>.
+    /// </summary>
+    public async Task<int> ResumeAllJobsAsync(
+        bool applyCurrentOptions = true,
+        Func<UpscaleJob, CancellationToken, Task<string?>>? modelResolver = null,
+        Guid? onlyForUserId = null,
+        CancellationToken cancellationToken = default)
+    {
+        PluginConfiguration config = _configProvider();
+        List<UpscaleJob> targets = _store.GetAll()
+            .Where(j =>
+                j.State is UpscaleJobState.Paused
+                    or UpscaleJobState.Interrupted
+                    or UpscaleJobState.Cancelled
+                    or UpscaleJobState.Failed)
+            .Where(j => !onlyForUserId.HasValue || j.RequestedByUserId == onlyForUserId.Value)
+            .ToList();
+
+        if (targets.Count == 0)
+        {
+            return 0;
+        }
+
+        foreach (UpscaleJob job in targets)
+        {
+            if (applyCurrentOptions)
+            {
+                string? resolvedModel = null;
+                if (modelResolver is not null)
+                {
+                    try
+                    {
+                        resolvedModel = await modelResolver(job, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Could not re-resolve model for job {JobId}; keeping existing model {Model}.", job.Id, job.ModelId);
+                    }
+                }
+
+                ApplyCurrentSettingsToJob(job, config, resolvedModel);
+            }
+
+            job.State = UpscaleJobState.Queued;
+            job.Error = null;
+            job.CompletedAtUtc = null;
+            job.CacheCleaned = false;
+            _store.Upsert(job);
+        }
+
+        try
+        {
+            await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Immediate dispatch after Resume All failed; scheduled task will retry.");
+        }
+
+        _logger.LogInformation(
+            "Resumed {Count} pre-upscale job(s) (applyCurrentOptions={ApplyOptions}).",
+            targets.Count,
+            applyCurrentOptions);
+        return targets.Count;
+    }
+
+    internal static bool ApplyCurrentSettingsToJob(
+        UpscaleJob job,
+        PluginConfiguration config,
+        string? resolvedModelId = null)
+    {
+        int newTargetHeight = config.DefaultTargetHeight > 0 ? config.DefaultTargetHeight : job.TargetHeight;
+        string newCodec = !string.IsNullOrWhiteSpace(config.DefaultCodec) ? config.DefaultCodec.Trim() : job.Codec;
+        int newCq = config.DefaultCq;
+        string newPrecision = !string.IsNullOrWhiteSpace(config.Precision) ? config.Precision.Trim() : job.Precision;
+        string newDeinterlace = !string.IsNullOrWhiteSpace(config.DeinterlaceMode) ? config.DeinterlaceMode.Trim() : job.Deinterlace;
+        string newBitDepth = !string.IsNullOrWhiteSpace(config.OutputBitDepth) ? config.OutputBitDepth.Trim() : job.BitDepth;
+        int newChunkSeconds = Math.Clamp(config.ChunkSeconds, 5, 600);
+        int newGpuIndex = config.GpuIndices.Length > 0 ? config.GpuIndices[0] : job.GpuIndex;
+        bool newReplaceOriginal = config.OutputMode == OutputMode.ReplaceOriginalWithTrash;
+        string newModelId = !string.IsNullOrWhiteSpace(resolvedModelId)
+            ? resolvedModelId.Trim()
+            : job.ModelId;
+
+        string newOutputPath = OutputPathResolver.Resolve(
+            job.SourcePath,
+            config,
+            targetHeight: newTargetHeight,
+            targetWidth: null,
+            modelId: newModelId,
+            codec: newCodec,
+            overrideMode: config.OutputMode);
+
+        bool changed =
+            !string.Equals(job.ModelId, newModelId, StringComparison.Ordinal) ||
+            job.TargetHeight != newTargetHeight ||
+            !string.Equals(job.Codec, newCodec, StringComparison.OrdinalIgnoreCase) ||
+            job.Cq != newCq ||
+            !string.Equals(job.Precision, newPrecision, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(job.Deinterlace, newDeinterlace, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(job.BitDepth, newBitDepth, StringComparison.OrdinalIgnoreCase) ||
+            job.ChunkSeconds != newChunkSeconds ||
+            !string.Equals(job.OutputPath, newOutputPath, StringComparison.Ordinal);
+
+        job.ModelId = newModelId;
+        job.TargetHeight = newTargetHeight;
+        job.TargetWidth = null;
+        job.Codec = newCodec;
+        job.Cq = newCq;
+        job.Precision = newPrecision;
+        job.Deinterlace = newDeinterlace;
+        job.BitDepth = newBitDepth;
+        job.ChunkSeconds = newChunkSeconds;
+        job.GpuIndex = newGpuIndex;
+        job.ReplaceOriginal = newReplaceOriginal;
+        job.OutputPath = newOutputPath;
+
+        if (changed)
+        {
+            job.ProgressPercent = 0.0;
+            job.CompletedChunks = 0;
+            job.TotalChunks = 0;
+            job.AvgFps = 0.0;
+            job.EtaSeconds = null;
+            job.LibraryRefreshed = false;
+            job.CacheCleaned = false;
+        }
+
+        return changed;
     }
 
     public UpscaleJob? RetryJob(string jobId)
@@ -521,6 +661,15 @@ public sealed class JobManager
             {
                 if (workerMap.TryGetValue(job.Id, out WorkerJobManifest? remote))
                 {
+                    // Do not let a stale terminal/paused worker record overwrite a job that was just
+                    // explicitly resumed or retried locally; Step 2 will re-submit it to the worker.
+                    UpscaleJobState remoteState = UpscaleJob.ParseWorkerState(remote.State);
+                    if (job.State == UpscaleJobState.Queued &&
+                        remoteState is UpscaleJobState.Cancelled or UpscaleJobState.Failed or UpscaleJobState.Paused)
+                    {
+                        continue;
+                    }
+
                     ApplyWorkerManifest(job, remote);
                     if (job.State == UpscaleJobState.Completed && !job.LibraryRefreshed)
                     {

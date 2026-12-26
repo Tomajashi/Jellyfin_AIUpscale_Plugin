@@ -267,9 +267,13 @@ class BatchJobManager:
                 cleanup_orphan_parts(jdir)
                 manifest = existing
                 manifest.output_path = output_path
-                if manifest.state in ("interrupted", "paused", "failed"):
+                if manifest.state in ("interrupted", "paused", "failed", "cancelled"):
                     manifest.state = "queued"
                     manifest.error = None
+                    for chunk in manifest.chunks:
+                        if chunk.status in ("processing", "failed"):
+                            chunk.status = "pending"
+                            chunk.error = None
                 save_manifest_atomic(manifest, mpath)
             else:
                 if existing is not None:
@@ -326,13 +330,17 @@ class BatchJobManager:
             manifest = self._manifests.get(job_id)
             if manifest is None:
                 return None
-            if manifest.state in ("completed", "cancelled"):
+            if manifest.state == "completed":
                 return manifest.model_copy(deep=True)
             self._pause_flags.setdefault(job_id, threading.Event()).clear()
             self._cancel_flags.setdefault(job_id, threading.Event()).clear()
             self._paused_for_realtime.pop(job_id, None)
             manifest.state = "queued"
             manifest.error = None
+            for chunk in manifest.chunks:
+                if chunk.status in ("processing", "failed"):
+                    chunk.status = "pending"
+                    chunk.error = None
             save_manifest_atomic(manifest, self.manifest_path(job_id))
             self._emit("job_resumed", manifest)
             self._spawn_worker_thread(job_id)
@@ -698,6 +706,40 @@ class BatchJobManager:
             watcher = threading.Thread(target=_watch_cancel, daemon=True)
             watcher.start()
 
+            last_progress_emit = 0.0
+            est_chunk_frames = chunk.expected_frames or max(
+                1, int(round(max(chunk.duration_seconds, 1.0) * max(manifest.fps, 24.0)))
+            )
+
+            def _on_frame_progress(
+                frames_done: int,
+                _total: int | None,
+                chunk_fps: float,
+                expected: int = est_chunk_frames,
+            ) -> None:
+                nonlocal last_progress_emit
+                now = time.monotonic()
+                if (now - last_progress_emit) < 2.0:
+                    return
+                last_progress_emit = now
+                total_chunks = max(1, len(manifest.chunks))
+                done_chunks = manifest.completed_chunks()
+                chunk_frac = min(0.99, frames_done / max(1, expected))
+                manifest.progress_percent = round(
+                    ((done_chunks + chunk_frac) / total_chunks) * 100.0, 2
+                )
+                manifest.avg_fps = round(chunk_fps, 2)
+                rem_this = max(0, expected - frames_done)
+                rem_other = sum(
+                    c.expected_frames or 0
+                    for c in manifest.chunks
+                    if c.status != "done" and c.index != chunk.index
+                )
+                manifest.eta_seconds = (
+                    round((rem_this + rem_other) / chunk_fps, 1) if chunk_fps > 0 else None
+                )
+                self._emit("job_progress", manifest)
+
             try:
                 result = run_video_pipeline(
                     manifest.source.path,
@@ -715,6 +757,7 @@ class BatchJobManager:
                     start_seconds=chunk.start_seconds,
                     duration_seconds=chunk.duration_seconds if chunk.duration_seconds > 0 else None,
                     cancel_event=chunk_cancel,
+                    on_progress=_on_frame_progress,
                     extra_output_args=["-f", "matroska"],
                     deinterlace=manifest.settings.deinterlace,
                     bit_depth=manifest.settings.bit_depth,
