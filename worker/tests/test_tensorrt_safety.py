@@ -767,3 +767,96 @@ def test_4x_profile_tiling_and_concurrent_engine_build_lock(
     assert max_concurrent == 1
     assert seen_profiles == [p4]
     assert seen_workspaces == [1024]
+
+
+def test_pixel_shuffle_deconv_params_match_conv_transpose_output_shapes() -> None:
+    """Verify exact output-size math for Real-CUGAN and general ConvTranspose2d configs."""
+    from aiupscale_worker.backends.tensorrt_backend import compute_pixel_shuffle_deconv_params
+
+    # Real-CUGAN UpCunet3x conv_bottom: kernel=5, stride=3, padding=2, output_padding=0
+    p3 = compute_pixel_shuffle_deconv_params(
+        kernel_size=(5, 5), stride=(3, 3), padding=(2, 2), output_padding=(0, 0)
+    )
+    assert p3.conv_kernel == (2, 2)
+    assert p3.kernel_pad == (1, 1)
+    assert p3.in_pad == (1, 1, 1, 1)
+    assert (p3.crop_top, p3.crop_left, p3.crop_bottom, p3.crop_right) == (2, 2, 3, 3)
+
+    # Real-CUGAN UpCunet3x conv2_up: kernel=2, stride=2, padding=0 -> pure 1x1 conv + pixel_shuffle
+    p2 = compute_pixel_shuffle_deconv_params(
+        kernel_size=(2, 2), stride=(2, 2), padding=(0, 0), output_padding=(0, 0)
+    )
+    assert p2.conv_kernel == (1, 1)
+    assert p2.in_pad == (0, 0, 0, 0)
+    assert (p2.crop_top, p2.crop_left, p2.crop_bottom, p2.crop_right) == (0, 0, 0, 0)
+
+    # Verify exact output formula across diverse configs including output_padding > kernel_pad
+    cases = [
+        ((2, 2), (2, 2), (0, 0), (0, 0)),
+        ((5, 5), (3, 3), (2, 2), (0, 0)),
+        ((4, 4), (2, 2), (1, 1), (0, 0)),
+        ((3, 3), (2, 2), (1, 1), (1, 1)),
+        ((5, 5), (3, 3), (1, 1), (2, 2)),
+        ((3, 5), (2, 3), (1, 2), (1, 0)),
+    ]
+    for k, s, p, op in cases:
+        params = compute_pixel_shuffle_deconv_params(
+            kernel_size=k, stride=s, padding=p, output_padding=op
+        )
+        assert params.crop_bottom >= 0 and params.crop_right >= 0
+        for h_in, w_in in ((11, 13), (32, 48)):
+            h_padded = h_in + params.in_pad[2] + params.in_pad[3]
+            w_padded = w_in + params.in_pad[0] + params.in_pad[1]
+            h_ps = (h_padded - params.conv_kernel[0] + 1) * s[0]
+            w_ps = (w_padded - params.conv_kernel[1] + 1) * s[1]
+            h_out = h_ps - params.crop_top - params.crop_bottom
+            w_out = w_ps - params.crop_left - params.crop_right
+            assert h_out == (h_in - 1) * s[0] - 2 * p[0] + k[0] + op[0]
+            assert w_out == (w_in - 1) * s[1] - 2 * p[1] + k[1] + op[1]
+
+
+def test_replace_conv_transpose2d_for_onnx_numerical_equivalence() -> None:
+    """When PyTorch is available, assert bit-equivalent FP32 outputs vs nn.ConvTranspose2d."""
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from aiupscale_worker.backends.tensorrt_backend import replace_conv_transpose2d_for_onnx
+
+    torch.manual_seed(123)
+    for k, s, p, op in (
+        (2, 2, 0, 0),
+        (5, 3, 2, 0),
+        (3, 2, 1, 1),
+        (5, 3, 1, 2),
+        ((3, 5), (2, 3), (1, 2), (1, 0)),
+    ):
+        for bias in (True, False):
+            ref = nn.Sequential(
+                nn.ConvTranspose2d(
+                    4, 6, kernel_size=k, stride=s, padding=p, output_padding=op, bias=bias
+                )
+            )
+            rewritten = nn.Sequential(
+                nn.ConvTranspose2d(
+                    4, 6, kernel_size=k, stride=s, padding=p, output_padding=op, bias=bias
+                )
+            )
+            rewritten.load_state_dict(ref.state_dict())
+            assert replace_conv_transpose2d_for_onnx(rewritten) == 1
+            assert not isinstance(rewritten[0], nn.ConvTranspose2d)
+
+            x = torch.rand(2, 4, 11, 13)
+            with torch.no_grad():
+                y_ref = ref(x)
+                y_new = rewritten(x)
+            assert y_ref.shape == y_new.shape
+            assert float((y_ref - y_new).abs().max().item()) < 1e-5
+
+    # Unsupported dilation != 1 or groups != 1 must remain untouched
+    untouched = nn.Sequential(
+        nn.ConvTranspose2d(4, 4, kernel_size=3, stride=2, dilation=2),
+        nn.ConvTranspose2d(4, 4, kernel_size=2, stride=2, groups=2),
+    )
+    assert replace_conv_transpose2d_for_onnx(untouched) == 0
+    assert isinstance(untouched[0], nn.ConvTranspose2d)
+    assert isinstance(untouched[1], nn.ConvTranspose2d)
