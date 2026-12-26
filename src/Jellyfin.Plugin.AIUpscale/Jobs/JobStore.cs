@@ -81,6 +81,11 @@ public sealed class JobStore
                 total_chunks INTEGER NOT NULL,
                 avg_fps REAL NOT NULL,
                 eta_seconds REAL NULL,
+                active_backend TEXT NULL,
+                active_device TEXT NULL,
+                active_precision TEXT NULL,
+                active_encoder TEXT NULL,
+                backend_warning TEXT NULL,
                 error TEXT NULL,
                 worker_name TEXT NULL,
                 worker_url TEXT NULL,
@@ -174,6 +179,16 @@ public sealed class JobStore
             alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN preferred_worker_url TEXT NULL;";
             alter.ExecuteNonQuery();
         }
+
+        foreach (string col in new[] { "active_backend", "active_device", "active_precision", "active_encoder", "backend_warning" })
+        {
+            if (!existingColumns.Contains(col))
+            {
+                using SqliteCommand alter = conn.CreateCommand();
+                alter.CommandText = $"ALTER TABLE upscale_jobs ADD COLUMN {col} TEXT NULL;";
+                alter.ExecuteNonQuery();
+            }
+        }
     }
 
     public void Upsert(UpscaleJob job)
@@ -189,13 +204,13 @@ public sealed class JobStore
                     model_id, backend, precision, target_height, target_width, codec, cq, preset,
                     chunk_seconds, gpu_index, deinterlace, bit_depth, replace_original, bypass_schedule_window,
                     state, progress_percent, completed_chunks, total_chunks,
-                    avg_fps, eta_seconds, error, worker_name, worker_url, preferred_worker_name, preferred_worker_url, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
+                    avg_fps, eta_seconds, active_backend, active_device, active_precision, active_encoder, backend_warning, error, worker_name, worker_url, preferred_worker_name, preferred_worker_url, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
                 ) VALUES (
                     $id, $item_id, $item_name, $requested_by_user_id, $source_path, $output_path,
                     $model_id, $backend, $precision, $target_height, $target_width, $codec, $cq, $preset,
                     $chunk_seconds, $gpu_index, $deinterlace, $bit_depth, $replace_original, $bypass_schedule_window,
                     $state, $progress_percent, $completed_chunks, $total_chunks,
-                    $avg_fps, $eta_seconds, $error, $worker_name, $worker_url, $preferred_worker_name, $preferred_worker_url, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
+                    $avg_fps, $eta_seconds, $active_backend, $active_device, $active_precision, $active_encoder, $backend_warning, $error, $worker_name, $worker_url, $preferred_worker_name, $preferred_worker_url, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     output_path = excluded.output_path,
@@ -219,6 +234,11 @@ public sealed class JobStore
                     total_chunks = excluded.total_chunks,
                     avg_fps = excluded.avg_fps,
                     eta_seconds = excluded.eta_seconds,
+                    active_backend = excluded.active_backend,
+                    active_device = excluded.active_device,
+                    active_precision = excluded.active_precision,
+                    active_encoder = excluded.active_encoder,
+                    backend_warning = excluded.backend_warning,
                     error = excluded.error,
                     worker_name = excluded.worker_name,
                     worker_url = excluded.worker_url,
@@ -345,6 +365,11 @@ public sealed class JobStore
         cmd.Parameters.AddWithValue("$total_chunks", job.TotalChunks);
         cmd.Parameters.AddWithValue("$avg_fps", job.AvgFps);
         cmd.Parameters.AddWithValue("$eta_seconds", (object?)job.EtaSeconds ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$active_backend", (object?)job.ActiveBackend ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$active_device", (object?)job.ActiveDevice ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$active_precision", (object?)job.ActivePrecision ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$active_encoder", (object?)job.ActiveEncoder ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$backend_warning", (object?)job.BackendWarning ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$error", (object?)job.Error ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$worker_name", (object?)job.WorkerName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$worker_url", (object?)job.WorkerUrl ?? DBNull.Value);
@@ -389,6 +414,11 @@ public sealed class JobStore
             TotalChunks = r.GetInt32(r.GetOrdinal("total_chunks")),
             AvgFps = r.GetDouble(r.GetOrdinal("avg_fps")),
             EtaSeconds = r.IsDBNull(r.GetOrdinal("eta_seconds")) ? null : r.GetDouble(r.GetOrdinal("eta_seconds")),
+            ActiveBackend = r.IsDBNull(r.GetOrdinal("active_backend")) ? null : r.GetString(r.GetOrdinal("active_backend")),
+            ActiveDevice = r.IsDBNull(r.GetOrdinal("active_device")) ? null : r.GetString(r.GetOrdinal("active_device")),
+            ActivePrecision = r.IsDBNull(r.GetOrdinal("active_precision")) ? null : r.GetString(r.GetOrdinal("active_precision")),
+            ActiveEncoder = r.IsDBNull(r.GetOrdinal("active_encoder")) ? null : r.GetString(r.GetOrdinal("active_encoder")),
+            BackendWarning = r.IsDBNull(r.GetOrdinal("backend_warning")) ? null : r.GetString(r.GetOrdinal("backend_warning")),
             Error = r.IsDBNull(r.GetOrdinal("error")) ? null : r.GetString(r.GetOrdinal("error")),
             WorkerName = r.IsDBNull(r.GetOrdinal("worker_name")) ? null : r.GetString(r.GetOrdinal("worker_name")),
             WorkerUrl = r.IsDBNull(r.GetOrdinal("worker_url")) ? null : r.GetString(r.GetOrdinal("worker_url")),

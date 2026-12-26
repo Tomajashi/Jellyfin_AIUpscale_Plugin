@@ -204,6 +204,16 @@ class UpscaleBackend(abc.ABC):
         """Maximum micro-batch size efficiently supported by this backend instance."""
         return 1
 
+    @property
+    def device_label(self) -> str:
+        """Human-readable execution device (e.g. 'cuda:0' or 'cpu')."""
+        return "cpu"
+
+    @property
+    def fallback_warning(self) -> str | None:
+        """Optional diagnostic note when a faster backend/device was unavailable."""
+        return None
+
     @abc.abstractmethod
     def load_model(self, model_path: Path | None, scale: int) -> None:
         """Load model weights or initialize runtime resources."""

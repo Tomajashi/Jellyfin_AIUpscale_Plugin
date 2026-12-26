@@ -1008,6 +1008,44 @@
         font-size: 0.8em;
         max-width: 150px;
       }
+      #AIUpscaleConfigPage .aiu-fps-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 8px;
+        border-radius: 5px;
+        font-size: 0.78em;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #AIUpscaleConfigPage .aiu-fps-pill.is-live {
+        background: rgba(0, 164, 220, 0.22);
+        border: 1px solid rgba(0, 164, 220, 0.45);
+        color: #66d2f7;
+      }
+      #AIUpscaleConfigPage .aiu-fps-pill.is-fast {
+        background: rgba(76, 175, 80, 0.2);
+        border: 1px solid rgba(76, 175, 80, 0.45);
+        color: #6ee787;
+      }
+      #AIUpscaleConfigPage .aiu-fps-pill.is-avg {
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #cbd5e1;
+      }
+      #AIUpscaleConfigPage .aiu-fps-pill.is-warming {
+        background: rgba(255, 193, 7, 0.16);
+        border: 1px solid rgba(255, 193, 7, 0.35);
+        color: #ffd54f;
+      }
+      #AIUpscaleConfigPage .aiu-fps-pill.is-idle {
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        color: rgba(255, 255, 255, 0.45);
+      }
 
       @media (max-width: 1024px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
@@ -1839,12 +1877,13 @@
                       <th>Model / Target</th>
                       <th>Worker</th>
                       <th>State</th>
+                      <th>FPS</th>
                       <th>Progress</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody id="JobsTableBody">
-                    <tr><td colspan="6" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
+                    <tr><td colspan="7" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
                   </tbody>
                 </table>
               </div>

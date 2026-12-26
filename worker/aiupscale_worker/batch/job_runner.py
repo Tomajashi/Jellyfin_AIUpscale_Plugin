@@ -36,7 +36,8 @@ from aiupscale_worker.gpu.nvml_monitor import detect_gpus
 from aiupscale_worker.gpu.scheduler import GpuLease, MultiGpuScheduler
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
-from aiupscale_worker.pipeline.decoder import count_video_frames
+from aiupscale_worker.pipeline.decoder import VideoMetadata, count_video_frames, probe_video
+from aiupscale_worker.pipeline.encoder import resolve_encoder_codec
 from aiupscale_worker.pipeline.frame_pipeline import PipelineResult, run_video_pipeline
 from aiupscale_worker.pipeline.resize import compute_target_dimensions
 
@@ -181,6 +182,11 @@ class BatchJobManager:
             "total_chunks": len(manifest.chunks),
             "avg_fps": manifest.avg_fps,
             "eta_seconds": manifest.eta_seconds,
+            "active_backend": manifest.active_backend,
+            "active_device": manifest.active_device,
+            "active_precision": manifest.active_precision,
+            "active_encoder": manifest.active_encoder,
+            "backend_warning": manifest.backend_warning,
             "error": manifest.error,
         }
         payload.update(extra)
@@ -497,29 +503,33 @@ class BatchJobManager:
             manifest.chunks = []
 
         # Step 1: Analyze & write chunk plan once
+        source_meta: VideoMetadata | None = None
         if not manifest.chunks:
             manifest.state = "analyzing"
             save_manifest_atomic(manifest, mpath)
             self._emit("job_analyzing", manifest)
 
-            meta, chunks = build_chunk_plan(
+            source_meta, chunks = build_chunk_plan(
                 manifest.source.path,
                 target_chunk_seconds=manifest.settings.chunk_seconds,
                 ffprobe_path=self._ffprobe_path,
             )
             out_w, out_h = compute_target_dimensions(
-                meta.width,
-                meta.height,
+                source_meta.width,
+                source_meta.height,
                 target_height=manifest.settings.target_height,
                 target_width=manifest.settings.target_width,
             )
-            manifest.source_width = meta.width
-            manifest.source_height = meta.height
+            manifest.source_width = source_meta.width
+            manifest.source_height = source_meta.height
             manifest.output_width = out_w
             manifest.output_height = out_h
-            manifest.fps = meta.fps
+            manifest.fps = source_meta.fps
             manifest.chunks = chunks
             save_manifest_atomic(manifest, mpath)
+        else:
+            with contextlib.suppress(Exception):
+                source_meta = probe_video(manifest.source.path, ffprobe_path=self._ffprobe_path)
 
         # Step 2: Acquire GPU lease and load inference backend once across remaining chunks
         spec = self._registry.get_spec(manifest.settings.model_id)
@@ -573,6 +583,37 @@ class BatchJobManager:
                     tile_config=tile_cfg,
                 )
 
+                resolved_encoder, encoder_is_nvenc = resolve_encoder_codec(
+                    manifest.settings.codec,
+                    gpu,
+                    allow_cpu_fallback=manifest.settings.allow_cpu_fallback,
+                )
+                warnings_list: list[str] = []
+                if backend.fallback_warning:
+                    warnings_list.append(backend.fallback_warning)
+                if manifest.settings.codec.endswith("_nvenc") and not encoder_is_nvenc:
+                    warnings_list.append(
+                        f"NVENC ({manifest.settings.codec}) unavailable — fell back to CPU "
+                        f"{resolved_encoder} (ensure NVIDIA_DRIVER_CAPABILITIES includes 'video')"
+                    )
+                manifest.active_backend = backend.name
+                manifest.active_device = backend.device_label
+                manifest.active_precision = backend.precision
+                manifest.active_encoder = resolved_encoder
+                manifest.backend_warning = "; ".join(warnings_list) if warnings_list else None
+                save_manifest_atomic(manifest, mpath)
+                self._emit("job_processing", manifest)
+                if manifest.backend_warning:
+                    logger.warning(
+                        "Job %s running in degraded mode (%s/%s/%s, encoder=%s): %s",
+                        manifest.job_id,
+                        manifest.active_backend,
+                        manifest.active_device,
+                        manifest.active_precision,
+                        manifest.active_encoder,
+                        manifest.backend_warning,
+                    )
+
             fps_samples: list[float] = []
             for chunk in manifest.chunks:
                 if cancel_flag.is_set():
@@ -613,6 +654,7 @@ class BatchJobManager:
                     gpu,
                     cancel_flag,
                     pause_flag,
+                    metadata=source_meta,
                 )
                 if result is None:
                     # Paused or cancelled mid-chunk
@@ -667,6 +709,7 @@ class BatchJobManager:
         gpu: GpuCapabilities | None,
         cancel_flag: threading.Event,
         pause_flag: threading.Event,
+        metadata: VideoMetadata | None = None,
     ) -> PipelineResult | None:
         final_chunk_path = jdir / chunk.file
         part_chunk_path = jdir / f"{chunk.file}.part"
@@ -756,6 +799,7 @@ class BatchJobManager:
                     ffprobe_path=self._ffprobe_path,
                     start_seconds=chunk.start_seconds,
                     duration_seconds=chunk.duration_seconds if chunk.duration_seconds > 0 else None,
+                    metadata=metadata,
                     cancel_event=chunk_cancel,
                     on_progress=_on_frame_progress,
                     extra_output_args=["-f", "matroska"],

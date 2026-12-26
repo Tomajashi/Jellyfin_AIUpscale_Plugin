@@ -68,6 +68,16 @@ NVENC_TO_CPU_FALLBACK: dict[str, str] = {
     "av1_nvenc": "libsvtav1",
 }
 
+NVENC_TO_CPU_PRESET: dict[str, str] = {
+    "p1": "veryfast",
+    "p2": "veryfast",
+    "p3": "faster",
+    "p4": "fast",
+    "p5": "medium",
+    "p6": "slow",
+    "p7": "slow",
+}
+
 
 def resolve_encoder_codec(
     requested_codec: str,
@@ -196,9 +206,18 @@ def build_encoder_command(
         ):
             cmd.extend(["-bf", "0"])
     elif resolved_codec in ("libx264", "libx265"):
-        cpu_preset = preset if preset in (
-            "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"
-        ) else "medium"
+        if preset in (
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+        ):
+            cpu_preset = preset
+        else:
+            cpu_preset = NVENC_TO_CPU_PRESET.get(preset, "fast")
         cmd.extend(["-preset", cpu_preset, "-crf", str(cq)])
         if resolved_codec == "libx265" and hdr10 is not None:
             x265_parts = ["hdr-opt=1", "repeat-headers=1"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from pathlib import Path
 from typing import Any
@@ -201,6 +202,7 @@ class PyTorchBackend(UpscaleBackend):
         self._model: Any = None
         self._device: Any = None
         self._dtype: Any = None
+        self._fallback_warning: str | None = None
         self._infer_lock = threading.Lock()
 
     @property
@@ -214,6 +216,25 @@ class PyTorchBackend(UpscaleBackend):
     @property
     def scale(self) -> int:
         return self._scale
+
+    @property
+    def device_label(self) -> str:
+        if self._device is None:
+            return "cpu"
+        return str(self._device)
+
+    @property
+    def fallback_warning(self) -> str | None:
+        return self._fallback_warning
+
+    def set_fallback_warning(self, reason: str | None) -> None:
+        if not reason:
+            return
+        if self._fallback_warning:
+            if reason not in self._fallback_warning:
+                self._fallback_warning = f"{self._fallback_warning}; {reason}"
+        else:
+            self._fallback_warning = reason
 
     @property
     def supports_nv12_output(self) -> bool:
@@ -244,6 +265,28 @@ class PyTorchBackend(UpscaleBackend):
 
         use_cuda = torch.cuda.is_available()
         self._device = torch.device(f"cuda:{self._device_index}" if use_cuda else "cpu")
+
+        if use_cuda:
+            cudnn_mod = getattr(getattr(torch, "backends", None), "cudnn", None)
+            if cudnn_mod is not None:
+                cudnn_mod.benchmark = True
+                if hasattr(cudnn_mod, "allow_tf32"):
+                    cudnn_mod.allow_tf32 = True
+            cuda_be = getattr(getattr(torch, "backends", None), "cuda", None)
+            matmul_be = getattr(cuda_be, "matmul", None) if cuda_be is not None else None
+            if matmul_be is not None and hasattr(matmul_be, "allow_tf32"):
+                matmul_be.allow_tf32 = True
+        else:
+            self.set_fallback_warning(
+                "PyTorch CUDA unavailable in worker — running on CPU (expect ~0.1 FPS; "
+                "check Docker --gpus, NVIDIA driver >= CUDA tier, and PyTorch CUDA build)"
+            )
+            logger.error(
+                "PyTorch CUDA is NOT available! Running %s on CPU in FP32 — inference will be "
+                "extremely slow (~0.1 FPS). Verify NVIDIA Container Toolkit (--gpus all) and "
+                "host NVIDIA driver compatibility with this worker image.",
+                model_path.name,
+            )
 
         if not use_cuda or self._requested_precision == "fp32":
             self._dtype = torch.float32
@@ -335,6 +378,165 @@ class PyTorchBackend(UpscaleBackend):
                 return rgb_to_nv12_np(out_rgb, color_space=color_space)
             return out_rgb
 
+    def _infer_tiled_on_device(
+        self,
+        frame_rgb: np.ndarray,
+        tile_cfg: TileConfig,
+        *,
+        target_size: tuple[int, int] | None = None,
+        output_format: OutputPixelFormat = "rgb24",
+        color_space: str | None = None,
+        input_format: OutputPixelFormat = "rgb24",
+    ) -> np.ndarray | None:
+        """Run PyTorch tiled inference, stitching, resize, and NV12 conversion entirely on CUDA."""
+        import torch  # type: ignore[import-untyped]
+
+        if self._device is None or getattr(self._device, "type", "cpu") != "cuda":
+            return None
+
+        nn_mod = getattr(torch, "nn", None)
+        functional = getattr(nn_mod, "functional", None) if nn_mod is not None else None
+        if not hasattr(torch, "cat") or functional is None or not hasattr(functional, "pad"):
+            return None
+
+        with self._infer_lock:
+            if self._model is None:
+                raise RuntimeError("PyTorchBackend.load_model must be called before inference.")
+
+            torch.cuda.set_device(self._device)
+            try:
+                if input_format == "nv12":
+                    nv12_t = torch.from_numpy(np.ascontiguousarray(frame_rgb)).to(
+                        device=self._device, non_blocking=True
+                    )
+                    full_in = _nv12_to_rgb_nchw_on_device(
+                        nv12_t, color_space, self._dtype, torch
+                    )
+                    if full_in is None:
+                        return None
+                    height = int(full_in.shape[2])
+                    width = int(full_in.shape[3])
+                else:
+                    contiguous = np.ascontiguousarray(frame_rgb)
+                    height, width = contiguous.shape[:2]
+                    full_in = (
+                        torch.from_numpy(contiguous)
+                        .to(device=self._device, non_blocking=True)
+                        .permute(2, 0, 1)
+                        .unsqueeze(0)
+                        .to(dtype=self._dtype)
+                        .div_(255.0)
+                        .contiguous()
+                    )
+
+                tile_size = tile_cfg.tile_size
+                overlap = min(max(tile_cfg.overlap, 0), tile_size // 4)
+                tiles_y = math.ceil(height / tile_size)
+                tiles_x = math.ceil(width / tile_size)
+
+                raw_tiles: list[tuple[Any, int, int, int, int, int, int, int, int]] = []
+                max_th = 0
+                max_tw = 0
+                for ty in range(tiles_y):
+                    for tx in range(tiles_x):
+                        ofs_y = ty * tile_size
+                        ofs_x = tx * tile_size
+                        end_y = min(ofs_y + tile_size, height)
+                        end_x = min(ofs_x + tile_size, width)
+
+                        in_sy = max(ofs_y - overlap, 0)
+                        in_sx = max(ofs_x - overlap, 0)
+                        in_ey = min(end_y + overlap, height)
+                        in_ex = min(end_x + overlap, width)
+
+                        tile_t = full_in[:, :, in_sy:in_ey, in_sx:in_ex]
+                        th = in_ey - in_sy
+                        tw = in_ex - in_sx
+                        max_th = max(max_th, th)
+                        max_tw = max(max_tw, tw)
+                        raw_tiles.append(
+                            (tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw)
+                        )
+
+                # Pad all tiles to a single uniform (H, W) aligned to 8 so cuDNN benchmark
+                # reuses the fastest kernels across every tile and runs tiles in micro-batches.
+                uniform_h = ((max_th + 7) // 8) * 8
+                uniform_w = ((max_tw + 7) // 8) * 8
+                padded_items: list[tuple[Any, int, int, int, int, int, int]] = []
+                for tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw in raw_tiles:
+                    pad_h = uniform_h - th
+                    pad_w = uniform_w - tw
+                    if pad_h > 0 or pad_w > 0:
+                        tile_t = functional.pad(
+                            tile_t, (0, pad_w, 0, pad_h), mode="replicate"
+                        )
+                    padded_items.append((tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx))
+
+                canvas: Any = None
+                tile_batch = 2 if self._scale <= 2 else 1
+                with torch.inference_mode():
+                    for idx in range(0, len(padded_items), tile_batch):
+                        chunk = padded_items[idx : idx + tile_batch]
+                        batch_t = (
+                            chunk[0][0].contiguous()
+                            if len(chunk) == 1
+                            else torch.cat([c[0] for c in chunk], dim=0).contiguous()
+                        )
+                        out_chunk = self._model(batch_t)
+                        actual_scale = max(1, int(out_chunk.shape[2]) // uniform_h)
+                        if actual_scale != self._scale:
+                            self._scale = actual_scale
+                        s = self._scale
+                        if canvas is None:
+                            canvas = torch.empty(
+                                (1, 3, height * s, width * s),
+                                device=self._device,
+                                dtype=out_chunk.dtype,
+                            )
+                        for b_i, (_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx) in enumerate(
+                            chunk
+                        ):
+                            cy0 = (ofs_y - in_sy) * s
+                            cx0 = (ofs_x - in_sx) * s
+                            cy1 = cy0 + (end_y - ofs_y) * s
+                            cx1 = cx0 + (end_x - ofs_x) * s
+                            canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = (
+                                out_chunk[b_i, :, cy0:cy1, cx0:cx1]
+                            )
+
+                    assert canvas is not None
+                    out = _resize_tensor_nchw_on_device(canvas, target_size, torch)
+                    if output_format == "nv12":
+                        nv12_out = _rgb_nchw_to_nv12_on_device(out, color_space, torch)
+                        if nv12_out is not None:
+                            return np.ascontiguousarray(nv12_out.squeeze(0).cpu().numpy())
+
+                    out_np = (
+                        out.squeeze(0)
+                        .to(dtype=torch.float32)
+                        .clamp_(0.0, 1.0)
+                        .mul_(255.0)
+                        .round_()
+                        .to(dtype=torch.uint8)
+                        .permute(1, 2, 0)
+                        .cpu()
+                        .numpy()
+                    )
+                    out_rgb = np.ascontiguousarray(out_np)
+                    if output_format == "nv12":
+                        return rgb_to_nv12_np(out_rgb, color_space=color_space)
+                    return out_rgb
+            except Exception as exc:
+                if "OutOfMemoryError" in type(exc).__name__ or "out of memory" in str(exc).lower():
+                    logger.warning(
+                        "GPU PyTorch tiled stitching ran out of VRAM (%s); "
+                        "falling back to CPU tile stitching.",
+                        exc,
+                    )
+                    torch.cuda.empty_cache()
+                    return None
+                raise
+
     def upscale_frame(
         self,
         frame_rgb: np.ndarray,
@@ -368,6 +570,17 @@ class PyTorchBackend(UpscaleBackend):
                 if output_format == "nv12":
                     return out
             else:
+                gpu_tiled = self._infer_tiled_on_device(
+                    frame_rgb,
+                    self._tile_config,
+                    target_size=target_size,
+                    output_format=output_format,
+                    color_space=color_space,
+                    input_format=input_format,
+                )
+                if gpu_tiled is not None:
+                    return gpu_tiled
+
                 src_rgb = (
                     nv12_to_rgb_np(frame_rgb, color_space=color_space)
                     if input_format == "nv12"
@@ -384,6 +597,16 @@ class PyTorchBackend(UpscaleBackend):
             fallback_tile = TileConfig(tile_size=384, overlap=16)
             logger.warning("CUDA OOM during PyTorch inference; retrying with 384px tiles.")
             self._tile_config = fallback_tile
+            gpu_tiled = self._infer_tiled_on_device(
+                frame_rgb,
+                fallback_tile,
+                target_size=target_size,
+                output_format=output_format,
+                color_space=color_space,
+                input_format=input_format,
+            )
+            if gpu_tiled is not None:
+                return gpu_tiled
             src_rgb = (
                 nv12_to_rgb_np(frame_rgb, color_space=color_space)
                 if input_format == "nv12"

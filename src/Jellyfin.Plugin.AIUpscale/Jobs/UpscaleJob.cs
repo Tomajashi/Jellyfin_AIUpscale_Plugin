@@ -74,6 +74,16 @@ public sealed class UpscaleJob
 
     public double? EtaSeconds { get; set; }
 
+    public string? ActiveBackend { get; set; }
+
+    public string? ActiveDevice { get; set; }
+
+    public string? ActivePrecision { get; set; }
+
+    public string? ActiveEncoder { get; set; }
+
+    public string? BackendWarning { get; set; }
+
     public string? Error { get; set; }
 
     public string? WorkerName { get; set; }

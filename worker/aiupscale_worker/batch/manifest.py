@@ -97,6 +97,11 @@ class JobManifest(BaseModel):
     progress_percent: float = 0.0
     avg_fps: float = 0.0
     eta_seconds: float | None = None
+    active_backend: str | None = None
+    active_device: str | None = None
+    active_precision: str | None = None
+    active_encoder: str | None = None
+    backend_warning: str | None = None
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
