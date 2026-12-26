@@ -11,6 +11,7 @@ import logging
 import math
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +142,149 @@ def trt_dtype_to_torch(trt_dtype: Any, torch_mod: Any) -> Any:
     return torch_mod.float32
 
 
+@dataclass(frozen=True)
+class PixelShuffleDeconvParams:
+    """Exact algebraic parameters for rewriting ConvTranspose2d as pad + Conv2d + PixelShuffle."""
+
+    stride: tuple[int, int]
+    conv_kernel: tuple[int, int]
+    kernel_pad: tuple[int, int]
+    in_pad: tuple[int, int, int, int]  # (left, right, top, bottom) for torch.nn.functional.pad
+    crop_top: int
+    crop_left: int
+    crop_bottom: int
+    crop_right: int
+
+
+def compute_pixel_shuffle_deconv_params(
+    *,
+    kernel_size: tuple[int, int],
+    stride: tuple[int, int],
+    padding: tuple[int, int],
+    output_padding: tuple[int, int] = (0, 0),
+) -> PixelShuffleDeconvParams:
+    """Compute exact padding, kernel, and crop parameters equivalent to nn.ConvTranspose2d.
+
+    For 1D ConvTranspose with kernel K, stride S, padding P, output_padding OP (dilation=1):
+    let M = ceil(K / S) and k_pad = M * S - K. Zero-padding the kernel on the right by k_pad,
+    grouping into M sub-phases of stride S, flipping along the M axis, running stride-1 Conv2d
+    on input padded by (M - 1, M - 1 + extra), applying PixelShuffle(S), and cropping
+    [P : -(k_pad + extra * S + P - OP)] is algebraically identical to nn.ConvTranspose2d.
+    """
+    kh, kw = int(kernel_size[0]), int(kernel_size[1])
+    sh, sw = int(stride[0]), int(stride[1])
+    ph, pw = int(padding[0]), int(padding[1])
+    oph, opw = int(output_padding[0]), int(output_padding[1])
+
+    mh = (kh + sh - 1) // sh
+    mw = (kw + sw - 1) // sw
+    k_pad_h = mh * sh - kh
+    k_pad_w = mw * sw - kw
+    extra_h = 1 if oph > k_pad_h else 0
+    extra_w = 1 if opw > k_pad_w else 0
+
+    return PixelShuffleDeconvParams(
+        stride=(sh, sw),
+        conv_kernel=(mh, mw),
+        kernel_pad=(k_pad_h, k_pad_w),
+        in_pad=(mw - 1, mw - 1 + extra_w, mh - 1, mh - 1 + extra_h),
+        crop_top=ph,
+        crop_left=pw,
+        crop_bottom=k_pad_h + extra_h * sh + ph - oph,
+        crop_right=k_pad_w + extra_w * sw + pw - opw,
+    )
+
+
+def replace_conv_transpose2d_for_onnx(module: Any) -> int:
+    """Recursively replace nn.ConvTranspose2d (dilation=1, groups=1) with Conv2d+PixelShuffle.
+
+    TensorRT 10.x removed legacy cuDNN deconvolution tactics, causing CASK's
+    deconvolutionV2Builder to fail with `Assertion isOpConsistent(deconvolution.get()) failed`
+    on architectures such as Real-CUGAN UpCunet3x (kernel=5, stride=3, padding=2). Rewriting
+    transposed convolutions into standard Conv2d + DepthToSpace (PixelShuffle) produces a
+    mathematically identical graph that compiles cleanly and runs natively in TRT 10 FP16.
+    """
+    import torch  # type: ignore[import-untyped]
+    import torch.nn as nn  # type: ignore[import-untyped]
+    import torch.nn.functional as F  # type: ignore[import-untyped]
+
+    class _PixelShuffleDeconv2d(nn.Module):
+        def __init__(self, deconv: Any) -> None:
+            super().__init__()
+            params = compute_pixel_shuffle_deconv_params(
+                kernel_size=(int(deconv.kernel_size[0]), int(deconv.kernel_size[1])),
+                stride=(int(deconv.stride[0]), int(deconv.stride[1])),
+                padding=(int(deconv.padding[0]), int(deconv.padding[1])),
+                output_padding=(int(deconv.output_padding[0]), int(deconv.output_padding[1])),
+            )
+            self._params = params
+            sh, sw = params.stride
+            mh, mw = params.conv_kernel
+            k_pad_h, k_pad_w = params.kernel_pad
+            cin, cout = int(deconv.in_channels), int(deconv.out_channels)
+
+            w_src = deconv.weight.detach()
+            w_pad = F.pad(w_src, (0, k_pad_w, 0, k_pad_h))
+            w_sub = w_pad.reshape(cin, cout, mh, sh, mw, sw)
+            w_sub = torch.flip(w_sub, dims=(2, 4))
+            w_conv = (
+                w_sub.permute(1, 3, 5, 0, 2, 4)
+                .reshape(cout * sh * sw, cin, mh, mw)
+                .contiguous()
+            )
+
+            self.conv = nn.Conv2d(
+                cin,
+                cout * sh * sw,
+                kernel_size=(mh, mw),
+                stride=1,
+                padding=0,
+                bias=deconv.bias is not None,
+                device=w_src.device,
+                dtype=w_src.dtype,
+            )
+            with torch.no_grad():
+                self.conv.weight.copy_(w_conv)
+                if deconv.bias is not None and self.conv.bias is not None:
+                    self.conv.bias.copy_(deconv.bias.detach().repeat_interleave(sh * sw))
+
+        def forward(self, x: Any) -> Any:
+            p = self._params
+            if any(p.in_pad):
+                x = F.pad(x, p.in_pad, mode="constant", value=0.0)
+            y = self.conv(x)
+            sh, sw = p.stride
+            if sh == sw:
+                if sh > 1:
+                    y = F.pixel_shuffle(y, sh)
+            else:
+                b, c_tot, h, w = y.shape
+                c = c_tot // (sh * sw)
+                y = (
+                    y.view(b, c, sh, sw, h, w)
+                    .permute(0, 1, 4, 2, 5, 3)
+                    .reshape(b, c, h * sh, w * sw)
+                )
+            h_end = -p.crop_bottom if p.crop_bottom > 0 else None
+            w_end = -p.crop_right if p.crop_right > 0 else None
+            if p.crop_top or p.crop_left or h_end is not None or w_end is not None:
+                y = y[:, :, p.crop_top : h_end, p.crop_left : w_end]
+            return y
+
+    replaced = 0
+    for name, child in list(module.named_children()):
+        if (
+            isinstance(child, nn.ConvTranspose2d)
+            and tuple(int(d) for d in child.dilation) == (1, 1)
+            and int(child.groups) == 1
+        ):
+            setattr(module, name, _PixelShuffleDeconv2d(child))
+            replaced += 1
+        else:
+            replaced += replace_conv_transpose2d_for_onnx(child)
+    return replaced
+
+
 def export_spandrel_to_onnx(
     model_path: Path,
     onnx_path: Path,
@@ -160,7 +304,28 @@ def export_spandrel_to_onnx(
         raise TypeError(f"Model {model_path.name} is not an image super-resolution model.")
 
     model = descriptor.model.eval().to(device=device, dtype=torch.float32)
-    dummy = torch.randn(1, 3, sample_height, sample_width, device=device, dtype=torch.float32)
+    replaced_deconvs = replace_conv_transpose2d_for_onnx(model)
+    if replaced_deconvs > 0:
+        logger.info(
+            "Rewrote %d ConvTranspose2d layer(s) to Conv2d+PixelShuffle for TensorRT "
+            "compatibility (%s).",
+            replaced_deconvs,
+            model_path.name,
+        )
+
+    # Real-CUGAN UpCunet{2x,3x,4x}.forward conditionally crops padded output inside
+    # `if w0 != pw or h0 != ph:`. Tracing with an odd sample size ensures TorchScript
+    # keeps that dynamic crop in the ONNX graph so non-multiple-of-4 frames (e.g. 854x480)
+    # produce exact output shapes in TensorRT.
+    arch_id = str(getattr(getattr(descriptor, "architecture", None), "id", "") or "")
+    trace_h, trace_w = sample_height, sample_width
+    if arch_id == "RealCUGAN" or type(model).__name__.startswith("UpCunet"):
+        if trace_h % 4 == 0:
+            trace_h += 1
+        if trace_w % 4 == 0:
+            trace_w += 1
+
+    dummy = torch.randn(1, 3, trace_h, trace_w, device=device, dtype=torch.float32)
 
     onnx_path.parent.mkdir(parents=True, exist_ok=True)
     export_kwargs: dict[str, Any] = {
@@ -178,13 +343,25 @@ def export_spandrel_to_onnx(
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
         export_kwargs["dynamo"] = False
 
+    # Wrap in a single-input module so optional default forward args (such as Real-CUGAN's
+    # `alpha: float = 1`) are folded as constants instead of becoming extra ONNX graph inputs.
+    class _SingleInputExportWrapper(torch.nn.Module):
+        def __init__(self, inner: Any) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x: Any) -> Any:
+            return self.inner(x)
+
+    export_model = _SingleInputExportWrapper(model).eval()
+
     with torch.inference_mode():
-        out_sample = model(dummy)
-        torch.onnx.export(model, (dummy,), str(onnx_path), **export_kwargs)
+        out_sample = export_model(dummy)
+        torch.onnx.export(export_model, (dummy,), str(onnx_path), **export_kwargs)
     if torch.cuda.is_available():
         torch.cuda.synchronize(device)
 
-    inferred_scale = int(out_sample.shape[2] // sample_height) if out_sample.ndim == 4 else 0
+    inferred_scale = int(out_sample.shape[2] // trace_h) if out_sample.ndim == 4 else 0
     return inferred_scale or int(getattr(descriptor, "scale", 2) or 2)
 
 

@@ -735,13 +735,40 @@
         font-size: 0.88em;
       }
       #AIUpscaleConfigPage .aiu-queue-worker-select {
-        padding: 4px 8px;
+        padding: 4px 6px;
         border-radius: 5px;
         border: 1px solid rgba(255, 255, 255, 0.16);
         background: rgba(0, 0, 0, 0.35);
         color: #e2e8f0;
-        font-size: 0.84em;
-        max-width: 185px;
+        font-size: 0.82em;
+        max-width: 155px;
+        width: 100%;
+        text-overflow: ellipsis;
+      }
+      #AIUpscaleConfigPage .aiu-queue-table th,
+      #AIUpscaleConfigPage .aiu-queue-table td {
+        padding: 8px 8px;
+        font-size: 0.86em;
+      }
+      #AIUpscaleConfigPage .aiu-queue-table .aiu-progress-wrap {
+        min-width: 115px;
+        max-width: 165px;
+      }
+      #AIUpscaleConfigPage .aiu-queue-item-col {
+        max-width: 210px;
+        word-break: break-word;
+      }
+      #AIUpscaleConfigPage .aiu-queue-model-col {
+        max-width: 210px;
+        word-break: break-word;
+      }
+      #AIUpscaleConfigPage .aiu-queue-table .aiu-actions {
+        flex-wrap: nowrap;
+        gap: 4px;
+      }
+      #AIUpscaleConfigPage .aiu-queue-table .aiu-btn-sm {
+        padding: 0.32em 0.65em !important;
+        font-size: 0.8em !important;
       }
       #AIUpscaleConfigPage .aiu-worker-board {
         display: grid;
@@ -1879,7 +1906,7 @@
                 <span id="QueueSplitFeedbackText"></span>
               </div>
               <div class="aiu-table-wrap">
-                <table class="aiu-table">
+                <table class="aiu-table aiu-queue-table">
                   <thead>
                     <tr>
                       <th>Item</th>

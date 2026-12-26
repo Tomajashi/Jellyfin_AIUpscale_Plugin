@@ -597,7 +597,7 @@ export default function (view) {
         opt.disabled = true;
         opt.textContent = `${w.Name} (Max ${w.MaxTargetHeight}p)`;
       } else if (isCurrentRunning) {
-        opt.textContent = `● ${w.Name} (Running)`;
+        opt.textContent = `● ${w.Name}`;
       } else {
         const capTxt = w.MaxConcurrentJobs > 1 ? ` · max ${w.MaxConcurrentJobs}` : '';
         opt.textContent = `${w.Name}${capTxt}${offlineTag}`;
@@ -2189,14 +2189,14 @@ export default function (view) {
 
       const tr = document.createElement('tr');
       tr.innerHTML = `
-        <td><strong>${escapeHtml(j.ItemName)}</strong></td>
-        <td>${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p${formatJobRuntimeMeta(j)}</td>
+        <td class="aiu-queue-item-col"><strong>${escapeHtml(j.ItemName)}</strong></td>
+        <td class="aiu-queue-model-col">${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p${formatJobRuntimeMeta(j)}</td>
         <td class="aiu-job-worker-cell">${canReassign ? '' : workerLabel}</td>
         <td>${jobStatePill(j.State)}</td>
         <td>${formatJobFpsBadge(j)}</td>
         <td class="aiu-progress-wrap">
           <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
-          <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)} chunks)${escapeHtml(etaInfo)}</div>
+          <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(j.CompletedChunks)}/${escapeHtml(j.TotalChunks)})${escapeHtml(etaInfo)}</div>
         </td>
         <td class="aiu-actions"></td>`;
 
