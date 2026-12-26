@@ -1,6 +1,6 @@
 name: "AI Upscale"
 guid: "e9d4f2a8-6b3c-4f91-9e5a-2c8d1f7b4a03"
-version: "1.0.0.0"
+version: "0.1.9.0"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 overview: "Server-side NVIDIA GPU AI video upscaling (real-time and resumable pre-upscaling) for Jellyfin."
@@ -19,4 +19,4 @@ artifacts:
   - "SQLitePCLRaw.core.dll"
   - "SQLitePCLRaw.provider.e_sqlite3.dll"
 changelog: |-
-  - v1.0.0: Full release for Jellyfin 12.4 (.NET 10) with real-time HLS upscaling, crash-safe chunked pre-upscaling, metadata + visual content classification, Jellyfin Web UI OSD toggle & Upscale modal, modern/legacy NVIDIA GPU Docker worker images, and multi-GPU scheduling.
+  - v0.1.9: Full FFmpeg GPU offload (NV12 end-to-end + overlay_cuda PGS burn-in), native FP16 TensorRT I/O, ultra-fast 2x real-time models, animation partial-frame upscaling, 4x batch VRAM OOM fix, Clear Failed/Cancelled Queue button, and client overlay GPU-RAM hardening. (Increment plugin version on major feature releases.)

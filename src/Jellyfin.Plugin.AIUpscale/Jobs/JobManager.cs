@@ -297,6 +297,46 @@ public sealed class JobManager
     }
 
     /// <summary>
+    /// Deletes all failed and cancelled jobs from the queue (and cleans up their worker chunk caches).
+    /// When <paramref name="onlyForUserId"/> is provided, only jobs owned by that user are removed.
+    /// </summary>
+    public async Task<int> ClearFailedAndCancelledJobsAsync(
+        Guid? onlyForUserId = null,
+        CancellationToken cancellationToken = default)
+    {
+        List<UpscaleJob> targets = _store.GetAll()
+            .Where(j =>
+                (j.State == UpscaleJobState.Failed || j.State == UpscaleJobState.Cancelled) &&
+                (!onlyForUserId.HasValue || j.RequestedByUserId == onlyForUserId.Value))
+            .ToList();
+
+        int removed = 0;
+        foreach (UpscaleJob job in targets)
+        {
+            try
+            {
+                await _worker.CancelBatchJobAsync(job.Id, deleteCache: true, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Worker cache cleanup skipped while clearing job {JobId}.", job.Id);
+            }
+
+            if (_store.Delete(job.Id))
+            {
+                removed++;
+            }
+        }
+
+        if (removed > 0)
+        {
+            _logger.LogInformation("Cleared {Count} failed/cancelled pre-upscale job(s) from the queue.", removed);
+        }
+
+        return removed;
+    }
+
+    /// <summary>
     /// Applies a real-time job update pushed over the worker's <c>WS /events</c> stream,
     /// immediately refreshing the item's parent folder on completion and dispatching the next queued job.
     /// </summary>

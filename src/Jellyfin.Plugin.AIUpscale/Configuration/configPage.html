@@ -647,7 +647,7 @@
           <div class="aiu-header">
             <h2 class="aiu-dashboard-title">
               <span>AI Upscale</span>
-              <span class="aiu-dashboard-version" id="PluginVersionBadge">v1.0.0.0</span>
+              <span class="aiu-dashboard-version" id="PluginVersionBadge">v0.1.9</span>
             </h2>
             <div class="aiu-header-right">
               <div class="aiu-header-pill is-checking" id="WorkerHeaderPill">
@@ -1291,9 +1291,14 @@
             <div class="aiu-section">
               <div class="aiu-section-header">
                 <h3 class="aiu-section-title">Active &amp; Recent Pre-Upscale Jobs</h3>
-                <button id="RefreshJobsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
-                  <span>Refresh Queue</span>
-                </button>
+                <div class="aiu-actions">
+                  <button id="ClearQueueBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Delete all Failed and Cancelled jobs from the queue">
+                    <span>Clear Failed / Cancelled</span>
+                  </button>
+                  <button id="RefreshJobsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                    <span>Refresh Queue</span>
+                  </button>
+                </div>
               </div>
               <div class="aiu-table-wrap">
                 <table class="aiu-table">
