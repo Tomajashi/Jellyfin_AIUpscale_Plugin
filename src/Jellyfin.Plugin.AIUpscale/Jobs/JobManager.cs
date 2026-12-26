@@ -337,6 +337,50 @@ public sealed class JobManager
     }
 
     /// <summary>
+    /// Stops and cancels all non-terminal jobs (queued, processing, paused, interrupted, muxing).
+    /// Queued jobs are marked cancelled first so stopping active jobs never dispatches another queued item.
+    /// </summary>
+    public async Task<int> CancelAllActiveJobsAsync(
+        bool deleteCache = false,
+        Guid? onlyForUserId = null,
+        CancellationToken cancellationToken = default)
+    {
+        List<UpscaleJob> targets = _store.GetAll()
+            .Where(j =>
+                !j.IsTerminal &&
+                (!onlyForUserId.HasValue || j.RequestedByUserId == onlyForUserId.Value))
+            .ToList();
+
+        if (targets.Count == 0)
+        {
+            return 0;
+        }
+
+        // Mark all targeted jobs cancelled in SQLite first so worker events / reconcile
+        // cannot dispatch another queued job while active jobs are being cancelled.
+        foreach (UpscaleJob job in targets)
+        {
+            job.State = UpscaleJobState.Cancelled;
+            _store.Upsert(job);
+        }
+
+        foreach (UpscaleJob job in targets)
+        {
+            try
+            {
+                await _worker.CancelBatchJobAsync(job.Id, deleteCache, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Worker cancel request failed while stopping all jobs for {JobId}.", job.Id);
+            }
+        }
+
+        _logger.LogInformation("Stopped and cancelled {Count} active/queued pre-upscale job(s).", targets.Count);
+        return targets.Count;
+    }
+
+    /// <summary>
     /// Applies a real-time job update pushed over the worker's <c>WS /events</c> stream,
     /// immediately refreshing the item's parent folder on completion and dispatching the next queued job.
     /// </summary>

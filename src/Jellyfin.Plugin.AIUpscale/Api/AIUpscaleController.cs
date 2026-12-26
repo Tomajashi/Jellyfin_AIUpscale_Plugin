@@ -635,6 +635,35 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
+    /// Stops and cancels all active, paused, and queued pre-upscaling jobs.
+    /// Administrators stop all jobs; non-admin permitted users stop only their own.
+    /// </summary>
+    [HttpPost("Jobs/StopAll")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<IActionResult> StopAllJobs(
+        [FromQuery] bool deleteCache = false,
+        CancellationToken cancellationToken = default)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        {
+            return Forbid();
+        }
+
+        if (!isAdmin && userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
+        int stopped = await _jobManager
+            .CancelAllActiveJobsAsync(deleteCache, isAdmin ? null : userId, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(new { stopped, deleteCache });
+    }
+
+    /// <summary>
     /// Scans Jellyfin video libraries to report present media, resolutions, content classes,
     /// existing upscaled versions, and active queue state (Admin only).
     /// </summary>
