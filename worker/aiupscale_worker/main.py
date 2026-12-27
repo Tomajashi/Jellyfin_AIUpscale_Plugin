@@ -450,6 +450,25 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
         return {"job_id": job_id, "cancelled": True, "cache_deleted": delete_cache}
 
+    @app.get("/cache", dependencies=[Depends(verify_api_key)])
+    def list_cache() -> dict[str, Any]:
+        entries = batch_manager.list_cache_entries()
+        total_bytes = sum(int(e.get("cache_size_bytes", 0)) for e in entries)
+        return {"entries": entries, "total_bytes": total_bytes}
+
+    @app.delete("/cache/{job_id}", dependencies=[Depends(verify_api_key)])
+    def delete_cache_entry(job_id: str) -> dict[str, Any]:
+        try:
+            validate_job_id(job_id)
+            deleted = batch_manager.delete_cache_entry(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Cache entry '{job_id}' not found.")
+        return {"job_id": job_id, "deleted": True}
+
     @app.websocket("/events")
     async def events_ws(websocket: WebSocket) -> None:
         try:

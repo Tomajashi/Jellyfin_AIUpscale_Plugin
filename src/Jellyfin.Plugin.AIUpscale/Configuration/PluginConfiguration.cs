@@ -317,6 +317,24 @@ public sealed class WorkerPathMapping
 
         return cleanTo + (formattedRemainder.StartsWith(targetSep) ? formattedRemainder : targetSep + formattedRemainder);
     }
+
+    /// <summary>
+    /// Reverse-translates a worker-side <paramref name="workerPath"/> back to its Jellyfin path
+    /// using the longest matching <see cref="ToPrefix"/> in <paramref name="mappings"/>.
+    /// </summary>
+    public static string ReverseTranslatePath(string workerPath, IEnumerable<WorkerPathMapping>? mappings)
+    {
+        if (string.IsNullOrWhiteSpace(workerPath) || mappings is null)
+        {
+            return workerPath;
+        }
+
+        List<WorkerPathMapping> reversed = mappings
+            .Where(m => !string.IsNullOrWhiteSpace(m.FromPrefix) && !string.IsNullOrWhiteSpace(m.ToPrefix))
+            .Select(m => new WorkerPathMapping { FromPrefix = m.ToPrefix, ToPrefix = m.FromPrefix })
+            .ToList();
+        return reversed.Count == 0 ? workerPath : TranslatePath(workerPath, reversed);
+    }
 }
 
 /// <summary>

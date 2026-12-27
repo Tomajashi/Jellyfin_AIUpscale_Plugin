@@ -825,13 +825,13 @@ public class AIUpscaleController : ControllerBase
 
     /// <summary>
     /// Resumes a paused, interrupted, cancelled, or failed pre-upscaling job,
-    /// optionally applying the latest plugin Upscaling settings.
+    /// preserving its saved settings and chunk cache by default (<c>applyCurrentOptions = false</c>).
     /// </summary>
     [HttpPost("Jobs/{jobId}/Resume")]
     [Authorize]
     public async Task<ActionResult<UpscaleJob>> ResumeJob(
         [FromRoute] string jobId,
-        [FromQuery] bool applyCurrentOptions = true,
+        [FromQuery] bool applyCurrentOptions = false,
         CancellationToken cancellationToken = default)
     {
         if (!JobManager.IsValidJobId(jobId))
@@ -878,13 +878,13 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
-    /// Retries a failed or cancelled pre-upscaling job, optionally applying current plugin Upscaling settings.
+    /// Retries a failed or cancelled pre-upscaling job, preserving its saved settings and chunk cache by default.
     /// </summary>
     [HttpPost("Jobs/{jobId}/Retry")]
     [Authorize]
     public async Task<ActionResult<UpscaleJob>> RetryJob(
         [FromRoute] string jobId,
-        [FromQuery] bool applyCurrentOptions = true,
+        [FromQuery] bool applyCurrentOptions = false,
         CancellationToken cancellationToken = default)
     {
         if (!JobManager.IsValidJobId(jobId))
@@ -1024,14 +1024,14 @@ public class AIUpscaleController : ControllerBase
 
     /// <summary>
     /// Resumes all paused, interrupted, cancelled, and failed pre-upscaling jobs,
-    /// optionally applying the current plugin Upscaling settings and re-evaluating Auto model selection.
+    /// preserving each job's saved settings and chunk cache by default (<c>applyCurrentOptions = false</c>).
     /// </summary>
     [HttpPost("Jobs/ResumeAll")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> ResumeAllJobs(
-        [FromQuery] bool applyCurrentOptions = true,
+        [FromQuery] bool applyCurrentOptions = false,
         CancellationToken cancellationToken = default)
     {
         (Guid userId, bool isAdmin) = GetCallerIdentity();
@@ -1164,6 +1164,207 @@ public class AIUpscaleController : ControllerBase
         catch (InvalidOperationException ex)
         {
             return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Scans the chunk cache across all configured worker hosts so administrators can inspect
+    /// saved job settings, completed chunks, and manually resume any cached run (Admin only).
+    /// </summary>
+    [HttpGet("Cache")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<WorkerPoolCacheResponseDto>> ListWorkerCaches(
+        CancellationToken cancellationToken = default)
+    {
+        WorkerPoolCacheSnapshot snapshot = await _worker
+            .GetAllWorkerCachesAsync(cancellationToken)
+            .ConfigureAwait(false);
+        Dictionary<string, UpscaleJob> trackedById = _jobManager
+            .GetJobs()
+            .ToDictionary(j => j.Id, StringComparer.Ordinal);
+
+        var items = new List<WorkerCacheItemDto>(snapshot.Entries.Count);
+        foreach (WorkerCacheEntry entry in snapshot.Entries)
+        {
+            trackedById.TryGetValue(entry.JobId, out UpscaleJob? tracked);
+            string jellyfinSource = !string.IsNullOrWhiteSpace(entry.JellyfinSourcePath)
+                ? entry.JellyfinSourcePath
+                : entry.SourcePath;
+
+            BaseItem? libraryItem = null;
+            if (tracked is not null && tracked.ItemId != Guid.Empty)
+            {
+                libraryItem = _libraryManager.GetItemById(tracked.ItemId);
+            }
+
+            if (libraryItem is null && !string.IsNullOrWhiteSpace(jellyfinSource))
+            {
+                try
+                {
+                    libraryItem = _libraryManager.FindByPath(jellyfinSource, isFolder: false);
+                }
+                catch
+                {
+                    // Ignore lookup failures on unmapped/removed paths.
+                }
+            }
+
+            string itemName = !string.IsNullOrWhiteSpace(tracked?.ItemName)
+                ? tracked.ItemName
+                : (!string.IsNullOrWhiteSpace(libraryItem?.Name)
+                    ? libraryItem.Name
+                    : Path.GetFileNameWithoutExtension(jellyfinSource));
+
+            items.Add(new WorkerCacheItemDto
+            {
+                JobId = entry.JobId,
+                WorkerName = entry.WorkerName,
+                WorkerUrl = entry.WorkerUrl,
+                ItemId = libraryItem?.Id ?? tracked?.ItemId ?? Guid.Empty,
+                ItemName = itemName,
+                SourcePath = jellyfinSource,
+                WorkerSourcePath = entry.SourcePath,
+                OutputPath = !string.IsNullOrWhiteSpace(entry.JellyfinOutputPath) ? entry.JellyfinOutputPath : entry.OutputPath,
+                SourceExists = entry.SourceExists,
+                State = entry.State,
+                CompletedChunks = entry.CompletedChunks,
+                TotalChunks = entry.TotalChunks,
+                ProgressPercent = entry.ProgressPercent,
+                CacheSizeBytes = entry.CacheSizeBytes,
+                IsRunning = entry.IsRunning,
+                Resumable = entry.Resumable,
+                TrackedInQueue = tracked is not null,
+                TrackedState = tracked?.State.ToString(),
+                Settings = entry.Settings,
+                ActiveBackend = entry.ActiveBackend,
+                ActiveDevice = entry.ActiveDevice,
+                ActivePrecision = entry.ActivePrecision,
+                ActiveEncoder = entry.ActiveEncoder,
+                Error = entry.Error,
+                CreatedAt = entry.CreatedAt,
+                UpdatedAt = entry.UpdatedAt
+            });
+        }
+
+        return Ok(new WorkerPoolCacheResponseDto
+        {
+            WorkersScanned = snapshot.WorkersScanned,
+            OfflineWorkers = snapshot.OfflineWorkers,
+            TotalBytes = snapshot.TotalBytes,
+            Entries = items
+        });
+    }
+
+    /// <summary>
+    /// Manually resumes a specific cached job from a worker host, restoring its exact saved
+    /// settings and pinning execution to the worker holding its chunk cache (Admin only).
+    /// </summary>
+    [HttpPost("Cache/Resume")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UpscaleJob>> ResumeFromWorkerCache(
+        [FromBody] ResumeFromCacheRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (request is null || !JobManager.IsValidJobId(request.JobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
+        WorkerPoolCacheSnapshot snapshot = await _worker
+            .GetAllWorkerCachesAsync(cancellationToken)
+            .ConfigureAwait(false);
+        string? normalizedTargetUrl = string.IsNullOrWhiteSpace(request.WorkerUrl)
+            ? null
+            : request.WorkerUrl.Trim().TrimEnd('/');
+
+        WorkerCacheEntry? entry = snapshot.Entries.FirstOrDefault(e =>
+            string.Equals(e.JobId, request.JobId, StringComparison.Ordinal) &&
+            (normalizedTargetUrl is null ||
+             string.Equals(e.WorkerUrl.TrimEnd('/'), normalizedTargetUrl, StringComparison.OrdinalIgnoreCase)));
+
+        if (entry is null)
+        {
+            return NotFound(new { error = $"Cached job '{request.JobId}' was not found on the requested worker." });
+        }
+
+        string jellyfinSource = !string.IsNullOrWhiteSpace(entry.JellyfinSourcePath)
+            ? entry.JellyfinSourcePath
+            : entry.SourcePath;
+        UpscaleJob? tracked = _jobManager.GetJob(entry.JobId);
+
+        BaseItem? libraryItem = null;
+        if (tracked is not null && tracked.ItemId != Guid.Empty)
+        {
+            libraryItem = _libraryManager.GetItemById(tracked.ItemId);
+        }
+
+        if (libraryItem is null && !string.IsNullOrWhiteSpace(jellyfinSource))
+        {
+            try
+            {
+                libraryItem = _libraryManager.FindByPath(jellyfinSource, isFolder: false);
+            }
+            catch
+            {
+                // Ignore if path is outside current library index.
+            }
+        }
+
+        Guid itemId = libraryItem?.Id ?? tracked?.ItemId ?? Guid.Empty;
+        string itemName = !string.IsNullOrWhiteSpace(tracked?.ItemName)
+            ? tracked.ItemName
+            : (!string.IsNullOrWhiteSpace(libraryItem?.Name)
+                ? libraryItem.Name
+                : Path.GetFileNameWithoutExtension(jellyfinSource));
+        (Guid userId, bool _) = GetCallerIdentity();
+
+        try
+        {
+            UpscaleJob resumed = await _jobManager
+                .ResumeFromWorkerCacheAsync(entry, itemId, itemName, userId, cancellationToken)
+                .ConfigureAwait(false);
+            return Ok(resumed);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    /// <summary>
+    /// Deletes a non-running cached job directory from the specified worker host (Admin only).
+    /// </summary>
+    [HttpDelete("Cache/{jobId}")]
+    [Authorize(Policy = "RequiresElevation")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DeleteWorkerCache(
+        [FromRoute] string jobId,
+        [FromQuery] string? workerUrl = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!JobManager.IsValidJobId(jobId))
+        {
+            return BadRequest(new { error = "Invalid job ID format." });
+        }
+
+        try
+        {
+            bool deleted = await _worker
+                .DeleteWorkerCacheAsync(jobId, workerUrl, cancellationToken)
+                .ConfigureAwait(false);
+            return deleted
+                ? Ok(new { jobId, deleted = true, workerUrl })
+                : NotFound(new { error = $"Cache entry '{jobId}' not found." });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status409Conflict, new { error = ex.Message });
         }
     }
 
@@ -2742,4 +2943,86 @@ public sealed class RestorePlaybackRequest
     public bool PositionIsAbsolute { get; set; }
 
     public bool SkipSessionCommand { get; set; }
+}
+
+/// <summary>
+/// Cached job entry discovered on a worker host for inspection and manual resume.
+/// </summary>
+public sealed class WorkerCacheItemDto
+{
+    public string JobId { get; set; } = string.Empty;
+
+    public string WorkerName { get; set; } = string.Empty;
+
+    public string WorkerUrl { get; set; } = string.Empty;
+
+    public Guid ItemId { get; set; }
+
+    public string ItemName { get; set; } = string.Empty;
+
+    public string SourcePath { get; set; } = string.Empty;
+
+    public string WorkerSourcePath { get; set; } = string.Empty;
+
+    public string OutputPath { get; set; } = string.Empty;
+
+    public bool SourceExists { get; set; }
+
+    public string State { get; set; } = "interrupted";
+
+    public int CompletedChunks { get; set; }
+
+    public int TotalChunks { get; set; }
+
+    public double ProgressPercent { get; set; }
+
+    public long CacheSizeBytes { get; set; }
+
+    public bool IsRunning { get; set; }
+
+    public bool Resumable { get; set; }
+
+    public bool TrackedInQueue { get; set; }
+
+    public string? TrackedState { get; set; }
+
+    public WorkerJobSettings Settings { get; set; } = new();
+
+    public string? ActiveBackend { get; set; }
+
+    public string? ActiveDevice { get; set; }
+
+    public string? ActivePrecision { get; set; }
+
+    public string? ActiveEncoder { get; set; }
+
+    public string? Error { get; set; }
+
+    public string? CreatedAt { get; set; }
+
+    public string? UpdatedAt { get; set; }
+}
+
+/// <summary>
+/// Aggregated worker cache response returned by <c>GET /AIUpscale/Cache</c>.
+/// </summary>
+public sealed class WorkerPoolCacheResponseDto
+{
+    public int WorkersScanned { get; set; }
+
+    public List<string> OfflineWorkers { get; set; } = [];
+
+    public long TotalBytes { get; set; }
+
+    public List<WorkerCacheItemDto> Entries { get; set; } = [];
+}
+
+/// <summary>
+/// Request body for <c>POST /AIUpscale/Cache/Resume</c>.
+/// </summary>
+public sealed class ResumeFromCacheRequest
+{
+    public string JobId { get; set; } = string.Empty;
+
+    public string? WorkerUrl { get; set; }
 }

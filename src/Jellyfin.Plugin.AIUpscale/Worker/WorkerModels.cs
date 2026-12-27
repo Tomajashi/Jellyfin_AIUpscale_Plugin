@@ -380,6 +380,98 @@ public sealed class WorkerJobListResponse
     public List<WorkerJobManifest> Jobs { get; set; } = [];
 }
 
+public sealed class WorkerCacheEntry
+{
+    [JsonPropertyName("job_id")]
+    public string JobId { get; set; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string State { get; set; } = "interrupted";
+
+    [JsonPropertyName("source_path")]
+    public string SourcePath { get; set; } = string.Empty;
+
+    [JsonPropertyName("output_path")]
+    public string OutputPath { get; set; } = string.Empty;
+
+    [JsonPropertyName("source_exists")]
+    public bool SourceExists { get; set; }
+
+    [JsonPropertyName("completed_chunks")]
+    public int CompletedChunks { get; set; }
+
+    [JsonPropertyName("total_chunks")]
+    public int TotalChunks { get; set; }
+
+    [JsonPropertyName("progress_percent")]
+    public double ProgressPercent { get; set; }
+
+    [JsonPropertyName("cache_size_bytes")]
+    public long CacheSizeBytes { get; set; }
+
+    [JsonPropertyName("is_running")]
+    public bool IsRunning { get; set; }
+
+    [JsonPropertyName("resumable")]
+    public bool Resumable { get; set; }
+
+    [JsonPropertyName("settings")]
+    public WorkerJobSettings Settings { get; set; } = new();
+
+    [JsonPropertyName("active_backend")]
+    public string? ActiveBackend { get; set; }
+
+    [JsonPropertyName("active_device")]
+    public string? ActiveDevice { get; set; }
+
+    [JsonPropertyName("active_precision")]
+    public string? ActivePrecision { get; set; }
+
+    [JsonPropertyName("active_encoder")]
+    public string? ActiveEncoder { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    [JsonPropertyName("created_at")]
+    public string? CreatedAt { get; set; }
+
+    [JsonPropertyName("updated_at")]
+    public string? UpdatedAt { get; set; }
+
+    [JsonIgnore]
+    public string WorkerName { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string WorkerUrl { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string JellyfinSourcePath { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string JellyfinOutputPath { get; set; } = string.Empty;
+}
+
+public sealed class WorkerCacheListResponse
+{
+    [JsonPropertyName("entries")]
+    public List<WorkerCacheEntry> Entries { get; set; } = [];
+
+    [JsonPropertyName("total_bytes")]
+    public long TotalBytes { get; set; }
+}
+
+public sealed class WorkerPoolCacheSnapshot
+{
+    public List<WorkerCacheEntry> Entries { get; init; } = [];
+
+    public long TotalBytes { get; init; }
+
+    public int WorkersScanned { get; init; }
+
+    public List<string> OfflineWorkers { get; init; } = [];
+}
+
 public sealed class WorkerVisualClassificationResult
 {
     [JsonPropertyName("classification")]

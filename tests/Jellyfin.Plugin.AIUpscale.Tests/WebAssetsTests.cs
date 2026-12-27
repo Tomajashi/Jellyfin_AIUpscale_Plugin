@@ -99,8 +99,15 @@ public class WebAssetsTests
         Assert.Contains("AIUpscale/Scanner/Enqueue", js);
         Assert.Contains("AIUpscale/Jobs/ReassignWorker", js);
         Assert.Contains("AIUpscale/Workers", js);
+        Assert.Contains("AIUpscale/Cache", js);
+        Assert.Contains("AIUpscale/Cache/Resume", js);
+        Assert.DoesNotContain("applyCurrentOptions=true", js, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("id=\"WorkersDashboardGrid\"", html);
         Assert.Contains("id=\"QueueReassignBar\"", html);
+        Assert.Contains("id=\"WorkerCacheSection\"", html);
+        Assert.Contains("id=\"ScanWorkerCachesBtn\"", html);
+        Assert.Contains("id=\"WorkerCacheTableBody\"", html);
+        Assert.Contains("id=\"CacheFilterWorker\"", html);
         Assert.Contains("id=\"ScanTargetWorker\"", html);
         Assert.Contains("id=\"ScanModelScale\"", html);
         Assert.Contains("<th>FPS</th>", html);

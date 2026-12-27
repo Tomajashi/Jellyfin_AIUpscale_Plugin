@@ -165,6 +165,15 @@ public interface IWorkerClient
         CancellationToken cancellationToken = default)
         => CancelBatchJobAsync(jobId, deleteCache, cancellationToken);
 
+    Task<WorkerPoolCacheSnapshot> GetAllWorkerCachesAsync(CancellationToken cancellationToken = default)
+        => Task.FromResult(new WorkerPoolCacheSnapshot());
+
+    Task<bool> DeleteWorkerCacheAsync(
+        string jobId,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+        => CancelBatchJobAsync(jobId, deleteCache: true, workerUrl, cancellationToken);
+
     Task<WorkerVisualClassificationResult> ClassifyVisualAsync(
         string videoPath,
         int numSamples = 8,

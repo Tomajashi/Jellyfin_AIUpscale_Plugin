@@ -539,3 +539,99 @@ def test_cancelled_job_can_be_resumed_with_same_or_updated_settings(tmp_path: Pa
     assert done.state == "completed"
     assert out2.is_file()
     assert probe_video(out2).height == 480
+
+
+def test_cache_endpoints_list_inspect_and_delete_entries(tmp_path: Path) -> None:
+    from aiupscale_worker.batch.manifest import (
+        ChunkSpec,
+        JobManifest,
+        compute_settings_hash,
+        compute_source_fingerprint,
+        save_manifest_atomic,
+    )
+
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    src = media_dir / "episode.mkv"
+    src.write_bytes(b"fake-video-bytes-for-cache-test" * 100)
+
+    cache_dir = tmp_path / "cache"
+    job_dir = cache_dir / "cached-job-123"
+    job_dir.mkdir(parents=True)
+    chunk0 = job_dir / "chunk_0000.mkv"
+    chunk0.write_bytes(b"done-chunk-payload" * 50)
+
+    job_settings = JobSettings(
+        model_id="3x_realcugan_conservative",
+        backend="auto",
+        precision="fp16",
+        target_height=2160,
+        codec="hevc_nvenc",
+        cq=18,
+        preset="p4",
+        chunk_seconds=45,
+    )
+    manifest = JobManifest(
+        job_id="cached-job-123",
+        source=compute_source_fingerprint(src),
+        settings_hash=compute_settings_hash(job_settings),
+        settings=job_settings,
+        output_path=str(media_dir / "episode - AI 2160p.mkv"),
+        state="paused",
+        chunks=[
+            ChunkSpec(
+                index=0,
+                start_seconds=0.0,
+                end_seconds=45.0,
+                duration_seconds=45.0,
+                status="done",
+                file="chunk_0000.mkv",
+            ),
+            ChunkSpec(
+                index=1,
+                start_seconds=45.0,
+                end_seconds=90.0,
+                duration_seconds=45.0,
+                status="pending",
+                file="chunk_0001.mkv",
+            ),
+        ],
+    )
+    save_manifest_atomic(manifest, job_dir / "manifest.json")
+
+    settings = WorkerSettings(
+        api_key="cache-api-test-secret-1234",
+        data_dir=tmp_path / "data",
+        cache_dir=cache_dir,
+        allowed_media_roots=[media_dir],
+        runtime_tier="cpu-dev",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"X-API-Key": "cache-api-test-secret-1234"}
+
+    resp = client.get("/cache", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total_bytes"] > 0
+    assert len(body["entries"]) == 1
+    entry = body["entries"][0]
+    assert entry["job_id"] == "cached-job-123"
+    assert entry["completed_chunks"] == 1
+    assert entry["total_chunks"] == 2
+    assert entry["progress_percent"] == 50.0
+    assert entry["source_exists"] is True
+    assert entry["resumable"] is True
+    assert entry["settings"]["model_id"] == "3x_realcugan_conservative"
+    assert entry["settings"]["target_height"] == 2160
+    assert entry["settings"]["cq"] == 18
+
+    # Deleting a non-running cache entry removes it from disk and list
+    del_resp = client.delete("/cache/cached-job-123", headers=headers)
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+    assert not job_dir.exists()
+
+    empty_resp = client.get("/cache", headers=headers)
+    assert empty_resp.status_code == 200
+    assert empty_resp.json()["entries"] == []

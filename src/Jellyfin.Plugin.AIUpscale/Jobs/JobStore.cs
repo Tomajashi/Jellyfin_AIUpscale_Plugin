@@ -1,3 +1,4 @@
+using Jellyfin.Plugin.AIUpscale.Configuration;
 using Microsoft.Data.Sqlite;
 
 namespace Jellyfin.Plugin.AIUpscale.Jobs;
@@ -73,7 +74,11 @@ public sealed class JobStore
                 gpu_index INTEGER NOT NULL,
                 deinterlace TEXT NOT NULL DEFAULT 'auto',
                 bit_depth TEXT NOT NULL DEFAULT 'auto',
+                allow_cpu_fallback INTEGER NOT NULL DEFAULT 1,
+                output_mode INTEGER NOT NULL DEFAULT 0,
                 replace_original INTEGER NOT NULL DEFAULT 0,
+                trash_folder_name TEXT NOT NULL DEFAULT '.aiupscale-trash',
+                trash_retention_days INTEGER NOT NULL DEFAULT 7,
                 bypass_schedule_window INTEGER NOT NULL DEFAULT 1,
                 state INTEGER NOT NULL,
                 progress_percent REAL NOT NULL,
@@ -189,6 +194,37 @@ public sealed class JobStore
                 alter.ExecuteNonQuery();
             }
         }
+
+        if (!existingColumns.Contains("allow_cpu_fallback"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN allow_cpu_fallback INTEGER NOT NULL DEFAULT 1;";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("output_mode"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN output_mode INTEGER NOT NULL DEFAULT 0;";
+            alter.ExecuteNonQuery();
+            using SqliteCommand backfill = conn.CreateCommand();
+            backfill.CommandText = $"UPDATE upscale_jobs SET output_mode = {(int)OutputMode.ReplaceOriginalWithTrash} WHERE replace_original != 0;";
+            backfill.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("trash_folder_name"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN trash_folder_name TEXT NOT NULL DEFAULT '.aiupscale-trash';";
+            alter.ExecuteNonQuery();
+        }
+
+        if (!existingColumns.Contains("trash_retention_days"))
+        {
+            using SqliteCommand alter = conn.CreateCommand();
+            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN trash_retention_days INTEGER NOT NULL DEFAULT 7;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public void Upsert(UpscaleJob job)
@@ -202,17 +238,20 @@ public sealed class JobStore
                 INSERT INTO upscale_jobs (
                     id, item_id, item_name, requested_by_user_id, source_path, output_path,
                     model_id, backend, precision, target_height, target_width, codec, cq, preset,
-                    chunk_seconds, gpu_index, deinterlace, bit_depth, replace_original, bypass_schedule_window,
+                    chunk_seconds, gpu_index, deinterlace, bit_depth, allow_cpu_fallback, output_mode, replace_original, trash_folder_name, trash_retention_days, bypass_schedule_window,
                     state, progress_percent, completed_chunks, total_chunks,
                     avg_fps, eta_seconds, active_backend, active_device, active_precision, active_encoder, backend_warning, error, worker_name, worker_url, preferred_worker_name, preferred_worker_url, library_refreshed, cache_cleaned, created_at_utc, updated_at_utc, completed_at_utc
                 ) VALUES (
                     $id, $item_id, $item_name, $requested_by_user_id, $source_path, $output_path,
                     $model_id, $backend, $precision, $target_height, $target_width, $codec, $cq, $preset,
-                    $chunk_seconds, $gpu_index, $deinterlace, $bit_depth, $replace_original, $bypass_schedule_window,
+                    $chunk_seconds, $gpu_index, $deinterlace, $bit_depth, $allow_cpu_fallback, $output_mode, $replace_original, $trash_folder_name, $trash_retention_days, $bypass_schedule_window,
                     $state, $progress_percent, $completed_chunks, $total_chunks,
                     $avg_fps, $eta_seconds, $active_backend, $active_device, $active_precision, $active_encoder, $backend_warning, $error, $worker_name, $worker_url, $preferred_worker_name, $preferred_worker_url, $library_refreshed, $cache_cleaned, $created_at_utc, $updated_at_utc, $completed_at_utc
                 )
                 ON CONFLICT(id) DO UPDATE SET
+                    item_id = excluded.item_id,
+                    item_name = excluded.item_name,
+                    source_path = excluded.source_path,
                     output_path = excluded.output_path,
                     model_id = excluded.model_id,
                     backend = excluded.backend,
@@ -226,7 +265,11 @@ public sealed class JobStore
                     gpu_index = excluded.gpu_index,
                     deinterlace = excluded.deinterlace,
                     bit_depth = excluded.bit_depth,
+                    allow_cpu_fallback = excluded.allow_cpu_fallback,
+                    output_mode = excluded.output_mode,
                     replace_original = excluded.replace_original,
+                    trash_folder_name = excluded.trash_folder_name,
+                    trash_retention_days = excluded.trash_retention_days,
                     bypass_schedule_window = excluded.bypass_schedule_window,
                     state = excluded.state,
                     progress_percent = excluded.progress_percent,
@@ -357,7 +400,11 @@ public sealed class JobStore
         cmd.Parameters.AddWithValue("$gpu_index", job.GpuIndex);
         cmd.Parameters.AddWithValue("$deinterlace", string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace);
         cmd.Parameters.AddWithValue("$bit_depth", string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth);
+        cmd.Parameters.AddWithValue("$allow_cpu_fallback", job.AllowCpuFallback ? 1 : 0);
+        cmd.Parameters.AddWithValue("$output_mode", (int)job.OutputMode);
         cmd.Parameters.AddWithValue("$replace_original", job.ReplaceOriginal ? 1 : 0);
+        cmd.Parameters.AddWithValue("$trash_folder_name", string.IsNullOrWhiteSpace(job.TrashFolderName) ? ".aiupscale-trash" : job.TrashFolderName);
+        cmd.Parameters.AddWithValue("$trash_retention_days", Math.Max(0, job.TrashRetentionDays));
         cmd.Parameters.AddWithValue("$bypass_schedule_window", job.BypassScheduleWindow ? 1 : 0);
         cmd.Parameters.AddWithValue("$state", (int)job.State);
         cmd.Parameters.AddWithValue("$progress_percent", job.ProgressPercent);
@@ -406,7 +453,11 @@ public sealed class JobStore
             GpuIndex = r.GetInt32(r.GetOrdinal("gpu_index")),
             Deinterlace = r.IsDBNull(r.GetOrdinal("deinterlace")) ? "auto" : r.GetString(r.GetOrdinal("deinterlace")),
             BitDepth = r.IsDBNull(r.GetOrdinal("bit_depth")) ? "auto" : r.GetString(r.GetOrdinal("bit_depth")),
+            AllowCpuFallback = r.GetInt32(r.GetOrdinal("allow_cpu_fallback")) != 0,
+            OutputMode = (OutputMode)r.GetInt32(r.GetOrdinal("output_mode")),
             ReplaceOriginal = r.GetInt32(r.GetOrdinal("replace_original")) != 0,
+            TrashFolderName = r.IsDBNull(r.GetOrdinal("trash_folder_name")) ? ".aiupscale-trash" : r.GetString(r.GetOrdinal("trash_folder_name")),
+            TrashRetentionDays = r.GetInt32(r.GetOrdinal("trash_retention_days")),
             BypassScheduleWindow = r.GetInt32(r.GetOrdinal("bypass_schedule_window")) != 0,
             State = (UpscaleJobState)r.GetInt32(r.GetOrdinal("state")),
             ProgressPercent = r.GetDouble(r.GetOrdinal("progress_percent")),
