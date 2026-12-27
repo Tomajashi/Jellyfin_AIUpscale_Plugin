@@ -1,3 +1,5 @@
+using Jellyfin.Plugin.AIUpscale.Configuration;
+
 namespace Jellyfin.Plugin.AIUpscale.Jobs;
 
 /// <summary>
@@ -58,7 +60,15 @@ public sealed class UpscaleJob
 
     public string BitDepth { get; set; } = "auto";
 
+    public bool AllowCpuFallback { get; set; } = true;
+
+    public OutputMode OutputMode { get; set; } = OutputMode.AlongsideAsVersion;
+
     public bool ReplaceOriginal { get; set; }
+
+    public string TrashFolderName { get; set; } = ".aiupscale-trash";
+
+    public int TrashRetentionDays { get; set; } = 7;
 
     public bool BypassScheduleWindow { get; set; } = true;
 

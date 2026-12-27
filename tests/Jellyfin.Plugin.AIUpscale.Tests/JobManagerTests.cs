@@ -42,11 +42,14 @@ public class JobManagerTests : IDisposable
         public Task<WorkerJobManifest> SubmitBatchJobAsync(WorkerCreateJobRequest request, CancellationToken ct = default)
         {
             SubmittedRequests.Add(request);
+            Jobs.TryGetValue(request.JobId, out WorkerJobManifest? existing);
             var manifest = new WorkerJobManifest
             {
                 JobId = request.JobId,
                 OutputPath = request.OutputPath,
-                State = "processing"
+                State = "processing",
+                ProgressPercent = existing?.ProgressPercent ?? 0.0,
+                Chunks = existing?.Chunks ?? []
             };
             Jobs[request.JobId] = manifest;
             return Task.FromResult(manifest);
@@ -456,6 +459,189 @@ public class JobManagerTests : IDisposable
         Assert.Equal(UpscaleJobState.Queued, updated2.State);
         Assert.Equal("2x_hfa2k_span", updated2.ModelId);
         Assert.Equal(UpscaleJobState.Completed, manager.GetJob(doneJob.Id)!.State);
+    }
+
+    [Fact]
+    public async Task PauseAndResume_PreservesExactSavedSettingsAndProgressEvenAfterGlobalConfigChanges()
+    {
+        string dbPath = Path.Combine(_tempDir, "preserve_settings.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration
+        {
+            MaxConcurrentJobs = 2,
+            DefaultTargetHeight = 1080,
+            DefaultCodec = "hevc_nvenc",
+            DefaultCq = 20,
+            Precision = "fp16",
+            ChunkSeconds = 45,
+            AllowCpuEncodeFallback = false,
+            TrashFolderName = ".custom-trash",
+            TrashRetentionDays = 14,
+            OutputMode = OutputMode.AlongsideAsVersion
+        };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        UpscaleJob job = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Rebel Spirit / The Southern Lights",
+            "/media/korra_s02e01.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest
+            {
+                ModelId = "3x_realcugan_conservative",
+                TargetHeight = 2160,
+                Codec = "hevc_nvenc",
+                Cq = 18,
+                Precision = "fp16",
+                Deinterlace = "off",
+                BitDepth = "10"
+            });
+
+        await manager.ReconcileAndDispatchAsync();
+        Assert.Single(worker.SubmittedRequests);
+
+        // Simulate 12 of 58 chunks completed before user pauses to update worker/plugin
+        worker.Jobs[job.Id].Chunks = Enumerable.Range(0, 58)
+            .Select(i => new WorkerChunkSpec { Index = i, Status = i < 12 ? "done" : "pending" })
+            .ToList();
+        worker.Jobs[job.Id].ProgressPercent = 20.69;
+        await manager.ReconcileAndDispatchAsync();
+
+        await manager.PauseJobAsync(job.Id);
+        UpscaleJob paused = manager.GetJob(job.Id)!;
+        Assert.Equal(UpscaleJobState.Paused, paused.State);
+        Assert.Equal(12, paused.CompletedChunks);
+        Assert.Equal(58, paused.TotalChunks);
+
+        // User changes global defaults while paused (different model, resolution, codec, CQ, trash, fallback)
+        config.DefaultTargetHeight = 1080;
+        config.DefaultCodec = "h264_nvenc";
+        config.DefaultCq = 26;
+        config.Precision = "fp32";
+        config.ChunkSeconds = 90;
+        config.AllowCpuEncodeFallback = true;
+        config.TrashFolderName = ".other-trash";
+        config.TrashRetentionDays = 3;
+
+        // Default Resume (and ResumeAll) MUST preserve EVERY saved setting and chunk progress!
+        UpscaleJob resumed = (await manager.ResumeJobAsync(job.Id))!;
+        Assert.Equal("3x_realcugan_conservative", resumed.ModelId);
+        Assert.Equal(2160, resumed.TargetHeight);
+        Assert.Equal("hevc_nvenc", resumed.Codec);
+        Assert.Equal(18, resumed.Cq);
+        Assert.Equal("fp16", resumed.Precision);
+        Assert.Equal("off", resumed.Deinterlace);
+        Assert.Equal("10", resumed.BitDepth);
+        Assert.Equal(45, resumed.ChunkSeconds);
+        Assert.False(resumed.AllowCpuFallback);
+        Assert.Equal(".custom-trash", resumed.TrashFolderName);
+        Assert.Equal(14, resumed.TrashRetentionDays);
+        Assert.Equal(12, resumed.CompletedChunks);
+        Assert.Equal(58, resumed.TotalChunks);
+
+        // Verify the re-dispatched worker request matches the exact original settings_hash inputs
+        WorkerCreateJobRequest reDispatched = worker.SubmittedRequests[^1];
+        Assert.Equal("3x_realcugan_conservative", reDispatched.Settings.ModelId);
+        Assert.Equal(2160, reDispatched.Settings.TargetHeight);
+        Assert.Equal("hevc_nvenc", reDispatched.Settings.Codec);
+        Assert.Equal(18, reDispatched.Settings.Cq);
+        Assert.Equal("fp16", reDispatched.Settings.Precision);
+        Assert.Equal(45, reDispatched.Settings.ChunkSeconds);
+        Assert.False(reDispatched.Settings.AllowCpuFallback);
+        Assert.Equal(".custom-trash", reDispatched.Settings.TrashFolderName);
+        Assert.Equal(14, reDispatched.Settings.TrashRetentionDays);
+
+        // Also verify ResumeAllJobsAsync defaults to preserving saved settings
+        await manager.PauseJobAsync(job.Id);
+        int resumedAll = await manager.ResumeAllJobsAsync();
+        Assert.Equal(1, resumedAll);
+        UpscaleJob afterAll = manager.GetJob(job.Id)!;
+        Assert.Equal("3x_realcugan_conservative", afterAll.ModelId);
+        Assert.Equal(2160, afterAll.TargetHeight);
+        Assert.Equal(18, afterAll.Cq);
+    }
+
+    [Fact]
+    public async Task ResumeFromWorkerCacheAsync_RestoresOrphanedCacheWithExactSettingsAndPinsWorker()
+    {
+        string dbPath = Path.Combine(_tempDir, "resume_cache.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 2 };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        var cacheEntry = new WorkerCacheEntry
+        {
+            JobId = "443ba2d1947d45d688793b1fabc1bc55",
+            WorkerName = "PC (RTX 3080)",
+            WorkerUrl = "http://192.168.0.50:7865",
+            SourcePath = "/mnt/tank/shows/korra_s02e01.mkv",
+            OutputPath = "/mnt/tank/shows/korra_s02e01 - AI 2160p.mkv",
+            JellyfinSourcePath = "/media/shows/korra_s02e01.mkv",
+            JellyfinOutputPath = "/media/shows/korra_s02e01 - AI 2160p.mkv",
+            SourceExists = true,
+            State = "interrupted",
+            CompletedChunks = 24,
+            TotalChunks = 58,
+            ProgressPercent = 41.38,
+            CacheSizeBytes = 512_000_000,
+            IsRunning = false,
+            Resumable = true,
+            Settings = new WorkerJobSettings
+            {
+                ModelId = "3x_realcugan_conservative",
+                Backend = "auto",
+                Precision = "fp16",
+                TargetHeight = 2160,
+                Codec = "hevc_nvenc",
+                Cq = 19,
+                Preset = "p5",
+                ChunkSeconds = 45,
+                AllowCpuFallback = false,
+                GpuIndex = 0,
+                Deinterlace = "off",
+                BitDepth = "10",
+                ReplaceOriginal = false,
+                TrashFolderName = ".aiupscale-trash",
+                TrashRetentionDays = 7
+            }
+        };
+
+        Guid itemId = Guid.NewGuid();
+        UpscaleJob restored = await manager.ResumeFromWorkerCacheAsync(
+            cacheEntry,
+            itemId,
+            "Rebel Spirit / The Southern Lights",
+            Guid.NewGuid());
+
+        Assert.Equal("443ba2d1947d45d688793b1fabc1bc55", restored.Id);
+        Assert.Equal(itemId, restored.ItemId);
+        Assert.Equal("3x_realcugan_conservative", restored.ModelId);
+        Assert.Equal(2160, restored.TargetHeight);
+        Assert.Equal("hevc_nvenc", restored.Codec);
+        Assert.Equal(19, restored.Cq);
+        Assert.Equal("p5", restored.Preset);
+        Assert.Equal("fp16", restored.Precision);
+        Assert.Equal("off", restored.Deinterlace);
+        Assert.Equal("10", restored.BitDepth);
+        Assert.False(restored.AllowCpuFallback);
+        Assert.Equal("http://192.168.0.50:7865", restored.PreferredWorkerUrl);
+        Assert.Equal("PC (RTX 3080)", restored.PreferredWorkerName);
+        Assert.Single(worker.SubmittedRequests);
+        Assert.Equal("443ba2d1947d45d688793b1fabc1bc55", worker.SubmittedRequests[0].JobId);
+        Assert.Equal("3x_realcugan_conservative", worker.SubmittedRequests[0].Settings.ModelId);
+        Assert.Equal(2160, worker.SubmittedRequests[0].Settings.TargetHeight);
     }
 
     public void Dispose()

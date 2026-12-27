@@ -901,6 +901,109 @@ public sealed class WorkerClient : IWorkerClient
     }
 
     /// <inheritdoc />
+    public async Task<WorkerPoolCacheSnapshot> GetAllWorkerCachesAsync(CancellationToken cancellationToken = default)
+    {
+        List<WorkerNodeConfig> nodes = _poolRouter is not null
+            ? _poolRouter.GetConfiguredNodes()
+            :
+            [
+                new WorkerNodeConfig
+                {
+                    Name = "Primary Worker",
+                    Url = string.IsNullOrWhiteSpace(_configProvider().WorkerUrl)
+                        ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
+                        : _configProvider().WorkerUrl,
+                    ApiKey = _configProvider().WorkerApiKey
+                }
+            ];
+
+        if (nodes.Count == 0)
+        {
+            return new WorkerPoolCacheSnapshot();
+        }
+
+        Task<(string Name, string Url, bool Online, List<WorkerCacheEntry> Entries, long Bytes)>[] tasks = nodes.Select(async node =>
+        {
+            string url = node.GetEffectiveUrl();
+            try
+            {
+                WorkerCacheListResponse res = await SendAndReadJsonAsync<WorkerCacheListResponse>(
+                    HttpMethod.Get,
+                    "cache",
+                    timeout: TimeSpan.FromSeconds(15),
+                    targetNode: node,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                foreach (WorkerCacheEntry entry in res.Entries)
+                {
+                    entry.WorkerName = node.Name;
+                    entry.WorkerUrl = url;
+                    entry.JellyfinSourcePath = WorkerPathMapping.ReverseTranslatePath(entry.SourcePath, node.PathMappings);
+                    entry.JellyfinOutputPath = WorkerPathMapping.ReverseTranslatePath(entry.OutputPath, node.PathMappings);
+                }
+
+                return (node.Name, url, true, res.Entries, res.TotalBytes);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Cache inspection failed for worker {Name} ({Url}).", node.Name, url);
+                return (node.Name, url, false, new List<WorkerCacheEntry>(), 0L);
+            }
+        }).ToArray();
+
+        (string Name, string Url, bool Online, List<WorkerCacheEntry> Entries, long Bytes)[] results =
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        var allEntries = new List<WorkerCacheEntry>();
+        var offlineWorkers = new List<string>();
+        long totalBytes = 0;
+
+        foreach ((string name, string _, bool online, List<WorkerCacheEntry> entries, long bytes) in results)
+        {
+            if (!online)
+            {
+                offlineWorkers.Add(name);
+                continue;
+            }
+
+            allEntries.AddRange(entries);
+            totalBytes += bytes;
+        }
+
+        allEntries.Sort((a, b) => string.CompareOrdinal(b.UpdatedAt ?? string.Empty, a.UpdatedAt ?? string.Empty));
+
+        return new WorkerPoolCacheSnapshot
+        {
+            Entries = allEntries,
+            TotalBytes = totalBytes,
+            WorkersScanned = results.Count(r => r.Online),
+            OfflineWorkers = offlineWorkers
+        };
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> DeleteWorkerCacheAsync(
+        string jobId,
+        string? workerUrl,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerNodeConfig? node = await ResolveControlNodeAsync(workerUrl, cancellationToken).ConfigureAwait(false);
+        using HttpClient client = CreateClient(TimeSpan.FromSeconds(30));
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Delete,
+            $"cache/{Uri.EscapeDataString(jobId)}",
+            targetNode: node);
+        using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <inheritdoc />
     public async Task<WorkerVisualClassificationResult> ClassifyVisualAsync(
         string videoPath,
         int numSamples = 8,

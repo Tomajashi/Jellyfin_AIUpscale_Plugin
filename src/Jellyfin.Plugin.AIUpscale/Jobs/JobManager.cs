@@ -204,9 +204,10 @@ public sealed class JobManager
 
         string? preferredWorkerUrl = null;
         string? preferredWorkerName = null;
+        WorkerNodeConfig? pinned = null;
         if (!string.IsNullOrWhiteSpace(request.PreferredWorkerUrl))
         {
-            WorkerNodeConfig? pinned = _poolRouter?.FindNodeByUrl(request.PreferredWorkerUrl);
+            pinned = _poolRouter?.FindNodeByUrl(request.PreferredWorkerUrl);
             if (pinned is not null)
             {
                 if (!pinned.Enabled)
@@ -235,6 +236,41 @@ public sealed class JobManager
             }
         }
 
+        string effectivePrecision = string.IsNullOrWhiteSpace(request.Precision)
+            ? (pinned is not null && !string.IsNullOrWhiteSpace(pinned.Precision) ? pinned.Precision.Trim() : config.Precision)
+            : request.Precision.Trim();
+        string effectiveCodec = string.IsNullOrWhiteSpace(request.Codec)
+            ? (pinned is not null && !string.IsNullOrWhiteSpace(pinned.PreferredCodec) ? pinned.PreferredCodec.Trim() : config.DefaultCodec)
+            : request.Codec.Trim();
+        string effectivePreset = string.IsNullOrWhiteSpace(request.Preset)
+            ? (pinned is not null && !string.IsNullOrWhiteSpace(pinned.PreferredPreset) ? pinned.PreferredPreset.Trim() : "p4")
+            : request.Preset.Trim();
+        int effectiveChunkSeconds = Math.Clamp(
+            pinned is not null && pinned.ChunkSeconds > 0 ? pinned.ChunkSeconds : config.ChunkSeconds,
+            5,
+            600);
+        int effectiveGpuIndex = request.GpuIndex
+            ?? (pinned is not null && pinned.GpuIndex >= 0
+                ? pinned.GpuIndex
+                : (config.GpuIndices.Length > 0 ? config.GpuIndices[0] : 0));
+        bool effectiveAllowCpuFallback = pinned?.AllowCpuEncodeFallback ?? config.AllowCpuEncodeFallback;
+        string effectiveTrashFolder = string.IsNullOrWhiteSpace(config.TrashFolderName)
+            ? ".aiupscale-trash"
+            : config.TrashFolderName.Trim();
+        int effectiveTrashRetentionDays = Math.Max(0, config.TrashRetentionDays);
+
+        if (!string.Equals(effectiveCodec, codec, StringComparison.OrdinalIgnoreCase))
+        {
+            outputPath = OutputPathResolver.Resolve(
+                sourcePath,
+                config,
+                targetHeight: targetHeight,
+                targetWidth: request.TargetWidth,
+                modelId: modelId,
+                codec: effectiveCodec,
+                overrideMode: effectiveOutputMode);
+        }
+
         var job = new UpscaleJob
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -245,17 +281,21 @@ public sealed class JobManager
             OutputPath = outputPath,
             ModelId = modelId,
             Backend = string.IsNullOrWhiteSpace(request.Backend) ? "auto" : request.Backend.Trim(),
-            Precision = string.IsNullOrWhiteSpace(request.Precision) ? config.Precision : request.Precision.Trim(),
+            Precision = effectivePrecision,
             TargetHeight = targetHeight,
             TargetWidth = request.TargetWidth,
-            Codec = codec,
+            Codec = effectiveCodec,
             Cq = request.Cq ?? config.DefaultCq,
-            Preset = string.IsNullOrWhiteSpace(request.Preset) ? "p4" : request.Preset.Trim(),
-            ChunkSeconds = Math.Clamp(config.ChunkSeconds, 5, 600),
-            GpuIndex = gpuIndex,
+            Preset = effectivePreset,
+            ChunkSeconds = effectiveChunkSeconds,
+            GpuIndex = effectiveGpuIndex,
             Deinterlace = deinterlace,
             BitDepth = bitDepth,
+            AllowCpuFallback = effectiveAllowCpuFallback,
+            OutputMode = effectiveOutputMode,
             ReplaceOriginal = effectiveOutputMode == OutputMode.ReplaceOriginalWithTrash,
+            TrashFolderName = effectiveTrashFolder,
+            TrashRetentionDays = effectiveTrashRetentionDays,
             BypassScheduleWindow = request.BypassScheduleWindow ?? true,
             PreferredWorkerName = preferredWorkerName,
             PreferredWorkerUrl = preferredWorkerUrl,
@@ -320,6 +360,10 @@ public sealed class JobManager
         {
             ApplyCurrentSettingsToJob(job, _configProvider(), resolvedModelId);
         }
+        else
+        {
+            PreserveWorkerAffinityForCachedProgress(job);
+        }
 
         job.State = UpscaleJobState.Queued;
         job.Error = null;
@@ -340,12 +384,12 @@ public sealed class JobManager
     }
 
     /// <summary>
-    /// Resumes all paused, interrupted, cancelled, and failed jobs, optionally applying the latest
-    /// plugin Upscaling configuration (target height, codec, quality, precision, model selection, etc.)
-    /// and dispatching strictly up to <see cref="PluginConfiguration.MaxConcurrentJobs"/>.
+    /// Resumes all paused, interrupted, cancelled, and failed jobs.
+    /// By default (<paramref name="applyCurrentOptions"/> = <c>false</c>), every job preserves its exact
+    /// saved model, resolution, encoding settings, chunk progress, and worker cache affinity.
     /// </summary>
     public async Task<int> ResumeAllJobsAsync(
-        bool applyCurrentOptions = true,
+        bool applyCurrentOptions = false,
         Func<UpscaleJob, CancellationToken, Task<string?>>? modelResolver = null,
         Guid? onlyForUserId = null,
         CancellationToken cancellationToken = default)
@@ -384,6 +428,10 @@ public sealed class JobManager
 
                 ApplyCurrentSettingsToJob(job, config, resolvedModel);
             }
+            else
+            {
+                PreserveWorkerAffinityForCachedProgress(job);
+            }
 
             job.State = UpscaleJobState.Queued;
             job.Error = null;
@@ -421,7 +469,13 @@ public sealed class JobManager
         string newBitDepth = !string.IsNullOrWhiteSpace(config.OutputBitDepth) ? config.OutputBitDepth.Trim() : job.BitDepth;
         int newChunkSeconds = Math.Clamp(config.ChunkSeconds, 5, 600);
         int newGpuIndex = config.GpuIndices.Length > 0 ? config.GpuIndices[0] : job.GpuIndex;
-        bool newReplaceOriginal = config.OutputMode == OutputMode.ReplaceOriginalWithTrash;
+        bool newAllowCpuFallback = config.AllowCpuEncodeFallback;
+        OutputMode newOutputMode = config.OutputMode;
+        bool newReplaceOriginal = newOutputMode == OutputMode.ReplaceOriginalWithTrash;
+        string newTrashFolderName = string.IsNullOrWhiteSpace(config.TrashFolderName)
+            ? ".aiupscale-trash"
+            : config.TrashFolderName.Trim();
+        int newTrashRetentionDays = Math.Max(0, config.TrashRetentionDays);
         string newModelId = !string.IsNullOrWhiteSpace(resolvedModelId)
             ? resolvedModelId.Trim()
             : job.ModelId;
@@ -433,7 +487,7 @@ public sealed class JobManager
             targetWidth: null,
             modelId: newModelId,
             codec: newCodec,
-            overrideMode: config.OutputMode);
+            overrideMode: newOutputMode);
 
         bool changed =
             !string.Equals(job.ModelId, newModelId, StringComparison.Ordinal) ||
@@ -444,6 +498,8 @@ public sealed class JobManager
             !string.Equals(job.Deinterlace, newDeinterlace, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(job.BitDepth, newBitDepth, StringComparison.OrdinalIgnoreCase) ||
             job.ChunkSeconds != newChunkSeconds ||
+            job.AllowCpuFallback != newAllowCpuFallback ||
+            job.OutputMode != newOutputMode ||
             !string.Equals(job.OutputPath, newOutputPath, StringComparison.Ordinal);
 
         job.ModelId = newModelId;
@@ -456,7 +512,11 @@ public sealed class JobManager
         job.BitDepth = newBitDepth;
         job.ChunkSeconds = newChunkSeconds;
         job.GpuIndex = newGpuIndex;
+        job.AllowCpuFallback = newAllowCpuFallback;
+        job.OutputMode = newOutputMode;
         job.ReplaceOriginal = newReplaceOriginal;
+        job.TrashFolderName = newTrashFolderName;
+        job.TrashRetentionDays = newTrashRetentionDays;
         job.OutputPath = newOutputPath;
 
         if (changed)
@@ -471,6 +531,142 @@ public sealed class JobManager
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// Manually resumes a cached job discovered on a specific worker host, restoring its exact
+    /// job ID, saved upscaling/encoding settings, chunk counts, and worker pin so all cached chunks
+    /// on that worker are reused without re-encoding.
+    /// </summary>
+    public async Task<UpscaleJob> ResumeFromWorkerCacheAsync(
+        WorkerCacheEntry cacheEntry,
+        Guid itemId,
+        string itemName,
+        Guid requestedByUserId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(cacheEntry);
+        if (!IsValidJobId(cacheEntry.JobId))
+        {
+            throw new InvalidOperationException($"Invalid cached job ID '{cacheEntry.JobId}'.");
+        }
+
+        if (!cacheEntry.SourceExists)
+        {
+            throw new InvalidOperationException($"Source file '{cacheEntry.SourcePath}' is no longer accessible on worker '{cacheEntry.WorkerName}'.");
+        }
+
+        if (cacheEntry.IsRunning)
+        {
+            throw new InvalidOperationException($"Cached job '{cacheEntry.JobId}' is already running on '{cacheEntry.WorkerName}'.");
+        }
+
+        if (string.Equals(cacheEntry.State, "completed", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Cached job '{cacheEntry.JobId}' is already completed.");
+        }
+
+        WorkerNodeConfig? targetNode = !string.IsNullOrWhiteSpace(cacheEntry.WorkerUrl)
+            ? _poolRouter?.FindNodeByUrl(cacheEntry.WorkerUrl)
+            : null;
+        if (targetNode is not null)
+        {
+            if (!targetNode.Enabled)
+            {
+                throw new InvalidOperationException($"Worker '{targetNode.Name}' is disabled; enable it before resuming its cache.");
+            }
+
+            if (!targetNode.AllowBatch)
+            {
+                throw new InvalidOperationException($"Worker '{targetNode.Name}' is set to Real-Time Only; allow Batch on it to resume its cache.");
+            }
+        }
+
+        string normalizedWorkerUrl = targetNode?.GetEffectiveUrl()
+            ?? (cacheEntry.WorkerUrl?.Trim().TrimEnd('/') ?? string.Empty);
+        string workerName = targetNode?.Name
+            ?? (string.IsNullOrWhiteSpace(cacheEntry.WorkerName) ? normalizedWorkerUrl : cacheEntry.WorkerName);
+
+        WorkerJobSettings s = cacheEntry.Settings ?? new WorkerJobSettings();
+        UpscaleJob? existing = _store.GetById(cacheEntry.JobId);
+
+        string sourcePath = !string.IsNullOrWhiteSpace(cacheEntry.JellyfinSourcePath)
+            ? cacheEntry.JellyfinSourcePath
+            : (!string.IsNullOrWhiteSpace(existing?.SourcePath) ? existing.SourcePath : cacheEntry.SourcePath);
+        string outputPath = !string.IsNullOrWhiteSpace(cacheEntry.JellyfinOutputPath)
+            ? cacheEntry.JellyfinOutputPath
+            : (!string.IsNullOrWhiteSpace(existing?.OutputPath) ? existing.OutputPath : cacheEntry.OutputPath);
+
+        string resolvedName = !string.IsNullOrWhiteSpace(itemName)
+            ? itemName
+            : (!string.IsNullOrWhiteSpace(existing?.ItemName)
+                ? existing.ItemName
+                : Path.GetFileNameWithoutExtension(sourcePath));
+
+        UpscaleJob job = existing ?? new UpscaleJob
+        {
+            Id = cacheEntry.JobId,
+            CreatedAtUtc = DateTime.TryParse(cacheEntry.CreatedAt, out DateTime parsedCreated)
+                ? parsedCreated.ToUniversalTime()
+                : DateTime.UtcNow
+        };
+
+        job.ItemId = itemId != Guid.Empty ? itemId : job.ItemId;
+        job.ItemName = resolvedName;
+        if (job.RequestedByUserId == Guid.Empty)
+        {
+            job.RequestedByUserId = requestedByUserId;
+        }
+
+        job.SourcePath = sourcePath;
+        job.OutputPath = outputPath;
+        job.ModelId = string.IsNullOrWhiteSpace(s.ModelId) ? job.ModelId : s.ModelId.Trim();
+        job.Backend = string.IsNullOrWhiteSpace(s.Backend) ? "auto" : s.Backend.Trim();
+        job.Precision = string.IsNullOrWhiteSpace(s.Precision) ? "auto" : s.Precision.Trim();
+        job.TargetHeight = s.TargetHeight > 0 ? s.TargetHeight : job.TargetHeight;
+        job.TargetWidth = s.TargetWidth;
+        job.Codec = string.IsNullOrWhiteSpace(s.Codec) ? "hevc_nvenc" : s.Codec.Trim();
+        job.Cq = s.Cq > 0 ? s.Cq : 20;
+        job.Preset = string.IsNullOrWhiteSpace(s.Preset) ? "p4" : s.Preset.Trim();
+        job.ChunkSeconds = Math.Clamp(s.ChunkSeconds > 0 ? s.ChunkSeconds : 45, 5, 600);
+        job.GpuIndex = Math.Max(0, s.GpuIndex);
+        job.Deinterlace = string.IsNullOrWhiteSpace(s.Deinterlace) ? "auto" : s.Deinterlace.Trim();
+        job.BitDepth = string.IsNullOrWhiteSpace(s.BitDepth) ? "auto" : s.BitDepth.Trim();
+        job.AllowCpuFallback = s.AllowCpuFallback;
+        job.ReplaceOriginal = s.ReplaceOriginal;
+        job.OutputMode = s.ReplaceOriginal ? OutputMode.ReplaceOriginalWithTrash : job.OutputMode;
+        job.TrashFolderName = string.IsNullOrWhiteSpace(s.TrashFolderName) ? ".aiupscale-trash" : s.TrashFolderName.Trim();
+        job.TrashRetentionDays = Math.Max(0, s.TrashRetentionDays);
+        job.BypassScheduleWindow = true;
+        job.CompletedChunks = cacheEntry.CompletedChunks;
+        job.TotalChunks = cacheEntry.TotalChunks;
+        job.ProgressPercent = cacheEntry.ProgressPercent;
+        job.ActiveBackend = cacheEntry.ActiveBackend;
+        job.ActiveDevice = cacheEntry.ActiveDevice;
+        job.ActivePrecision = cacheEntry.ActivePrecision;
+        job.ActiveEncoder = cacheEntry.ActiveEncoder;
+        job.Error = null;
+        job.CompletedAtUtc = null;
+        job.LibraryRefreshed = false;
+        job.CacheCleaned = false;
+        job.WorkerUrl = string.IsNullOrWhiteSpace(normalizedWorkerUrl) ? job.WorkerUrl : normalizedWorkerUrl;
+        job.WorkerName = string.IsNullOrWhiteSpace(workerName) ? job.WorkerName : workerName;
+        job.PreferredWorkerUrl = string.IsNullOrWhiteSpace(normalizedWorkerUrl) ? null : normalizedWorkerUrl;
+        job.PreferredWorkerName = string.IsNullOrWhiteSpace(workerName) ? null : workerName;
+        job.State = UpscaleJobState.Queued;
+
+        _store.Upsert(job);
+
+        try
+        {
+            await ReconcileAndDispatchAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Immediate dispatch after resuming cached job {JobId} failed; scheduled task will retry.", job.Id);
+        }
+
+        return _store.GetById(job.Id) ?? job;
     }
 
     public UpscaleJob? RetryJob(string jobId)
@@ -1476,27 +1672,73 @@ public sealed class JobManager
         }
     }
 
+    private void PreserveWorkerAffinityForCachedProgress(UpscaleJob job)
+    {
+        if (!string.IsNullOrWhiteSpace(job.PreferredWorkerUrl) ||
+            string.IsNullOrWhiteSpace(job.WorkerUrl) ||
+            (job.CompletedChunks <= 0 && job.TotalChunks <= 0))
+        {
+            return;
+        }
+
+        WorkerNodeConfig? existingNode = _poolRouter?.FindNodeByUrl(job.WorkerUrl);
+        if (existingNode is not null && existingNode.CanHandleBatchJob(job.TargetHeight))
+        {
+            job.PreferredWorkerUrl = existingNode.GetEffectiveUrl();
+            job.PreferredWorkerName = existingNode.Name;
+        }
+    }
+
     private static WorkerCreateJobRequest BuildCreateJobRequest(
         UpscaleJob job,
         PluginConfiguration config,
         WorkerNodeConfig? targetNode = null)
     {
-        string precision = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.Precision)
+        // Once a job has already started on a worker or accumulated cached chunks, NEVER mutate
+        // its saved settings on re-dispatch — changing any field alters the worker's settings_hash
+        // and would invalidate its on-disk chunk cache.
+        bool allowInitialNodeDefaults =
+            targetNode is not null &&
+            job.CompletedChunks == 0 &&
+            job.TotalChunks == 0 &&
+            string.IsNullOrWhiteSpace(job.WorkerUrl);
+
+        string precision = allowInitialNodeDefaults && !string.IsNullOrWhiteSpace(targetNode!.Precision)
             ? targetNode.Precision.Trim()
             : job.Precision;
-        string codec = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.PreferredCodec)
+        string codec = allowInitialNodeDefaults && !string.IsNullOrWhiteSpace(targetNode!.PreferredCodec)
             ? targetNode.PreferredCodec.Trim()
             : job.Codec;
-        string preset = targetNode is not null && !string.IsNullOrWhiteSpace(targetNode.PreferredPreset)
+        string preset = allowInitialNodeDefaults && !string.IsNullOrWhiteSpace(targetNode!.PreferredPreset)
             ? targetNode.PreferredPreset.Trim()
             : job.Preset;
-        int chunkSeconds = targetNode is not null && targetNode.ChunkSeconds > 0
+        int chunkSeconds = allowInitialNodeDefaults && targetNode!.ChunkSeconds > 0
             ? Math.Clamp(targetNode.ChunkSeconds, 5, 600)
-            : job.ChunkSeconds;
-        int gpuIndex = targetNode is not null && targetNode.GpuIndex >= 0
+            : Math.Clamp(job.ChunkSeconds > 0 ? job.ChunkSeconds : config.ChunkSeconds, 5, 600);
+        int gpuIndex = allowInitialNodeDefaults && targetNode!.GpuIndex >= 0
             ? targetNode.GpuIndex
             : job.GpuIndex;
-        bool allowCpuFallback = targetNode?.AllowCpuEncodeFallback ?? config.AllowCpuEncodeFallback;
+        bool allowCpuFallback = allowInitialNodeDefaults && targetNode!.AllowCpuEncodeFallback.HasValue
+            ? targetNode.AllowCpuEncodeFallback.Value
+            : job.AllowCpuFallback;
+        string trashFolderName = string.IsNullOrWhiteSpace(job.TrashFolderName)
+            ? (string.IsNullOrWhiteSpace(config.TrashFolderName) ? ".aiupscale-trash" : config.TrashFolderName.Trim())
+            : job.TrashFolderName.Trim();
+        int trashRetentionDays = Math.Max(0, job.TrashRetentionDays);
+
+        // Freeze any initial node defaults directly onto the persisted job record so every
+        // future pause/resume/restart dispatches the exact same settings_hash.
+        if (allowInitialNodeDefaults)
+        {
+            job.Precision = precision;
+            job.Codec = codec;
+            job.Preset = preset;
+            job.ChunkSeconds = chunkSeconds;
+            job.GpuIndex = gpuIndex;
+            job.AllowCpuFallback = allowCpuFallback;
+            job.TrashFolderName = trashFolderName;
+            job.TrashRetentionDays = trashRetentionDays;
+        }
 
         return new WorkerCreateJobRequest
         {
@@ -1520,10 +1762,8 @@ public sealed class JobManager
                 Deinterlace = string.IsNullOrWhiteSpace(job.Deinterlace) ? "auto" : job.Deinterlace,
                 BitDepth = string.IsNullOrWhiteSpace(job.BitDepth) ? "auto" : job.BitDepth,
                 ReplaceOriginal = job.ReplaceOriginal,
-                TrashFolderName = string.IsNullOrWhiteSpace(config.TrashFolderName)
-                    ? ".aiupscale-trash"
-                    : config.TrashFolderName.Trim(),
-                TrashRetentionDays = Math.Max(0, config.TrashRetentionDays)
+                TrashFolderName = trashFolderName,
+                TrashRetentionDays = trashRetentionDays
             }
         };
     }
@@ -1531,7 +1771,11 @@ public sealed class JobManager
     private static void ApplyWorkerManifest(UpscaleJob job, WorkerJobManifest remote)
     {
         job.State = UpscaleJob.ParseWorkerState(remote.State);
-        job.ProgressPercent = remote.ProgressPercent;
+        if (remote.Chunks.Count > 0 || remote.ProgressPercent > 0 || job.State == UpscaleJobState.Completed)
+        {
+            job.ProgressPercent = remote.ProgressPercent;
+        }
+
         job.AvgFps = remote.AvgFps;
         job.EtaSeconds = remote.EtaSeconds;
         if (!string.IsNullOrWhiteSpace(remote.ActiveBackend))
@@ -1570,9 +1814,12 @@ public sealed class JobManager
             job.WorkerUrl = remote.WorkerUrl;
         }
 
-        job.TotalChunks = remote.Chunks.Count;
-        job.CompletedChunks = remote.Chunks.Count(c =>
-            string.Equals(c.Status, "done", StringComparison.OrdinalIgnoreCase));
+        if (remote.Chunks.Count > 0)
+        {
+            job.TotalChunks = remote.Chunks.Count;
+            job.CompletedChunks = remote.Chunks.Count(c =>
+                string.Equals(c.Status, "done", StringComparison.OrdinalIgnoreCase));
+        }
 
         if (job.State == UpscaleJobState.Completed && !job.CompletedAtUtc.HasValue)
         {

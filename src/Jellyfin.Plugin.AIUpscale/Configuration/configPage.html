@@ -1850,7 +1850,7 @@
                   </span>
                 </div>
                 <div class="aiu-actions">
-                  <button id="ResumeAllJobsBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" disabled title="Resume all paused, cancelled, and failed jobs using your current Upscaling settings">
+                  <button id="ResumeAllJobsBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" disabled title="Resume all paused, interrupted, cancelled, and failed jobs using each job's saved settings and chunk cache">
                     <span>Resume All</span>
                   </button>
                   <button id="StopAllJobsBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Stop and cancel all active, paused, and queued jobs">
@@ -1920,6 +1920,47 @@
                   </thead>
                   <tbody id="JobsTableBody">
                     <tr><td colspan="7" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="aiu-card" id="WorkerCacheSection" style="margin-top: 16px;">
+              <div class="aiu-section-header">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                  <h3 class="aiu-section-title" style="margin:0;">Worker Cache Recovery (Manual Resume)</h3>
+                  <span id="WorkerCacheSummaryPill" class="aiu-pill aiu-pill-muted">Not scanned</span>
+                </div>
+                <div class="aiu-actions">
+                  <select id="CacheFilterWorker" class="aiu-queue-worker-select" style="max-width: 220px;" aria-label="Filter worker cache by worker">
+                    <option value="">All Workers</option>
+                  </select>
+                  <button id="ScanWorkerCachesBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Inspect cached job manifests and chunks across every configured worker">
+                    <span>Scan All Worker Caches</span>
+                  </button>
+                </div>
+              </div>
+              <div class="fieldDescription" style="margin-bottom: 12px;">
+                Browse cached job folders stored on every worker's disk—including paused, interrupted, cancelled, or orphaned jobs after updates or restarts—and manually resume any entry with its exact saved model, resolution, and encoding settings.
+              </div>
+              <div class="aiu-status-banner aiu-status-info" id="WorkerCacheFeedback" style="display:none;">
+                <span class="aiu-status-dot"></span>
+                <span id="WorkerCacheFeedbackText"></span>
+              </div>
+              <div class="aiu-table-wrap">
+                <table class="aiu-table aiu-queue-table">
+                  <thead>
+                    <tr>
+                      <th>Worker</th>
+                      <th>Item / Cache</th>
+                      <th>Saved Settings</th>
+                      <th>State</th>
+                      <th>Progress / Size</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="WorkerCacheTableBody">
+                    <tr><td colspan="6" class="aiu-empty">Click "Scan All Worker Caches" to inspect resumable chunk caches across your workers.</td></tr>
                   </tbody>
                 </table>
               </div>

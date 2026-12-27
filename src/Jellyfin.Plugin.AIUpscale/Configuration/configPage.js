@@ -12,6 +12,8 @@ export default function (view) {
   let lastModelsList = [];
   let lastRealtimeSessions = [];
   let lastJobsList = [];
+  let lastWorkerCacheData = null;
+  let workerCacheLoadedOnce = false;
   let queueFilterWorkerUrl = '';
   let livePollTimer = null;
   let editingWorkerIndex = -1;
@@ -102,6 +104,9 @@ export default function (view) {
       if (target === 'workers') {
         refreshSessions();
         renderWorkersDashboard();
+      }
+      if (target === 'queue' && !workerCacheLoadedOnce) {
+        refreshWorkerCaches();
       }
       startLiveAutoRefresh();
     } else {
@@ -2187,10 +2192,29 @@ export default function (view) {
         workerLabel = '<span class="fieldDescription">Auto</span>';
       }
 
+      const savedBits = [
+        j.Codec || '',
+        j.Cq ? `CQ ${j.Cq}` : '',
+        j.Precision && j.Precision !== 'auto' ? j.Precision.toUpperCase() : '',
+        j.ChunkSeconds ? `${j.ChunkSeconds}s` : '',
+      ].filter(Boolean);
+      const savedSettingsTitle = [
+        `Model: ${j.ModelId}`,
+        `Target: ${j.TargetHeight}p`,
+        `Codec: ${j.Codec} (CQ ${j.Cq}, ${j.Preset || 'p4'})`,
+        `Precision: ${j.Precision || 'auto'}`,
+        `Chunk: ${j.ChunkSeconds || 45}s`,
+        `Deinterlace: ${j.Deinterlace || 'auto'}`,
+        `BitDepth: ${j.BitDepth || 'auto'}`,
+      ].join(' · ');
+      const savedSettingsMeta = savedBits.length > 0
+        ? `<div class="fieldDescription" style="font-size:0.78em; opacity:0.72;" title="${escapeHtml(savedSettingsTitle)}">${escapeHtml(savedBits.join(' · '))}</div>`
+        : '';
+
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td class="aiu-queue-item-col"><strong>${escapeHtml(j.ItemName)}</strong></td>
-        <td class="aiu-queue-model-col">${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p${formatJobRuntimeMeta(j)}</td>
+        <td class="aiu-queue-model-col" title="${escapeHtml(savedSettingsTitle)}">${escapeHtml(j.ModelId)} → ${escapeHtml(j.TargetHeight)}p${savedSettingsMeta}${formatJobRuntimeMeta(j)}</td>
         <td class="aiu-job-worker-cell">${canReassign ? '' : workerLabel}</td>
         <td>${jobStatePill(j.State)}</td>
         <td>${formatJobFpsBadge(j)}</td>
@@ -2233,9 +2257,9 @@ export default function (view) {
       if (j.State === 'Processing' || j.State === 'Queued') {
         addBtn('Pause', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Pause`, 'POST');
       } else if (j.State === 'Paused' || j.State === 'Interrupted' || j.State === 'Cancelled') {
-        addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume?applyCurrentOptions=true`, 'POST', 'button-submit');
+        addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume`, 'POST', 'button-submit');
       } else if (j.State === 'Failed') {
-        addBtn('Retry', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Retry?applyCurrentOptions=true`, 'POST', 'button-submit');
+        addBtn('Retry', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Retry`, 'POST', 'button-submit');
       }
       if (j.State !== 'Completed' && j.State !== 'Cancelled') {
         addBtn('Cancel', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}`, 'DELETE', 'button-delete');
@@ -2315,6 +2339,247 @@ export default function (view) {
       })
       .catch(() => {
         tbody.innerHTML = '<tr><td colspan="7" class="aiu-empty">Failed to load jobs.</td></tr>';
+      });
+  }
+
+  function formatBytesHuman(bytes) {
+    const val = Number(bytes || 0);
+    if (!Number.isFinite(val) || val <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let idx = 0;
+    let num = val;
+    while (num >= 1024 && idx < units.length - 1) {
+      num /= 1024;
+      idx++;
+    }
+    return `${num >= 10 || idx === 0 ? num.toFixed(0) : num.toFixed(2)} ${units[idx]}`;
+  }
+
+  function showWorkerCacheFeedback(kind, message) {
+    const banner = view.querySelector('#WorkerCacheFeedback');
+    const text = view.querySelector('#WorkerCacheFeedbackText');
+    if (!banner || !text) return;
+    if (!message) {
+      banner.style.display = 'none';
+      return;
+    }
+    banner.style.display = 'flex';
+    banner.className = `aiu-status-banner aiu-status-${kind}`;
+    text.textContent = message;
+  }
+
+  function populateCacheFilterSelect(entries) {
+    const sel = view.querySelector('#CacheFilterWorker');
+    if (!sel) return;
+    const prev = sel.value || '';
+    const workerMap = new Map();
+    (lastWorkerStatuses || []).forEach((w) => {
+      if (w && w.Url) {
+        const key = String(w.Url).toLowerCase().replace(/\/+$/, '');
+        workerMap.set(key, { url: w.Url, name: w.Name || w.Url });
+      }
+    });
+    (entries || []).forEach((e) => {
+      if (e && e.WorkerUrl) {
+        const key = String(e.WorkerUrl).toLowerCase().replace(/\/+$/, '');
+        if (!workerMap.has(key)) {
+          workerMap.set(key, { url: e.WorkerUrl, name: e.WorkerName || e.WorkerUrl });
+        }
+      }
+    });
+
+    sel.innerHTML = '<option value="">All Workers</option>';
+    workerMap.forEach((info) => {
+      const opt = document.createElement('option');
+      opt.value = info.url;
+      opt.textContent = info.name;
+      sel.appendChild(opt);
+    });
+    const prevNorm = prev.toLowerCase().replace(/\/+$/, '');
+    const match = Array.from(sel.options).find(
+      (o) => String(o.value).toLowerCase().replace(/\/+$/, '') === prevNorm
+    );
+    sel.value = match ? match.value : '';
+  }
+
+  function renderWorkerCacheTable(data) {
+    const tbody = view.querySelector('#WorkerCacheTableBody');
+    const summaryPill = view.querySelector('#WorkerCacheSummaryPill');
+    const filterSel = view.querySelector('#CacheFilterWorker');
+    if (!tbody) return;
+
+    const entries = (data && Array.isArray(data.Entries)) ? data.Entries : [];
+    const scanned = Number(data?.WorkersScanned || 0);
+    const offline = Array.isArray(data?.OfflineWorkers) ? data.OfflineWorkers : [];
+    const totalBytes = Number(data?.TotalBytes || 0);
+
+    populateCacheFilterSelect(entries);
+
+    if (summaryPill) {
+      summaryPill.textContent = `${entries.length} cached · ${formatBytesHuman(totalBytes)} · ${scanned} worker${scanned === 1 ? '' : 's'} scanned`;
+      summaryPill.className = `aiu-pill ${entries.length > 0 ? 'aiu-pill-info' : 'aiu-pill-muted'}`;
+    }
+
+    if (offline.length > 0) {
+      showWorkerCacheFeedback('warn', `Offline worker(s) skipped during cache scan: ${offline.join(', ')}.`);
+    }
+
+    const filterUrl = filterSel ? String(filterSel.value || '').toLowerCase().replace(/\/+$/, '') : '';
+    const filtered = filterUrl
+      ? entries.filter((e) => String(e.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === filterUrl)
+      : entries;
+
+    tbody.innerHTML = '';
+    if (filtered.length === 0) {
+      tbody.innerHTML = filterUrl
+        ? '<tr><td colspan="6" class="aiu-empty">No cached job folders found on this worker.</td></tr>'
+        : '<tr><td colspan="6" class="aiu-empty">No cached job folders found on any online worker.</td></tr>';
+      return;
+    }
+
+    filtered.forEach((entry) => {
+      const s = entry.Settings || {};
+      const modelId = s.model_id || 'unknown';
+      const targetHeight = s.target_height || 1080;
+      const codec = s.codec || '';
+      const cq = s.cq ? `CQ ${s.cq}` : '';
+      const prec = s.precision && s.precision !== 'auto' ? String(s.precision).toUpperCase() : '';
+      const chunkS = s.chunk_seconds ? `${s.chunk_seconds}s` : '';
+      const deint = s.deinterlace && s.deinterlace !== 'auto' ? `deint:${s.deinterlace}` : '';
+      const bitD = s.bit_depth && s.bit_depth !== 'auto' ? `${s.bit_depth}-bit` : '';
+      const detailParts = [codec, cq, prec, chunkS, deint, bitD].filter(Boolean);
+
+      const pct = Math.max(0, Math.min(100, Number(entry.ProgressPercent || 0)));
+      const normalizedState = String(entry.State || 'interrupted');
+      const stateTitle = normalizedState.charAt(0).toUpperCase() + normalizedState.slice(1).toLowerCase();
+      const fillClass = stateTitle === 'Completed'
+        ? 'aiu-progress-fill is-done'
+        : (stateTitle === 'Failed' ? 'aiu-progress-fill is-err' : 'aiu-progress-fill');
+
+      let updatedShort = '';
+      if (entry.UpdatedAt) {
+        const dt = new Date(entry.UpdatedAt);
+        if (!Number.isNaN(dt.getTime())) {
+          updatedShort = dt.toLocaleString();
+        }
+      }
+
+      const badges = [];
+      if (entry.TrackedInQueue) {
+        badges.push(`<span class="aiu-pill aiu-pill-muted">Queue: ${escapeHtml(entry.TrackedState || 'Tracked')}</span>`);
+      } else {
+        badges.push('<span class="aiu-pill aiu-pill-warn">Cache Only</span>');
+      }
+      if (!entry.SourceExists) {
+        badges.push('<span class="aiu-pill aiu-pill-err">Source Missing</span>');
+      }
+
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><span class="aiu-pill aiu-pill-info" title="${escapeHtml(entry.WorkerUrl)}">${escapeHtml(entry.WorkerName || entry.WorkerUrl)}</span></td>
+        <td class="aiu-queue-item-col" title="${escapeHtml(entry.SourcePath || entry.WorkerSourcePath)}">
+          <strong>${escapeHtml(entry.ItemName || entry.JobId)}</strong>
+          <div class="fieldDescription" style="font-size:0.76em; opacity:0.72;">ID: <code>${escapeHtml(String(entry.JobId || '').slice(0, 10))}</code>${updatedShort ? ` · ${escapeHtml(updatedShort)}` : ''}</div>
+          <div class="aiu-badge-row">${badges.join('')}</div>
+        </td>
+        <td class="aiu-queue-model-col">
+          <div>${escapeHtml(modelId)} → ${escapeHtml(targetHeight)}p</div>
+          ${detailParts.length > 0 ? `<div class="fieldDescription" style="font-size:0.78em; opacity:0.75;">${escapeHtml(detailParts.join(' · '))}</div>` : ''}
+        </td>
+        <td>${jobStatePill(stateTitle)}</td>
+        <td class="aiu-progress-wrap">
+          <div class="aiu-progress-track"><div class="${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
+          <div class="aiu-progress-meta">${pct.toFixed(1)}% (${escapeHtml(entry.CompletedChunks)}/${escapeHtml(entry.TotalChunks)}) · ${escapeHtml(formatBytesHuman(entry.CacheSizeBytes))}</div>
+        </td>
+        <td class="aiu-actions"></td>`;
+
+      const actions = tr.querySelector('.aiu-actions');
+
+      const resumeBtn = document.createElement('button');
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'raised emby-button aiu-btn-sm button-submit';
+      resumeBtn.textContent = entry.IsRunning ? 'Running' : 'Resume';
+      resumeBtn.disabled = !entry.Resumable;
+      resumeBtn.title = entry.Resumable
+        ? `Resume this cached job directly on ${entry.WorkerName} using its saved settings (${modelId} → ${targetHeight}p)`
+        : (!entry.SourceExists
+          ? 'Cannot resume: source media file is missing on this worker'
+          : (entry.IsRunning ? 'Already running on this worker' : 'Completed job cannot be resumed'));
+      resumeBtn.addEventListener('click', () => {
+        resumeBtn.disabled = true;
+        resumeBtn.textContent = 'Resuming...';
+        apiPostJson('AIUpscale/Cache/Resume', {
+          JobId: entry.JobId,
+          WorkerUrl: entry.WorkerUrl,
+        })
+          .then((resumedJob) => {
+            showWorkerCacheFeedback(
+              'ok',
+              `Resumed '${resumedJob?.ItemName || entry.ItemName}' on ${entry.WorkerName} with saved settings (${modelId} → ${targetHeight}p, ${entry.CompletedChunks}/${entry.TotalChunks} chunks preserved).`
+            );
+            refreshJobs();
+            refreshWorkerCaches();
+          })
+          .catch((err) => {
+            showWorkerCacheFeedback('err', `Resume failed: ${extractErrorMessage(err)}`);
+            resumeBtn.disabled = !entry.Resumable;
+            resumeBtn.textContent = 'Resume';
+          });
+      });
+      actions.appendChild(resumeBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'raised emby-button aiu-btn-sm button-delete';
+      delBtn.textContent = 'Delete';
+      delBtn.disabled = Boolean(entry.IsRunning);
+      delBtn.title = entry.IsRunning
+        ? 'Pause or cancel this running job before deleting its cache'
+        : `Delete cached chunks (${formatBytesHuman(entry.CacheSizeBytes)}) from ${entry.WorkerName}`;
+      delBtn.addEventListener('click', () => {
+        if (!window.confirm(`Delete cached chunks for '${entry.ItemName || entry.JobId}' (${formatBytesHuman(entry.CacheSizeBytes)}) from ${entry.WorkerName}? This cannot be undone.`)) {
+          return;
+        }
+        delBtn.disabled = true;
+        const qs = entry.WorkerUrl ? `?workerUrl=${encodeURIComponent(entry.WorkerUrl)}` : '';
+        apiFetch(`AIUpscale/Cache/${encodeURIComponent(entry.JobId)}${qs}`, 'DELETE')
+          .then(() => {
+            showWorkerCacheFeedback('info', `Deleted cache for '${entry.ItemName || entry.JobId}' on ${entry.WorkerName}.`);
+            refreshWorkerCaches();
+          })
+          .catch((err) => {
+            showWorkerCacheFeedback('err', `Delete cache failed: ${extractErrorMessage(err)}`);
+            delBtn.disabled = false;
+          });
+      });
+      actions.appendChild(delBtn);
+
+      tbody.appendChild(tr);
+    });
+  }
+
+  function refreshWorkerCaches() {
+    const tbody = view.querySelector('#WorkerCacheTableBody');
+    const scanBtn = view.querySelector('#ScanWorkerCachesBtn');
+    workerCacheLoadedOnce = true;
+    if (scanBtn) scanBtn.disabled = true;
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="6" class="aiu-empty">Scanning worker caches...</td></tr>';
+    }
+    showWorkerCacheFeedback('info', '');
+
+    ApiClient.getJSON(ApiClient.getUrl('AIUpscale/Cache'))
+      .then((data) => {
+        lastWorkerCacheData = data;
+        renderWorkerCacheTable(data);
+      })
+      .catch((err) => {
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="6" class="aiu-empty">Failed to scan worker caches: ${escapeHtml(extractErrorMessage(err))}</td></tr>`;
+        }
+      })
+      .finally(() => {
+        if (scanBtn) scanBtn.disabled = false;
       });
   }
 
@@ -2911,10 +3176,14 @@ export default function (view) {
   view.querySelector('#RefreshGpusBtn').addEventListener('click', refreshGpus);
   view.querySelector('#RefreshModelsBtn').addEventListener('click', refreshModels);
   view.querySelector('#RefreshJobsBtn').addEventListener('click', refreshJobs);
+  view.querySelector('#ScanWorkerCachesBtn')?.addEventListener('click', refreshWorkerCaches);
+  view.querySelector('#CacheFilterWorker')?.addEventListener('change', () => {
+    if (lastWorkerCacheData) renderWorkerCacheTable(lastWorkerCacheData);
+  });
   view.querySelector('#ResumeAllJobsBtn')?.addEventListener('click', () => {
     const resumeAllBtn = view.querySelector('#ResumeAllJobsBtn');
     if (resumeAllBtn) resumeAllBtn.disabled = true;
-    apiFetch('AIUpscale/Jobs/ResumeAll?applyCurrentOptions=true', 'POST')
+    apiFetch('AIUpscale/Jobs/ResumeAll', 'POST')
       .then(() => refreshJobs())
       .catch((err) => {
         showGlobalActionError('Resume all jobs', err);

@@ -238,6 +238,116 @@ class BatchJobManager:
             m = self._manifests.get(job_id)
             return m.model_copy(deep=True) if m is not None else None
 
+    def list_cache_entries(self) -> list[dict[str, Any]]:
+        """Inspect all on-disk job cache directories so admins can audit or manually resume them."""
+        entries: list[dict[str, Any]] = []
+        if not self._cache_dir.is_dir():
+            return entries
+
+        with self._lock:
+            for entry_dir in sorted(self._cache_dir.iterdir()):
+                if not entry_dir.is_dir():
+                    continue
+                mpath = entry_dir / "manifest.json"
+                if not mpath.is_file():
+                    continue
+                try:
+                    manifest = self._manifests.get(entry_dir.name)
+                    if manifest is None:
+                        manifest = load_manifest(mpath)
+                    else:
+                        manifest = manifest.model_copy(deep=True)
+                except Exception as exc:
+                    logger.warning("Skipping unreadable cache manifest %s: %s", mpath, exc)
+                    continue
+
+                thread = self._threads.get(manifest.job_id)
+                is_running = bool(
+                    (thread is not None and thread.is_alive())
+                    or manifest.state in ("analyzing", "processing", "muxing", "finalizing")
+                )
+
+                total_chunks = len(manifest.chunks)
+                if is_running:
+                    done_chunks = manifest.completed_chunks()
+                else:
+                    done_chunks = sum(
+                        1
+                        for c in manifest.chunks
+                        if c.status == "done" and c.file and (entry_dir / c.file).is_file()
+                    )
+
+                progress_pct = (
+                    round((done_chunks / total_chunks) * 100.0, 2)
+                    if total_chunks > 0
+                    else (100.0 if manifest.state == "completed" else 0.0)
+                )
+
+                cache_size_bytes = 0
+                for item in entry_dir.rglob("*"):
+                    if item.is_file():
+                        with contextlib.suppress(OSError):
+                            cache_size_bytes += item.stat().st_size
+
+                source_exists = False
+                if manifest.source.path:
+                    with contextlib.suppress(OSError):
+                        source_exists = Path(manifest.source.path).is_file()
+
+                entries.append(
+                    {
+                        "job_id": manifest.job_id,
+                        "state": manifest.state,
+                        "source_path": manifest.source.path,
+                        "output_path": manifest.output_path,
+                        "source_exists": source_exists,
+                        "completed_chunks": done_chunks,
+                        "total_chunks": total_chunks,
+                        "progress_percent": progress_pct,
+                        "cache_size_bytes": cache_size_bytes,
+                        "is_running": is_running,
+                        "resumable": bool(
+                            source_exists and not is_running and manifest.state != "completed"
+                        ),
+                        "settings": manifest.settings.model_dump(),
+                        "active_backend": manifest.active_backend,
+                        "active_device": manifest.active_device,
+                        "active_precision": manifest.active_precision,
+                        "active_encoder": manifest.active_encoder,
+                        "error": manifest.error,
+                        "created_at": manifest.created_at,
+                        "updated_at": manifest.updated_at,
+                    }
+                )
+
+        entries.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
+        return entries
+
+    def delete_cache_entry(self, job_id: str) -> bool:
+        """Delete a non-running cached job directory from disk and memory."""
+        validate_job_id(job_id)
+        target_dir = self.job_dir(job_id)
+        with self._lock:
+            thread = self._threads.get(job_id)
+            manifest = self._manifests.get(job_id)
+            if (thread is not None and thread.is_alive()) or (
+                manifest is not None
+                and manifest.state in ("analyzing", "processing", "muxing", "finalizing")
+            ):
+                raise RuntimeError(
+                    f"Cannot delete cache for active job '{job_id}'; pause or cancel it first."
+                )
+            existed = target_dir.is_dir() or manifest is not None
+            if not existed:
+                return False
+            self._manifests.pop(job_id, None)
+            self._pause_flags.pop(job_id, None)
+            self._cancel_flags.pop(job_id, None)
+            self._paused_for_realtime.pop(job_id, None)
+        if target_dir.is_dir():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        return True
+
     def submit_job(
         self,
         *,
