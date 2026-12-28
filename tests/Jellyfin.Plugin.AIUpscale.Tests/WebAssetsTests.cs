@@ -123,6 +123,14 @@ public class WebAssetsTests
         Assert.Contains("status.WorkerReachable", js);
         Assert.Contains("activateTab(", js);
 
+        // Responsive scaling across screen sizes (unlocks Jellyfin's form max-width & uses container queries + fluid clamp sizing)
+        Assert.Contains("#AIUpscaleConfigPage #AIUpscaleConfigForm", html);
+        Assert.Contains("container-type: inline-size;", html);
+        Assert.Contains("@container aiu-main", html);
+        Assert.Contains("@container aiu-modal", html);
+        Assert.Contains("clamp(", html);
+        Assert.Contains(".aiu-card", html);
+
         // Every DOM ID queried by configPage.js must exist in configPage.html
         var htmlIds = new HashSet<string>(
             Regex.Matches(html, @"id=""([^""]+)""").Select(m => m.Groups[1].Value),
