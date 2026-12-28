@@ -7,10 +7,46 @@
 <body>
   <div id="AIUpscaleConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-select,emby-checkbox" data-controller="__plugin/AIUpscaleConfigPageJs">
     <style>
+      #AIUpscaleConfigPage {
+        --aiu-gap: clamp(10px, 1.15vw, 18px);
+        --aiu-card-pad-y: clamp(12px, 1.3vw, 20px);
+        --aiu-card-pad-x: clamp(12px, 1.5vw, 22px);
+        --aiu-radius: clamp(8px, 0.8vw, 12px);
+      }
+      #AIUpscaleConfigPage [data-role="content"] {
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+      }
       #AIUpscaleConfigPage .content-primary {
         max-width: 100% !important;
         width: 100% !important;
         box-sizing: border-box !important;
+      }
+      #AIUpscaleConfigPage #AIUpscaleConfigForm,
+      #AIUpscaleConfigPage form {
+        max-width: 100% !important;
+        width: 100% !important;
+        margin: 0 !important;
+        box-sizing: border-box !important;
+        container-type: inline-size;
+        container-name: aiu-main;
+        font-size: clamp(0.88em, 0.82em + 0.22vw, 1.06em);
+      }
+      #AIUpscaleConfigPage .inputContainer,
+      #AIUpscaleConfigPage .selectContainer,
+      #AIUpscaleConfigPage .checkboxContainer {
+        max-width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+      }
+      #AIUpscaleConfigPage .emby-input,
+      #AIUpscaleConfigPage .emby-select {
+        max-width: 100%;
+        box-sizing: border-box;
+      }
+      #AIUpscaleConfigPage .fieldDescription code {
+        overflow-wrap: anywhere;
+        word-break: break-word;
       }
 
       /* Ratings-inspired header & title */
@@ -19,21 +55,21 @@
         align-items: center;
         justify-content: space-between;
         flex-wrap: wrap;
-        gap: 12px;
-        margin-bottom: 1.25em;
+        gap: clamp(8px, 1vw, 14px);
+        margin-bottom: clamp(0.9em, 1.2vw, 1.4em);
       }
       #AIUpscaleConfigPage .aiu-dashboard-title {
         margin: 0;
         font-weight: 300;
-        font-size: 1.8em;
+        font-size: clamp(1.35em, 1.15em + 0.75vw, 2em);
         line-height: 1.2;
         display: flex;
         align-items: baseline;
         flex-wrap: wrap;
-        gap: 10px;
+        gap: clamp(6px, 0.8vw, 12px);
       }
       #AIUpscaleConfigPage .aiu-dashboard-version {
-        font-size: 13px;
+        font-size: clamp(0.68em, 0.65em + 0.1vw, 0.78em);
         font-weight: 600;
         color: #00a4dc;
         vertical-align: middle;
@@ -42,8 +78,9 @@
       #AIUpscaleConfigPage .aiu-header-right {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: clamp(6px, 0.8vw, 12px);
         flex-wrap: wrap;
+        max-width: 100%;
       }
 
       /* Live Worker Header Pill */
@@ -51,11 +88,13 @@
         display: inline-flex;
         align-items: center;
         gap: 8px;
-        padding: 6px 12px;
+        padding: clamp(5px, 0.5vw, 7px) clamp(10px, 1vw, 14px);
         border-radius: 999px;
-        font-size: 0.84em;
+        font-size: clamp(0.78em, 0.74em + 0.15vw, 0.88em);
         font-weight: 600;
         letter-spacing: 0.01em;
+        max-width: 100%;
+        box-sizing: border-box;
         background: rgba(255, 255, 255, 0.05);
         border: 1px solid rgba(255, 255, 255, 0.12);
         color: rgba(255, 255, 255, 0.8);
@@ -98,16 +137,18 @@
       #AIUpscaleConfigPage .aiu-stats-grid {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 16px;
-        margin-bottom: 1.4em;
+        gap: var(--aiu-gap);
+        margin-bottom: clamp(1em, 1.4vw, 1.5em);
       }
       #AIUpscaleConfigPage .aiu-stat-card {
         background: rgba(255, 255, 255, 0.03);
         border: 1px solid rgba(255, 255, 255, 0.06);
-        border-radius: 12px;
-        padding: 18px 16px;
+        border-radius: var(--aiu-radius);
+        padding: clamp(12px, 1.3vw, 20px) clamp(10px, 1.2vw, 16px);
         text-align: center;
         cursor: pointer;
+        min-width: 0;
+        box-sizing: border-box;
         transition: transform 0.2s, border-color 0.2s, background 0.2s;
       }
       #AIUpscaleConfigPage .aiu-stat-card:hover {
@@ -124,11 +165,14 @@
         border-color: rgba(220, 53, 69, 0.4);
       }
       #AIUpscaleConfigPage .aiu-stat-value {
-        font-size: 1.75em;
+        font-size: clamp(1.25em, 1.05em + 0.75vw, 1.85em);
         font-weight: 600;
         color: #00a4dc;
         line-height: 1.25;
         margin-bottom: 4px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       #AIUpscaleConfigPage .aiu-stat-card.is-ok .aiu-stat-value {
         color: #4caf50;
@@ -159,10 +203,12 @@
       #AIUpscaleConfigPage .aiu-tabs {
         display: flex;
         align-items: center;
-        gap: 4px;
+        gap: clamp(2px, 0.4vw, 6px);
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        margin-bottom: 1.4em;
+        margin-bottom: clamp(1em, 1.3vw, 1.5em);
         overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        max-width: 100%;
         scrollbar-width: thin;
       }
       #AIUpscaleConfigPage .aiu-tab-btn {
@@ -172,12 +218,13 @@
         border-bottom: 2px solid transparent;
         color: rgba(255, 255, 255, 0.7);
         font-family: inherit;
-        font-size: 0.94em;
+        font-size: clamp(0.84em, 0.8em + 0.18vw, 0.96em);
         font-weight: 500;
-        padding: 12px 18px;
+        padding: clamp(8px, 0.9vw, 12px) clamp(10px, 1.3vw, 18px);
         margin-bottom: -1px;
         cursor: pointer;
         white-space: nowrap;
+        flex-shrink: 0;
         display: inline-flex;
         align-items: center;
         gap: 8px;
@@ -218,30 +265,38 @@
       #AIUpscaleConfigPage .aiu-grid-2 {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 16px;
+        gap: var(--aiu-gap);
       }
-      #AIUpscaleConfigPage .aiu-section {
+      #AIUpscaleConfigPage .aiu-grid-2 > * {
+        min-width: 0;
+      }
+      #AIUpscaleConfigPage .aiu-section,
+      #AIUpscaleConfigPage .aiu-card {
         background: rgba(255, 255, 255, 0.025);
         border: 1px solid rgba(255, 255, 255, 0.07);
-        border-radius: 12px;
-        padding: 18px 20px;
-        margin-bottom: 16px;
+        border-radius: var(--aiu-radius);
+        padding: var(--aiu-card-pad-y) var(--aiu-card-pad-x);
+        margin-bottom: var(--aiu-gap);
         box-sizing: border-box;
+        min-width: 0;
+        max-width: 100%;
       }
-      #AIUpscaleConfigPage .aiu-grid-2 .aiu-section {
+      #AIUpscaleConfigPage .aiu-grid-2 .aiu-section,
+      #AIUpscaleConfigPage .aiu-grid-2 .aiu-card {
         margin-bottom: 0;
       }
       #AIUpscaleConfigPage .aiu-section-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        flex-wrap: wrap;
+        gap: 10px 12px;
         margin: 0 0 14px 0;
         padding-bottom: 10px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       }
       #AIUpscaleConfigPage .aiu-section-title {
-        font-size: 1.05em;
+        font-size: clamp(0.96em, 0.92em + 0.2vw, 1.12em);
         font-weight: 500;
         margin: 0;
         color: rgba(255, 255, 255, 0.92);
@@ -313,16 +368,18 @@
       /* Tables & Pills */
       #AIUpscaleConfigPage .aiu-table-wrap {
         width: 100%;
+        max-width: 100%;
         overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
       }
       #AIUpscaleConfigPage .aiu-table {
         width: 100%;
         border-collapse: collapse;
-        font-size: 0.9em;
+        font-size: clamp(0.84em, 0.82em + 0.12vw, 0.92em);
       }
       #AIUpscaleConfigPage .aiu-table th {
         text-align: left;
-        padding: 10px 12px;
+        padding: clamp(7px, 0.75vw, 11px) clamp(8px, 0.9vw, 12px);
         font-size: 0.78em;
         font-weight: 600;
         text-transform: uppercase;
@@ -332,7 +389,7 @@
       }
       #AIUpscaleConfigPage .aiu-table td {
         text-align: left;
-        padding: 11px 12px;
+        padding: clamp(8px, 0.8vw, 11px) clamp(8px, 0.9vw, 12px);
         border-bottom: 1px solid rgba(255, 255, 255, 0.06);
         vertical-align: middle;
       }
@@ -405,6 +462,8 @@
         padding: 10px 12px;
         border-radius: 8px;
         overflow-x: auto;
+        max-width: 100%;
+        box-sizing: border-box;
         font-size: 0.82em;
         margin: 8px 0;
         color: #cbd5e1;
@@ -435,7 +494,7 @@
       #AIUpscaleConfigPage .aiu-filter-grid {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px 14px;
+        gap: 10px var(--aiu-gap);
       }
       #AIUpscaleConfigPage .aiu-filter-grid .inputContainer,
       #AIUpscaleConfigPage .aiu-filter-grid .selectContainer {
@@ -448,7 +507,7 @@
       }
       #AIUpscaleConfigPage .aiu-dist-row {
         display: grid;
-        grid-template-columns: 96px 1fr 84px;
+        grid-template-columns: minmax(68px, 96px) minmax(0, 1fr) auto;
         align-items: center;
         gap: 10px;
         padding: 4px 6px;
@@ -508,7 +567,7 @@
         gap: 12px;
       }
       #AIUpscaleConfigPage .aiu-bulk-field {
-        min-width: 170px;
+        min-width: min(100%, 160px);
         flex: 1 1 170px;
         margin-bottom: 0 !important;
       }
@@ -558,19 +617,36 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 18px;
+        padding: clamp(8px, 2vw, 24px);
+        box-sizing: border-box;
       }
       #AIUpscaleConfigPage .aiu-preview-dialog {
         width: 100%;
-        max-width: 820px;
-        max-height: 92vh;
+        max-width: min(94vw, 1140px);
+        max-height: min(92vh, 92dvh);
         overflow-y: auto;
         background: #141824;
         color: #f1f5f9;
         border: 1px solid rgba(255, 255, 255, 0.16);
-        border-radius: 12px;
-        padding: 18px 20px;
+        border-radius: var(--aiu-radius);
+        padding: clamp(12px, 1.8vw, 22px);
+        box-sizing: border-box;
         box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+        container-type: inline-size;
+        container-name: aiu-modal;
+      }
+      #AIUpscaleConfigPage .aiu-preview-dialog.aiu-modal-dialog-md {
+        max-width: min(94vw, 720px);
+      }
+      #AIUpscaleConfigPage .aiu-preview-ts-field {
+        flex: 0 1 150px;
+        min-width: min(100%, 120px);
+        margin-bottom: 0;
+      }
+      #AIUpscaleConfigPage .aiu-pool-strategy-select {
+        max-width: clamp(320px, 46%, 680px);
+        width: 100%;
+        margin-bottom: 14px;
       }
       #AIUpscaleConfigPage .aiu-wipe-stage {
         position: relative;
@@ -632,7 +708,8 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
+        flex-wrap: wrap;
+        gap: 6px 10px;
         margin-bottom: 6px;
       }
       #AIUpscaleConfigPage .aiu-slider-header label {
@@ -705,9 +782,12 @@
         align-items: center;
         gap: 10px;
         flex-wrap: wrap;
+        max-width: 100%;
       }
       #AIUpscaleConfigPage .aiu-worker-select-inline {
-        min-width: 220px;
+        min-width: min(100%, 200px);
+        flex: 1 1 200px;
+        max-width: 100%;
         margin: 0 !important;
       }
       #AIUpscaleConfigPage .aiu-pill-rt {
@@ -741,29 +821,41 @@
         background: rgba(0, 0, 0, 0.35);
         color: #e2e8f0;
         font-size: 0.82em;
-        max-width: 155px;
+        min-width: 120px;
+        max-width: clamp(150px, 15vw, 240px);
         width: 100%;
+        box-sizing: border-box;
         text-overflow: ellipsis;
+      }
+      #AIUpscaleConfigPage .aiu-toolbar-select {
+        width: auto;
+        min-width: min(100%, 160px);
+        max-width: clamp(200px, 24vw, 320px);
+        flex: 1 1 180px;
       }
       #AIUpscaleConfigPage .aiu-queue-table th,
       #AIUpscaleConfigPage .aiu-queue-table td {
-        padding: 8px 8px;
-        font-size: 0.86em;
+        padding: clamp(6px, 0.65vw, 10px) clamp(6px, 0.8vw, 11px);
+        font-size: clamp(0.82em, 0.8em + 0.1vw, 0.9em);
       }
       #AIUpscaleConfigPage .aiu-queue-table .aiu-progress-wrap {
-        min-width: 115px;
-        max-width: 165px;
+        min-width: 120px;
+        max-width: clamp(150px, 16vw, 240px);
       }
       #AIUpscaleConfigPage .aiu-queue-item-col {
-        max-width: 210px;
+        min-width: 140px;
+        max-width: clamp(180px, 24vw, 440px);
+        overflow-wrap: anywhere;
         word-break: break-word;
       }
       #AIUpscaleConfigPage .aiu-queue-model-col {
-        max-width: 210px;
+        min-width: 135px;
+        max-width: clamp(170px, 20vw, 340px);
+        overflow-wrap: anywhere;
         word-break: break-word;
       }
       #AIUpscaleConfigPage .aiu-queue-table .aiu-actions {
-        flex-wrap: nowrap;
+        flex-wrap: wrap;
         gap: 4px;
       }
       #AIUpscaleConfigPage .aiu-queue-table .aiu-btn-sm {
@@ -772,15 +864,17 @@
       }
       #AIUpscaleConfigPage .aiu-worker-board {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
-        gap: 12px;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+        gap: clamp(8px, 1vw, 14px);
         margin-bottom: 14px;
       }
       #AIUpscaleConfigPage .aiu-worker-card {
         background: rgba(255, 255, 255, 0.03);
         border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 10px;
-        padding: 12px 14px;
+        padding: clamp(10px, 1vw, 14px);
+        min-width: 0;
+        box-sizing: border-box;
         cursor: pointer;
         transition: border-color 0.18s, background 0.18s, transform 0.15s;
       }
@@ -834,6 +928,8 @@
       #AIUpscaleConfigPage .aiu-worker-job-title {
         font-weight: 600;
         color: #f1f5f9;
+        min-width: 0;
+        flex: 1 1 auto;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -893,15 +989,17 @@
       /* Dedicated Workers Tab — Status, Live Work Progress & Per-Worker Settings */
       #AIUpscaleConfigPage .aiu-workers-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-        gap: 16px;
-        margin-bottom: 16px;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+        gap: var(--aiu-gap);
+        margin-bottom: var(--aiu-gap);
       }
       #AIUpscaleConfigPage .aiu-worker-panel {
         background: rgba(255, 255, 255, 0.03);
         border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 12px;
-        padding: 16px 18px;
+        border-radius: var(--aiu-radius);
+        padding: clamp(12px, 1.3vw, 18px);
+        min-width: 0;
+        box-sizing: border-box;
         display: flex;
         flex-direction: column;
         gap: 12px;
@@ -933,14 +1031,16 @@
       #AIUpscaleConfigPage .aiu-worker-panel-title {
         display: flex;
         align-items: center;
+        flex-wrap: wrap;
         gap: 8px;
+        min-width: 0;
         font-size: 1.05em;
         font-weight: 600;
         color: #f8fafc;
       }
       #AIUpscaleConfigPage .aiu-worker-metrics {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
         gap: 8px;
       }
       #AIUpscaleConfigPage .aiu-worker-metric {
@@ -948,6 +1048,7 @@
         border: 1px solid rgba(255, 255, 255, 0.06);
         border-radius: 8px;
         padding: 8px 10px;
+        min-width: 0;
       }
       #AIUpscaleConfigPage .aiu-worker-metric-label {
         font-size: 0.72em;
@@ -1033,7 +1134,8 @@
         background: rgba(0, 0, 0, 0.35);
         color: #e2e8f0;
         font-size: 0.8em;
-        max-width: 150px;
+        min-width: 105px;
+        max-width: clamp(130px, 14vw, 210px);
       }
       #AIUpscaleConfigPage .aiu-fps-pill {
         display: inline-flex;
@@ -1074,7 +1176,13 @@
         color: rgba(255, 255, 255, 0.45);
       }
 
-      @media (max-width: 1024px) {
+      /* Container-query responsive scaling (adapts to available content width even with Jellyfin's sidebar open) */
+      @container aiu-main (min-width: 1450px) {
+        #AIUpscaleConfigPage .aiu-filter-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+      @container aiu-main (max-width: 860px) {
         #AIUpscaleConfigPage .aiu-stats-grid {
           grid-template-columns: repeat(2, minmax(0, 1fr));
         }
@@ -1082,12 +1190,97 @@
           grid-template-columns: 1fr;
         }
       }
-      @media (max-width: 560px) {
-        #AIUpscaleConfigPage .aiu-stats-grid,
+      @container aiu-main (max-width: 560px) {
         #AIUpscaleConfigPage .aiu-filter-grid,
         #AIUpscaleConfigPage .aiu-workers-grid,
+        #AIUpscaleConfigPage .aiu-worker-board {
+          grid-template-columns: 1fr;
+        }
+        #AIUpscaleConfigPage .aiu-toolbar-select,
+        #AIUpscaleConfigPage .aiu-worker-select-inline,
+        #AIUpscaleConfigPage .aiu-pool-strategy-select {
+          max-width: 100%;
+          width: 100%;
+          flex: 1 1 100%;
+        }
+        #AIUpscaleConfigPage .aiu-queue-split-bar .aiu-actions,
+        #AIUpscaleConfigPage .aiu-queue-reassign-bar .aiu-actions {
+          width: 100%;
+        }
+        #AIUpscaleConfigPage .aiu-pagination {
+          flex-direction: column;
+          align-items: stretch;
+        }
+      }
+      @container aiu-main (max-width: 400px) {
+        #AIUpscaleConfigPage .aiu-stats-grid,
         #AIUpscaleConfigPage .aiu-worker-metrics {
           grid-template-columns: 1fr;
+        }
+        #AIUpscaleConfigPage .aiu-header {
+          flex-direction: column;
+          align-items: flex-start;
+        }
+        #AIUpscaleConfigPage .aiu-header-right {
+          width: 100%;
+          justify-content: space-between;
+        }
+      }
+      @container aiu-modal (max-width: 540px) {
+        #AIUpscaleConfigPage .aiu-preview-dialog .aiu-grid-2 {
+          grid-template-columns: 1fr;
+        }
+        #AIUpscaleConfigPage .aiu-path-map-row {
+          grid-template-columns: minmax(0, 1fr) auto;
+          gap: 6px;
+        }
+        #AIUpscaleConfigPage .aiu-path-map-row .aiu-map-from {
+          grid-column: 1 / -1;
+        }
+        #AIUpscaleConfigPage .aiu-path-map-row .aiu-path-map-arrow {
+          display: none;
+        }
+      }
+
+      /* Viewport media-query fallbacks for older browsers without container query support */
+      @supports not (container-type: inline-size) {
+        @media (max-width: 1024px) {
+          #AIUpscaleConfigPage .aiu-stats-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
+          #AIUpscaleConfigPage .aiu-grid-2 {
+            grid-template-columns: 1fr;
+          }
+        }
+        @media (max-width: 600px) {
+          #AIUpscaleConfigPage .aiu-filter-grid,
+          #AIUpscaleConfigPage .aiu-workers-grid,
+          #AIUpscaleConfigPage .aiu-worker-board {
+            grid-template-columns: 1fr;
+          }
+          #AIUpscaleConfigPage .aiu-toolbar-select,
+          #AIUpscaleConfigPage .aiu-worker-select-inline,
+          #AIUpscaleConfigPage .aiu-pool-strategy-select {
+            max-width: 100%;
+            width: 100%;
+            flex: 1 1 100%;
+          }
+          #AIUpscaleConfigPage .aiu-path-map-row {
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 6px;
+          }
+          #AIUpscaleConfigPage .aiu-path-map-row .aiu-map-from {
+            grid-column: 1 / -1;
+          }
+          #AIUpscaleConfigPage .aiu-path-map-row .aiu-path-map-arrow {
+            display: none;
+          }
+        }
+        @media (max-width: 440px) {
+          #AIUpscaleConfigPage .aiu-stats-grid,
+          #AIUpscaleConfigPage .aiu-worker-metrics {
+            grid-template-columns: 1fr;
+          }
         }
       }
     </style>
@@ -1268,7 +1461,7 @@
               <div class="aiu-section-header">
                 <h3 class="aiu-section-title">Pool Work Distribution &amp; Overview</h3>
               </div>
-              <div class="selectContainer" style="max-width: 460px; margin-bottom: 14px;">
+              <div class="selectContainer aiu-pool-strategy-select">
                 <label class="selectLabel" for="QueueDistributionMode">Queue Work Splitting Strategy (Batch Workers)</label>
                 <select id="QueueDistributionMode" name="QueueDistributionMode" is="emby-select" class="emby-select-withcolor emby-select">
                   <option value="split_balanced">Split Evenly Across Batch Workers (Balanced — Recommended)</option>
@@ -1868,7 +2061,7 @@
               <div id="QueueSplitBar" class="aiu-queue-split-bar" style="display:none;">
                 <div class="aiu-queue-split-summary" id="QueueSplitSummary"></div>
                 <div class="aiu-actions">
-                  <select id="QueueSplitModeSelect" class="aiu-queue-worker-select" style="max-width: 240px;" aria-label="Queue split strategy">
+                  <select id="QueueSplitModeSelect" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Queue split strategy">
                     <option value="split_balanced">Split Evenly (Balanced)</option>
                     <option value="split_round_robin">Split Round-Robin (Alternating)</option>
                     <option value="split_weighted">Split Weighted (By Capacity)</option>
@@ -1889,7 +2082,7 @@
                   <span class="fieldDescription" id="QueueReassignScopeLabel">Move queued jobs to another worker (or change any job's worker individually below, including running jobs).</span>
                 </div>
                 <div class="aiu-actions">
-                  <select id="QueueReassignTargetWorker" class="aiu-queue-worker-select" style="max-width: 240px;" aria-label="Target worker for bulk reassignment">
+                  <select id="QueueReassignTargetWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Target worker for bulk reassignment">
                     <option value="">Auto (Split Across Batch Workers)</option>
                   </select>
                   <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.84em; cursor:pointer; color:rgba(255,255,255,0.82);" title="Also stop and migrate currently running jobs to the chosen worker (chunk cache is preserved)">
@@ -1932,7 +2125,7 @@
                   <span id="WorkerCacheSummaryPill" class="aiu-pill aiu-pill-muted">Not scanned</span>
                 </div>
                 <div class="aiu-actions">
-                  <select id="CacheFilterWorker" class="aiu-queue-worker-select" style="max-width: 220px;" aria-label="Filter worker cache by worker">
+                  <select id="CacheFilterWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Filter worker cache by worker">
                     <option value="">All Workers</option>
                   </select>
                   <button id="ScanWorkerCachesBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Inspect cached job manifests and chunks across every configured worker">
@@ -1979,7 +2172,7 @@
 
     <!-- Add / Edit Remote Worker Host Modal -->
     <div id="WorkerNodeModal" class="aiu-preview-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-label="Configure GPU Worker Host">
-      <div class="aiu-preview-dialog" style="max-width: 640px;">
+      <div class="aiu-preview-dialog aiu-modal-dialog-md">
         <div class="aiu-section-header" style="margin-bottom: 12px;">
           <h3 class="aiu-section-title" id="WorkerNodeModalTitle">Add GPU Worker Host</h3>
           <button id="WorkerNodeCancelBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
@@ -2158,7 +2351,7 @@
           </button>
         </div>
         <div class="aiu-bulk-bar">
-          <div class="inputContainer" style="flex: 0 0 140px; margin-bottom: 0;">
+          <div class="inputContainer aiu-preview-ts-field">
             <label class="inputLabel inputLabelUnfocused" for="ScannerPreviewTs">Timestamp (sec)</label>
             <input id="ScannerPreviewTs" type="number" is="emby-input" min="0" step="5" value="30" />
           </div>
