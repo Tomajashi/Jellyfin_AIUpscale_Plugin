@@ -1033,7 +1033,8 @@ def test_hls_encoder_command_supports_video_only_overlay_mode(tmp_path: Path) ->
     assert "-shortest" not in cmd_plain
     assert "0:v:0" in cmd_plain
 
-    # With bitmap subtitle burn-in + video-only mode, source_path is opened ONLY for subtitles (no audio).
+    # With bitmap subtitle burn-in + video-only mode, source_path is opened
+    # ONLY for subtitles (no audio).
     cmd_pgs = build_hls_encoder_command(
         tmp_path,
         source_path="/media/anime.mkv",
