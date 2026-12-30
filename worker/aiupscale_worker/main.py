@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from aiupscale_worker import __version__
@@ -96,6 +96,10 @@ class SeekSessionRequest(BaseModel):
     position_seconds: float = Field(ge=0.0)
 
 
+class HeartbeatSessionRequest(BaseModel):
+    paused: bool = False
+
+
 def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
     if not gpus:
         return None
@@ -138,6 +142,8 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         ffmpeg_path=resolved.ffmpeg_path,
         ffprobe_path=resolved.ffprobe_path,
         max_sessions=resolved.max_sessions,
+        idle_timeout_seconds=resolved.realtime_idle_timeout_seconds,
+        paused_timeout_seconds=resolved.realtime_paused_timeout_seconds,
         max_lookahead_seconds=resolved.realtime_max_lookahead_seconds,
         prune_behind_seconds=resolved.realtime_prune_behind_seconds,
     )
@@ -602,6 +608,16 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
         return info
 
+    @app.post("/sessions/{session_id}/heartbeat", dependencies=[Depends(verify_api_key)])
+    def heartbeat_session(
+        session_id: str,
+        req: HeartbeatSessionRequest | None = None,
+    ) -> dict[str, Any]:
+        paused = req.paused if req is not None else False
+        if not session_manager.heartbeat_session(session_id, paused=paused):
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return {"session_id": session_id, "alive": True, "paused": paused}
+
     @app.delete("/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
     def delete_session(session_id: str) -> dict[str, Any]:
         stopped = session_manager.stop_session(session_id)
@@ -610,17 +626,43 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         return {"session_id": session_id, "stopped": True}
 
     @app.get("/sessions/{session_id}/{filename}", dependencies=[Depends(verify_api_key)])
-    def get_session_file(session_id: str, filename: str) -> FileResponse:
-        path = session_manager.resolve_session_file(session_id, filename)
-        if path is None:
+    async def get_session_file(session_id: str, filename: str, request: Request) -> Response:
+        cancel_event = threading.Event()
+        stop_watch = asyncio.Event()
+
+        async def _watch_disconnect() -> None:
+            while not stop_watch.is_set():
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop_watch.wait(), timeout=0.1)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            asset = await asyncio.to_thread(
+                session_manager.resolve_or_wait_asset,
+                session_id,
+                filename,
+                is_cancelled=cancel_event.is_set,
+            )
+        finally:
+            stop_watch.set()
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+
+        if asset is None:
             raise HTTPException(status_code=404, detail="HLS asset not found.")
-        suffix = path.suffix.lower()
+        suffix = Path(filename).suffix.lower()
         media_type = (
             "application/vnd.apple.mpegurl"
             if suffix == ".m3u8"
             else ("video/mp4" if suffix == ".mp4" else "video/iso.segment")
         )
-        return FileResponse(path, media_type=media_type)
+        if isinstance(asset, bytes):
+            return Response(content=asset, media_type=media_type)
+        return FileResponse(asset, media_type=media_type)
 
     return app
 

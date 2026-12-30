@@ -109,10 +109,22 @@ class WorkerSettings(BaseSettings):
         description="Maximum concurrent real-time HLS upscaling sessions.",
     )
     realtime_max_lookahead_seconds: float = Field(
-        default=60.0,
-        ge=10.0,
+        default=20.0,
+        ge=6.0,
         le=600.0,
         description="Max seconds ahead of client playback a real-time HLS session encodes.",
+    )
+    realtime_idle_timeout_seconds: float = Field(
+        default=30.0,
+        ge=5.0,
+        le=600.0,
+        description="Seconds without segment fetch or heartbeat before reaping an active session.",
+    )
+    realtime_paused_timeout_seconds: float = Field(
+        default=120.0,
+        ge=10.0,
+        le=1800.0,
+        description="Seconds without heartbeat before reaping a paused real-time session.",
     )
     realtime_prune_behind_seconds: float = Field(
         default=180.0,

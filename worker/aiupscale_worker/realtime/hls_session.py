@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
+import os
 import queue
+import re
 import shutil
+import struct
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -63,7 +68,8 @@ class RealtimeSessionRequest(BaseModel):
     audio_stream_index: int | None = Field(default=None, ge=0)
     burn_subtitle_index: int | None = Field(default=None, ge=0)
     segment_seconds: float = Field(default=2.0, ge=1.0, le=10.0)
-    lookahead_segments: int = Field(default=2, ge=1, le=5)
+    lookahead_segments: int = Field(default=1, ge=1, le=5)
+    duration_seconds: float | None = Field(default=None, ge=0.0)
     gpu_index: int = Field(default=0, ge=0)
     allow_cpu_fallback: bool = True
     deinterlace: DeinterlaceMode = "auto"
@@ -92,7 +98,57 @@ class RealtimeSessionInfo(BaseModel):
     output_pix_fmt: str = "rgb24"
     effective_batch_size: int = 1
     playlist_file: str = "index.m3u8"
+    duration_seconds: float = 0.0
+    segment_seconds: float = 2.0
+    total_segments: int = 0
+    vod_timeline: bool = False
     error: str | None = None
+
+
+_SEG_NAME_RE = re.compile(r"^seg_(\d+)\.m4s$", re.IGNORECASE)
+
+
+def zero_fmp4_tfdt_and_sidx(data: bytes) -> bytes:
+    """Zero tfdt.baseMediaDecodeTime and sidx.earliest_presentation_time in an fMP4 segment.
+
+    Used strictly for serving a one-shot in-memory probe segment at index 0 so native
+    HLS players (e.g. libmpv) can initialize demuxers without killing a pipeline started
+    mid-video.
+    """
+    buf = bytearray(data)
+
+    def _walk(start: int, end: int) -> None:
+        pos = start
+        while pos + 8 <= end:
+            size = struct.unpack(">I", buf[pos : pos + 4])[0]
+            btype = bytes(buf[pos + 4 : pos + 8])
+            hdr = 8
+            if size == 1 and pos + 16 <= end:
+                size = struct.unpack(">Q", buf[pos + 8 : pos + 16])[0]
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                break
+            box_end = pos + size
+            if btype in (b"moof", b"traf"):
+                _walk(pos + hdr, box_end)
+            elif btype == b"tfdt":
+                ver = buf[pos + hdr]
+                if ver == 1 and pos + hdr + 12 <= box_end:
+                    struct.pack_into(">Q", buf, pos + hdr + 4, 0)
+                elif ver == 0 and pos + hdr + 8 <= box_end:
+                    struct.pack_into(">I", buf, pos + hdr + 4, 0)
+            elif btype == b"sidx":
+                ver = buf[pos + hdr]
+                if ver == 1 and pos + hdr + 20 <= box_end:
+                    struct.pack_into(">Q", buf, pos + hdr + 12, 0)
+                elif ver == 0 and pos + hdr + 16 <= box_end:
+                    struct.pack_into(">I", buf, pos + hdr + 12, 0)
+            pos = box_end
+
+    _walk(0, len(buf))
+    return bytes(buf)
 
 
 def build_hls_encoder_command(
@@ -119,6 +175,11 @@ def build_hls_encoder_command(
     color_primaries: str | None = None,
     color_transfer: str | None = None,
     input_pix_fmt: OutputPixelFormat = "rgb24",
+    start_segment_index: int = 0,
+    vod_timeline: bool = False,
+    exact_segment_seconds: float | None = None,
+    gop_frames_override: int | None = None,
+    playlist_filename: str = "index.m3u8",
 ) -> list[str]:
     """Build FFmpeg command ingesting RGB24/NV12 stdin + source audio into HLS fMP4."""
     resolved_codec, is_nvenc = resolve_encoder_codec(
@@ -137,6 +198,11 @@ def build_hls_encoder_command(
     has_audio = audio_policy != "none" and len(source_audio_codecs) > 0
     burn_subs = burn_subtitle_index is not None and burn_subtitle_index >= 0
     use_cuda_overlay = bool(burn_subs and is_nvenc and input_pix_fmt == "nv12" and gpu is not None)
+    seg_dur = (
+        exact_segment_seconds
+        if (exact_segment_seconds is not None and exact_segment_seconds > 0)
+        else segment_seconds
+    )
 
     cmd = [
         ffmpeg_path,
@@ -170,12 +236,13 @@ def build_hls_encoder_command(
         cmd.extend(["-i", source_path])
 
     matrix = swscale_matrix_name(color_space)
+    sub_pts_reset = ""
     if use_cuda_overlay:
         # Keep video frames on GPU (hwupload_cuda -> scale_cuda -> overlay_cuda -> NVENC)
         # to eliminate CPU swscale + CPU overlay bottlenecks on PGS/VobSub subtitle burn-in.
         filter_expr = (
             "[0:v:0]hwupload_cuda,scale_cuda=format=yuv420p[base];"
-            f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=fast_bilinear,"
+            f"[1:s:{burn_subtitle_index}]{sub_pts_reset}scale={width}:{height}:flags=fast_bilinear,"
             "format=yuva420p,hwupload_cuda[sub];"
             "[base][sub]overlay_cuda=shortest=1:eof_action=pass[vout]"
         )
@@ -188,7 +255,7 @@ def build_hls_encoder_command(
             else ""
         )
         filter_expr = (
-            f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=lanczos[sub];"
+            f"[1:s:{burn_subtitle_index}]{sub_pts_reset}scale={width}:{height}:flags=lanczos[sub];"
             f"[0:v:0][sub]overlay=shortest=1:eof_action=pass{post_matrix}[vout]"
         )
         cmd.extend(["-filter_complex", filter_expr, "-map", "[vout]"])
@@ -225,7 +292,11 @@ def build_hls_encoder_command(
     if color_transfer:
         cmd.extend(["-color_trc", color_transfer])
     fps_val = max(1.0, _parse_fps_rational(fps_rational))
-    gop_frames = max(1, int(round(fps_val * segment_seconds)))
+    gop_frames = (
+        gop_frames_override
+        if (gop_frames_override is not None and gop_frames_override > 0)
+        else max(1, int(round(fps_val * seg_dur)))
+    )
 
     if is_nvenc:
         if gpu is not None:
@@ -268,22 +339,40 @@ def build_hls_encoder_command(
     elif resolved_codec == "libsvtav1":
         cmd.extend(["-crf", str(cq), "-preset", "8", "-g", str(gop_frames)])
 
-    # Force keyframes at exact segment boundaries and align timestamps cleanly to 0 for HLS
-    cmd.extend(
-        [
-            "-avoid_negative_ts",
-            "make_zero",
-            "-force_key_frames",
-            f"expr:gte(t,n_forced*{segment_seconds:.3f})",
-        ]
-    )
+    if vod_timeline:
+        # Preserve absolute movie timestamps across seeks; NEVER combine make_zero with
+        # -output_ts_offset or FFmpeg will reset segment PTS back to 0.
+        cmd.extend(
+            [
+                "-avoid_negative_ts",
+                "disabled",
+                "-output_ts_offset",
+                f"{max(0.0, start_seconds):.6f}",
+                "-force_key_frames",
+                f"expr:gte(n,n_forced*{gop_frames})",
+            ]
+        )
+    else:
+        # Force keyframes at exact segment boundaries and align timestamps cleanly to 0 for HLS
+        cmd.extend(
+            [
+                "-avoid_negative_ts",
+                "make_zero",
+                "-force_key_frames",
+                f"expr:gte(t,n_forced*{seg_dur:.3f})",
+            ]
+        )
 
     if has_audio:
         selected_audio = source_audio_codecs[audio_idx].lower()
-        # Only stream-copy AAC/MP3 at t=0. On non-zero seeks or language switches,
-        # re-encode with aresample=async=1:first_pts=0 so audio aligns sample-accurately
-        # with pipe:0 video (PTS=0) and time-shifted subtitles instead of snapping to keyframes.
-        if audio_policy == "copy" and start_seconds <= 0 and selected_audio in ("aac", "mp3"):
+        # In VOD timeline mode, ALWAYS encode invariant AAC 48kHz so init.mp4's mp4a/esds
+        # stays byte-identical across forward and backward seeks.
+        if (
+            not vod_timeline
+            and audio_policy == "copy"
+            and start_seconds <= 0
+            and selected_audio in ("aac", "mp3")
+        ):
             cmd.extend(["-c:a", "copy"])
         else:
             src_channels = (
@@ -295,19 +384,27 @@ def build_hls_encoder_command(
             audio_bitrate = (
                 "512k" if target_channels >= 5 else ("384k" if target_channels >= 3 else "192k")
             )
-            if start_seconds > 0:
+            if vod_timeline or start_seconds > 0:
                 cmd.extend(["-af", "aresample=async=1:first_pts=0"])
-            cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ac", str(target_channels)])
+            cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate])
+            if vod_timeline:
+                cmd.extend(["-ar", "48000"])
+            cmd.extend(["-ac", str(target_channels)])
 
     if has_audio:
         cmd.append("-shortest")
 
+    hls_flags = (
+        "independent_segments+temp_file"
+        if vod_timeline
+        else "independent_segments+append_list+temp_file"
+    )
     cmd.extend(
         [
             "-f",
             "hls",
             "-hls_time",
-            f"{segment_seconds:.3f}",
+            f"{seg_dur:.6f}" if vod_timeline else f"{seg_dur:.3f}",
             "-hls_list_size",
             "0",
             "-hls_segment_type",
@@ -315,10 +412,23 @@ def build_hls_encoder_command(
             "-hls_fmp4_init_filename",
             "init.mp4",
             "-hls_flags",
-            "independent_segments+append_list",
+            hls_flags,
+        ]
+    )
+    if vod_timeline:
+        cmd.extend(
+            [
+                "-start_number",
+                str(max(0, start_segment_index)),
+                "-hls_segment_options",
+                "movflags=+frag_discont+negative_cts_offsets:use_editlist=0",
+            ]
+        )
+    cmd.extend(
+        [
             "-hls_segment_filename",
             "seg_%05d.m4s",
-            "index.m3u8",
+            playlist_filename,
         ]
     )
     return cmd
@@ -362,10 +472,47 @@ class HlsSession:
         )
 
         self._lock = threading.RLock()
+        self._seg_cond = threading.Condition(self._lock)
+        self._seek_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
         self._state = "starting"
         self._stage = "init"
         self._error: str | None = None
-        self._start_seconds = request.start_seconds
+
+        self._effective_fps_rat = adjust_fps_for_deinterlace(
+            self._meta.fps_rational,
+            request.deinterlace == "ivtc",
+        )
+        self._fps_val = max(1.0, _parse_fps_rational(self._effective_fps_rat))
+        self._gop_frames = max(1, int(round(self._fps_val * request.segment_seconds)))
+        self._exact_seg_seconds = self._gop_frames / self._fps_val
+        probed_dur = float(self._meta.duration_seconds or 0.0)
+        req_dur = float(request.duration_seconds or 0.0)
+        self._duration_seconds = probed_dur if probed_dur > 0 else req_dur
+        self._vod_timeline = self._duration_seconds > 0
+        self._total_segments = (
+            max(1, math.ceil(self._duration_seconds / self._exact_seg_seconds))
+            if self._vod_timeline
+            else 0
+        )
+        if self._vod_timeline:
+            self._start_segment_index = min(
+                self._total_segments - 1,
+                max(0, int(request.start_seconds // self._exact_seg_seconds)),
+            )
+            self._start_seconds = self._start_segment_index * self._exact_seg_seconds
+        else:
+            self._start_segment_index = 0
+            self._start_seconds = max(0.0, request.start_seconds)
+
+        self._initial_start_segment = self._start_segment_index
+        self._created_monotonic = time.monotonic()
+        self._served_initial_start_segment = False
+        self._probe_seg0_served = False
+        self._paused = False
+        self._generation = 0
+        self._available_segments: set[int] = set()
+        self._latest_encoded_segment = self._start_segment_index - 1
         self._frames_processed = 0
         self._frames_reused = 0
         self._avg_fps = 0.0
@@ -375,6 +522,8 @@ class HlsSession:
 
         self._stop_event = threading.Event()
         self._pipeline_thread: threading.Thread | None = None
+        self._dec_proc: subprocess.Popen[bytes] | None = None
+        self._enc_proc: subprocess.Popen[bytes] | None = None
         self._backend: UpscaleBackend | None = None
         self._backend_name = request.backend
         self._precision = request.precision
@@ -382,6 +531,20 @@ class HlsSession:
         self._is_anime_model = False
         self._pipe_pix_fmt: OutputPixelFormat = "rgb24"
         self._effective_batch_size = 1
+
+    @property
+    def vod_timeline(self) -> bool:
+        return self._vod_timeline
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._paused = bool(paused)
+            self._last_access = time.monotonic()
 
     @property
     def last_access_monotonic(self) -> float:
@@ -395,6 +558,83 @@ class HlsSession:
     def touch(self) -> None:
         self._last_access = time.monotonic()
 
+    def render_vod_playlist(self) -> str:
+        """Render a static full-movie VOD HLS playlist covering [0 .. duration_seconds]."""
+        target_dur = max(1, math.ceil(self._exact_seg_seconds))
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            f"#EXT-X-TARGETDURATION:{target_dur}",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-INDEPENDENT-SEGMENTS",
+            '#EXT-X-MAP:URI="init.mp4"',
+        ]
+        remaining = max(0.0, self._duration_seconds)
+        for idx in range(self._total_segments):
+            is_last = idx == self._total_segments - 1
+            dur = remaining if (is_last and remaining > 0) else self._exact_seg_seconds
+            if dur <= 0:
+                dur = self._exact_seg_seconds
+            lines.append(f"#EXTINF:{dur:.6f},")
+            lines.append(f"seg_{idx:05d}.m4s")
+            remaining = max(0.0, remaining - self._exact_seg_seconds)
+        lines.append("#EXT-X-ENDLIST")
+        return "\n".join(lines) + "\n"
+
+    def _write_vod_playlist_file(self) -> None:
+        if not self._vod_timeline:
+            return
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        playlist_path = self.session_dir / "index.m3u8"
+        tmp_path = self.session_dir / "index.m3u8.tmp"
+        tmp_path.write_text(self.render_vod_playlist(), encoding="utf-8")
+        os.replace(tmp_path, playlist_path)
+
+    def _promote_gen_files(self, gen_dir: Path, generation: int) -> None:
+        """Atomically promote finished init.mp4 and seg_XXXXX.m4s from gen_dir to session_dir."""
+        if not gen_dir.exists():
+            return
+        promoted_any = False
+        init_src = gen_dir / "init.mp4"
+        init_dst = self.session_dir / "init.mp4"
+        if init_src.is_file() and init_src.stat().st_size > 0:
+            if not init_dst.is_file():
+                with contextlib.suppress(OSError):
+                    os.replace(init_src, init_dst)
+                    promoted_any = True
+            else:
+                with contextlib.suppress(OSError):
+                    init_src.unlink(missing_ok=True)
+
+        # Collect completed .m4s files (temp_file flag guarantees no partial .m4s files).
+        try:
+            entries = sorted(gen_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            m = _SEG_NAME_RE.match(entry.name)
+            if m is None:
+                continue
+            seg_idx = int(m.group(1))
+            if not entry.is_file():
+                continue
+            dst = self.session_dir / entry.name
+            try:
+                os.replace(entry, dst)
+            except OSError:
+                continue
+            with self._lock:
+                if generation == self._generation:
+                    self._available_segments.add(seg_idx)
+                    if seg_idx > self._latest_encoded_segment:
+                        self._latest_encoded_segment = seg_idx
+            promoted_any = True
+
+        if promoted_any:
+            with self._seg_cond:
+                self._seg_cond.notify_all()
+
     def record_segment_request(self, segment_index: int) -> None:
         """Record the latest segment served to the client and prune stale segments behind it."""
         self.touch()
@@ -403,20 +643,33 @@ class HlsSession:
                 self._last_requested_segment_index = segment_index
             played_idx = self._last_requested_segment_index
 
+        seg_dur = self._exact_seg_seconds if self._vod_timeline else self._request.segment_seconds
         if self._prune_behind_seconds > 0 and played_idx > 0:
-            keep_segments = max(1, int(self._prune_behind_seconds / self._request.segment_seconds))
+            keep_segments = max(1, int(self._prune_behind_seconds / seg_dur))
             prune_cutoff = played_idx - keep_segments
             if prune_cutoff > self._pruned_up_to:
                 for idx in range(max(0, self._pruned_up_to + 1), prune_cutoff):
                     seg_file = self.session_dir / f"seg_{idx:05d}.m4s"
                     with contextlib.suppress(OSError):
                         seg_file.unlink(missing_ok=True)
+                    with self._lock:
+                        self._available_segments.discard(idx)
                 self._pruned_up_to = prune_cutoff - 1
 
     def _should_throttle_lookahead(self) -> bool:
         with self._lock:
+            if self._paused:
+                return True
             frames = self._frames_processed
             played_idx = max(0, self._last_requested_segment_index)
+            vod = self._vod_timeline
+            start_seg = self._start_segment_index
+            latest_seg = self._latest_encoded_segment
+        if vod and latest_seg >= start_seg:
+            effective_played = max(start_seg, played_idx)
+            ahead_seconds = (latest_seg - effective_played) * self._exact_seg_seconds
+            if ahead_seconds > self._max_lookahead_seconds:
+                return True
         fps = max(self._meta.fps, 1.0)
         encoded_seconds = frames / fps
         played_seconds = played_idx * self._request.segment_seconds
@@ -442,6 +695,14 @@ class HlsSession:
                 avg_fps=self._avg_fps,
                 output_pix_fmt=self._pipe_pix_fmt,
                 effective_batch_size=self._effective_batch_size,
+                duration_seconds=self._duration_seconds,
+                segment_seconds=(
+                    self._exact_seg_seconds
+                    if self._vod_timeline
+                    else self._request.segment_seconds
+                ),
+                total_segments=self._total_segments,
+                vod_timeline=self._vod_timeline,
                 error=self._error,
             )
 
@@ -503,21 +764,157 @@ class HlsSession:
             self._backend_name = self._backend.name
             self._precision = self._backend.precision
 
-        self._launch_pipeline(self._start_seconds)
+        self._write_vod_playlist_file()
+        self._launch_pipeline(self._start_seconds, start_seg_idx=self._start_segment_index)
         self.wait_until_ready(timeout=ready_timeout)
         return self.info()
+
+    def _quantize_start_segment(self, position_seconds: float) -> tuple[int, float]:
+        pos = max(0.0, position_seconds)
+        if not self._vod_timeline:
+            return 0, pos
+        seg_idx = min(
+            self._total_segments - 1,
+            max(0, int(pos // self._exact_seg_seconds)),
+        )
+        return seg_idx, seg_idx * self._exact_seg_seconds
 
     def seek(self, position_seconds: float, ready_timeout: float = 60.0) -> RealtimeSessionInfo:
-        """Restart the HLS stream at a new playback offset, clearing old segments."""
+        """Restart the HLS stream at a new offset while keeping init.mp4 and backend hot."""
         self.touch()
-        self._stop_pipeline_only()
-        self._start_seconds = max(0.0, position_seconds)
-        self._launch_pipeline(self._start_seconds)
+        with self._seek_lock:
+            seg_idx, aligned_start = self._quantize_start_segment(position_seconds)
+            self._stop_pipeline_only()
+            with self._lock:
+                self._start_segment_index = seg_idx
+                self._start_seconds = aligned_start
+                self._paused = False
+            self._launch_pipeline(aligned_start, start_seg_idx=seg_idx)
         self.wait_until_ready(timeout=ready_timeout)
         return self.info()
 
+    def await_init(
+        self,
+        *,
+        timeout: float = 15.0,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> Path | None:
+        """Wait until init.mp4 is promoted into session_dir."""
+        init_path = self.session_dir / "init.mp4"
+        deadline = time.monotonic() + max(0.5, timeout)
+        while time.monotonic() < deadline:
+            if is_cancelled is not None and is_cancelled():
+                return None
+            if init_path.is_file():
+                return init_path
+            with self._seg_cond:
+                if self._state in ("stopped", "failed"):
+                    return None
+                self._seg_cond.wait(timeout=0.1)
+        return init_path if init_path.is_file() else None
+
+    def await_segment(
+        self,
+        seg_index: int,
+        *,
+        timeout: float = 20.0,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> Path | bytes | None:
+        """Serve a VOD segment on demand, auto-seeking transparently on out-of-window requests."""
+        if seg_index < 0:
+            return None
+        if self._vod_timeline and seg_index >= self._total_segments:
+            return None
+
+        self.touch()
+        seg_path = self.session_dir / f"seg_{seg_index:05d}.m4s"
+        if seg_path.is_file():
+            if abs(seg_index - self._initial_start_segment) <= 2:
+                self._served_initial_start_segment = True
+            self.record_segment_request(seg_index)
+            return seg_path
+
+        # One-shot libmpv initial probe fast-path: serve zeroed-tfdt bytes of the already-ready
+        # starting segment without killing the pipeline warming up at initial_start_segment.
+        if (
+            self._vod_timeline
+            and self._request.audio_policy != "none"
+            and seg_index == 0
+            and self._initial_start_segment > 0
+            and not self._served_initial_start_segment
+            and not self._probe_seg0_served
+            and (time.monotonic() - self._created_monotonic) < 20.0
+        ):
+            init_seg_path = self.session_dir / f"seg_{self._initial_start_segment:05d}.m4s"
+            probe_deadline = time.monotonic() + 3.0
+            while not init_seg_path.is_file() and time.monotonic() < probe_deadline:
+                if is_cancelled is not None and is_cancelled():
+                    return None
+                with self._seg_cond:
+                    if self._state in ("stopped", "failed"):
+                        return None
+                    self._seg_cond.wait(timeout=0.1)
+            if init_seg_path.is_file():
+                self._probe_seg0_served = True
+                with contextlib.suppress(OSError):
+                    return zero_fmp4_tfdt_and_sidx(init_seg_path.read_bytes())
+
+        # Check whether the requested segment is in the active forward window; if not, auto-seek.
+        with self._lock:
+            start_seg = self._start_segment_index
+            latest_seg = self._latest_encoded_segment
+            state = self._state
+            in_window = (
+                state in ("starting", "streaming")
+                and start_seg <= seg_index <= max(start_seg, latest_seg) + 5
+            )
+            if in_window and seg_index > self._last_requested_segment_index:
+                self._last_requested_segment_index = seg_index
+
+        if not in_window and self._vod_timeline and self._backend is not None:
+            with self._seek_lock:
+                # Re-check after acquiring seek lock so concurrent requests coalesce into 1 seek.
+                if seg_path.is_file():
+                    self.record_segment_request(seg_index)
+                    return seg_path
+                with self._lock:
+                    cur_start = self._start_segment_index
+                    cur_latest = self._latest_encoded_segment
+                    cur_state = self._state
+                    still_out = not (
+                        cur_state in ("starting", "streaming")
+                        and cur_start <= seg_index <= max(cur_start, cur_latest) + 5
+                    )
+                if still_out and (is_cancelled is None or not is_cancelled()):
+                    self._stop_pipeline_only()
+                    new_start = seg_index * self._exact_seg_seconds
+                    with self._lock:
+                        self._start_segment_index = seg_index
+                        self._start_seconds = new_start
+                        self._paused = False
+                        self._last_requested_segment_index = seg_index
+                    self._launch_pipeline(new_start, start_seg_idx=seg_index)
+
+        deadline = time.monotonic() + max(1.0, timeout)
+        while time.monotonic() < deadline:
+            if is_cancelled is not None and is_cancelled():
+                return None
+            if seg_path.is_file():
+                if abs(seg_index - self._initial_start_segment) <= 2:
+                    self._served_initial_start_segment = True
+                self.record_segment_request(seg_index)
+                return seg_path
+            with self._seg_cond:
+                if self._state in ("stopped", "failed"):
+                    return seg_path if seg_path.is_file() else None
+                if self._state == "completed" and not seg_path.is_file():
+                    return None
+                self._seg_cond.wait(timeout=0.1)
+
+        return seg_path if seg_path.is_file() else None
+
     def wait_until_ready(self, timeout: float = 20.0) -> None:
-        """Wait until index.m3u8 has buffered lookahead segments or finished (for short clips)."""
+        """Wait until initial lookahead segments are promoted (or completed for short clips)."""
         playlist = self.session_dir / "index.m3u8"
         init_seg = self.session_dir / "init.mp4"
         deadline = time.monotonic() + max(1.0, timeout)
@@ -526,7 +923,26 @@ class HlsSession:
             if self._state == "failed":
                 raise RuntimeError(self._error or "Real-time HLS pipeline failed.")
 
-            if playlist.is_file() and init_seg.is_file():
+            if self._vod_timeline:
+                if init_seg.is_file():
+                    remaining = max(1, self._total_segments - self._start_segment_index)
+                    needed = min(self._request.lookahead_segments, remaining)
+                    with self._lock:
+                        ready_count = sum(
+                            1
+                            for idx in range(
+                                self._start_segment_index,
+                                self._start_segment_index + needed + 2,
+                            )
+                            if (self.session_dir / f"seg_{idx:05d}.m4s").is_file()
+                        )
+                        completed = self._state == "completed"
+                    if ready_count >= needed or (completed and ready_count >= 1):
+                        with self._lock:
+                            if self._state == "starting":
+                                self._state = "streaming"
+                        return
+            elif playlist.is_file() and init_seg.is_file():
                 try:
                     content = playlist.read_text(encoding="utf-8")
                     seg_count = content.count(".m4s")
@@ -540,7 +956,7 @@ class HlsSession:
                     pass
             time.sleep(0.1)
 
-        if not playlist.is_file():
+        if not playlist.is_file() or not init_seg.is_file():
             with self._lock:
                 state = self._state
                 stage = self._stage
@@ -559,38 +975,91 @@ class HlsSession:
             logger.error("%s", detail)
             raise TimeoutError(detail)
 
-    def _launch_pipeline(self, start_seconds: float) -> None:
-        if self.session_dir.exists():
-            shutil.rmtree(self.session_dir, ignore_errors=True)
+    def _launch_pipeline(self, start_seconds: float, *, start_seg_idx: int = 0) -> None:
         self.session_dir.mkdir(parents=True, exist_ok=True)
+        if not self._vod_timeline:
+            # Non-VOD legacy mode wipes session dir cleanly on restart.
+            for item in self.session_dir.iterdir():
+                with contextlib.suppress(OSError):
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        item.unlink(missing_ok=True)
 
         with self._lock:
+            self._generation += 1
+            generation = self._generation
             self._stop_event = threading.Event()
+            stop_flag = self._stop_event
             self._state = "starting"
             self._stage = "launching"
             self._error = None
             self._frames_processed = 0
             self._frames_reused = 0
             self._avg_fps = 0.0
-            self._last_requested_segment_index = -1
-            self._pruned_up_to = -1
+            self._start_segment_index = start_seg_idx
+            self._latest_encoded_segment = start_seg_idx - 1
+            if not self._vod_timeline:
+                self._last_requested_segment_index = -1
+                self._pruned_up_to = -1
+
+        gen_dir = self.session_dir / f"gen_{generation}" if self._vod_timeline else self.session_dir
+        gen_dir.mkdir(parents=True, exist_ok=True)
 
         thread = threading.Thread(
             target=self._stream_loop,
-            args=(start_seconds, self._stop_event),
-            name=f"aiupscale-rt-{self.session_id[:8]}",
+            args=(start_seconds, start_seg_idx, generation, gen_dir, stop_flag),
+            name=f"aiupscale-rt-{self.session_id[:8]}-g{generation}",
             daemon=True,
         )
         self._pipeline_thread = thread
         thread.start()
 
-    def _stream_loop(self, start_seconds: float, stop_flag: threading.Event) -> None:
+    def _register_dec_proc(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._proc_lock:
+            self._dec_proc = proc
+
+    def _kill_active_subprocesses(self) -> None:
+        with self._proc_lock:
+            dec_proc = self._dec_proc
+            enc_proc = self._enc_proc
+            self._dec_proc = None
+            self._enc_proc = None
+
+        if enc_proc is not None:
+            if enc_proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    enc_proc.stdin.close()
+            if enc_proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    enc_proc.terminate()
+        if dec_proc is not None and dec_proc.poll() is None:
+            with contextlib.suppress(OSError):
+                dec_proc.terminate()
+
+        for proc in (enc_proc, dec_proc):
+            if proc is None:
+                continue
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=1.0)
+
+    def _stream_loop(
+        self,
+        start_seconds: float,
+        start_seg_idx: int,
+        generation: int,
+        work_dir: Path,
+        stop_flag: threading.Event,
+    ) -> None:
         assert self._backend is not None
         color_space, color_primaries, color_transfer = resolve_color_metadata(self._meta)
-        effective_fps = adjust_fps_for_deinterlace(
-            self._meta.fps_rational,
-            self._request.deinterlace == "ivtc",
-        )
+        effective_fps = self._effective_fps_rat
         _, enc_is_nvenc = resolve_encoder_codec(
             self._request.codec,
             self._gpu,
@@ -624,7 +1093,7 @@ class HlsSession:
             self._effective_batch_size = eff_batch
 
         enc_cmd = build_hls_encoder_command(
-            self.session_dir,
+            work_dir,
             source_path=self._request.source_path,
             start_seconds=start_seconds,
             width=self._out_w,
@@ -646,6 +1115,11 @@ class HlsSession:
             color_primaries=color_primaries,
             color_transfer=color_transfer,
             input_pix_fmt=pipe_pix_fmt,
+            start_segment_index=start_seg_idx,
+            vod_timeline=self._vod_timeline,
+            exact_segment_seconds=self._exact_seg_seconds if self._vod_timeline else None,
+            gop_frames_override=self._gop_frames if self._vod_timeline else None,
+            playlist_filename="_ffmpeg.m3u8" if self._vod_timeline else "index.m3u8",
         )
 
         decode_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(12, eff_batch * 4))
@@ -674,6 +1148,8 @@ class HlsSession:
                     is_interlaced=self._meta.is_interlaced,
                     output_pix_fmt=decode_pix_fmt,
                     stop_event=stop_flag,
+                    force_cfr=self._vod_timeline,
+                    on_process_started=self._register_dec_proc,
                 ):
                     if stop_flag.is_set() or decode_abort.is_set():
                         break
@@ -689,23 +1165,19 @@ class HlsSession:
                     decode_abort.set()
             finally:
                 with contextlib.suppress(queue.Full):
-                    decode_q.put(None, timeout=0.5)
+                    decode_q.put(None, timeout=0.2)
 
         enc_proc: subprocess.Popen[bytes] | None = None
 
         def encode_worker() -> None:
             try:
                 assert enc_proc is not None and enc_proc.stdin is not None
-                while True:
-                    if (stop_flag.is_set() or encode_abort.is_set()) and encode_q.empty():
-                        break
+                while not stop_flag.is_set() and not encode_abort.is_set():
                     try:
                         out_frame = encode_q.get(timeout=0.1)
                     except queue.Empty:
-                        if stop_flag.is_set() or encode_abort.is_set():
-                            break
                         continue
-                    if out_frame is None:
+                    if out_frame is None or stop_flag.is_set() or encode_abort.is_set():
                         break
                     enc_proc.stdin.write(memoryview(np.ascontiguousarray(out_frame)))
             except BaseException as exc:
@@ -729,8 +1201,17 @@ class HlsSession:
                     continue
             return False
 
+        def promote_watcher() -> None:
+            while not stop_flag.is_set():
+                self._promote_gen_files(work_dir, generation)
+                time.sleep(0.08)
+
         dec_thread = threading.Thread(target=decode_worker, daemon=True)
         dec_thread.start()
+        promote_thread: threading.Thread | None = None
+        if self._vod_timeline:
+            promote_thread = threading.Thread(target=promote_watcher, daemon=True)
+            promote_thread.start()
 
         enc_thread: threading.Thread | None = None
         started = time.perf_counter()
@@ -742,8 +1223,10 @@ class HlsSession:
                 enc_cmd,
                 stdin=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=str(self.session_dir),
+                cwd=str(work_dir),
             )
+            with self._proc_lock:
+                self._enc_proc = enc_proc
             assert enc_proc.stdin is not None
             enc_thread = threading.Thread(
                 target=encode_worker,
@@ -881,30 +1364,31 @@ class HlsSession:
                             self._state = "streaming"
                             self._stage = "streaming"
 
+                if self._vod_timeline:
+                    self._promote_gen_files(work_dir, generation)
+
                 if errors:
                     raise errors[0]
 
-            with contextlib.suppress(queue.Full):
-                encode_q.put(None, timeout=1.0)
-            if enc_thread is not None:
-                enc_thread.join(timeout=10.0)
-
-            if errors:
-                raise errors[0]
-
             if stop_flag.is_set():
-                enc_proc.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    enc_proc.wait(timeout=5)
+                self._kill_active_subprocesses()
             else:
+                with contextlib.suppress(queue.Full):
+                    encode_q.put(None, timeout=1.0)
+                if enc_thread is not None:
+                    enc_thread.join(timeout=10.0)
+                if errors:
+                    raise errors[0]
                 stderr = enc_proc.stderr.read() if enc_proc.stderr else b""
                 rc = enc_proc.wait()
                 if rc != 0:
                     raise RuntimeError(
                         f"HLS FFmpeg encoder exited {rc}: {stderr.decode('utf-8', 'replace')}"
                     )
+                if self._vod_timeline:
+                    self._promote_gen_files(work_dir, generation)
 
-            with self._lock:
+            with self._seg_cond:
                 if not stop_flag.is_set():
                     self._state = "completed"
                     self._stage = "completed"
@@ -921,46 +1405,51 @@ class HlsSession:
                             pipe_pix_fmt,
                             eff_batch,
                         )
+                self._seg_cond.notify_all()
         except BaseException as exc:
             if errors or not stop_flag.is_set():
                 logger.exception("HLS session %s failed: %s", self.session_id, exc)
-                with self._lock:
+                with self._seg_cond:
                     self._state = "failed"
                     self._stage = "failed"
                     self._error = str(exc)
+                    self._seg_cond.notify_all()
         finally:
             decode_abort.set()
             encode_abort.set()
             stop_flag.set()
-            with contextlib.suppress(queue.Full):
-                encode_q.put(None, timeout=0.2)
-            if enc_proc is not None and enc_proc.poll() is None:
-                enc_proc.kill()
-                with contextlib.suppress(Exception):
-                    enc_proc.wait(timeout=3)
+            self._kill_active_subprocesses()
+            if promote_thread is not None:
+                promote_thread.join(timeout=1.0)
             if enc_thread is not None:
-                enc_thread.join(timeout=5.0)
-            dec_thread.join(timeout=5.0)
+                enc_thread.join(timeout=2.0)
+            dec_thread.join(timeout=2.0)
+            if self._vod_timeline and work_dir != self.session_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     def _stop_pipeline_only(self) -> None:
         self._stop_event.set()
+        with self._seg_cond:
+            self._seg_cond.notify_all()
+        self._kill_active_subprocesses()
         if self._pipeline_thread is not None and self._pipeline_thread.is_alive():
-            self._pipeline_thread.join(timeout=10.0)
+            self._pipeline_thread.join(timeout=5.0)
             if self._pipeline_thread.is_alive():
                 with self._lock:
                     stage = self._stage
                 logger.warning(
-                    "HLS session %s pipeline thread did not exit within 10s (last stage=%s).",
+                    "HLS session %s pipeline thread did not exit within 5s (last stage=%s).",
                     self.session_id,
                     stage,
                 )
 
     def stop(self) -> None:
         """Terminate streaming pipeline, unload GPU backend, and remove temporary HLS segments."""
+        with self._seg_cond:
+            self._state = "stopped"
+            self._seg_cond.notify_all()
         self._stop_pipeline_only()
         if self._backend is not None:
             self._backend.unload()
             self._backend = None
-        with self._lock:
-            self._state = "stopped"
         shutil.rmtree(self.session_dir, ignore_errors=True)

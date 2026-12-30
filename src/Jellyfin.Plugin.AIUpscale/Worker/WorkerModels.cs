@@ -545,6 +545,12 @@ public sealed class WorkerStartSessionRequest
 
     [JsonPropertyName("dedup_mode")]
     public string DedupMode { get; set; } = "auto";
+
+    [JsonPropertyName("duration_seconds")]
+    public double? DurationSeconds { get; set; }
+
+    [JsonPropertyName("lookahead_segments")]
+    public int LookaheadSegments { get; set; } = 1;
 }
 
 public sealed class WorkerRealtimeSessionInfo
@@ -602,6 +608,18 @@ public sealed class WorkerRealtimeSessionInfo
 
     [JsonPropertyName("playlist_file")]
     public string PlaylistFile { get; set; } = "index.m3u8";
+
+    [JsonPropertyName("duration_seconds")]
+    public double DurationSeconds { get; set; }
+
+    [JsonPropertyName("segment_seconds")]
+    public double SegmentSeconds { get; set; } = 2.0;
+
+    [JsonPropertyName("total_segments")]
+    public int TotalSegments { get; set; }
+
+    [JsonPropertyName("vod_timeline")]
+    public bool VodTimeline { get; set; }
 
     [JsonPropertyName("error")]
     public string? Error { get; set; }

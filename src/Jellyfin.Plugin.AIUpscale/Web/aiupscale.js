@@ -35,18 +35,38 @@
     } catch (_) {}
   }
 
+  function generateClientInstanceId() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+      }
+    } catch (_) {}
+    return `aiu-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
   const state = {
+    clientInstanceId: generateClientInstanceId(),
     playbackState: null, // latest GET AIUpscale/Playback/Current payload
     inPlaceSession: null, // active synchronized video-only MSE overlay on Jellyfin Web
+    activeRealtime: null, // unified active RT session for BOTH Web overlay & JMP VOD
+    playbackEpoch: 0,
+    pendingSwitchAbort: null,
+    heartbeatTimer: null,
+    exitFailsafeTimer: null,
+    trackSwitchWatchdog: null,
     mediaTiming: {
       itemId: null,
+      playSessionId: null,
       transcodeStartSeconds: 0,
       lastAudioStreamIndex: null,
       lastSubtitleStreamIndex: null,
+      trackSwitchDeadlineMs: 0,
+      isStopping: false,
       lastUpdatedMs: 0,
     },
     bitmapSubSwitchTimer: null,
     overlayRecovering: false,
+    overlayRecoveryAttempts: 0,
     popoverOpen: false,
     queueExpanded: false,
     queueHidden: loadQueueHiddenPreference(),
@@ -70,6 +90,8 @@
 
   function getOriginalVideoElement() {
     const videos = document.querySelectorAll('video');
+    let fallbackActive = null;
+    let fallbackConnected = null;
     for (const v of videos) {
       if (v.classList && (v.classList.contains('aiu-overlay-video') || v.classList.contains('backdropVideo'))) {
         continue;
@@ -77,11 +99,24 @@
       if (typeof v.closest === 'function' && v.closest('.backdropContainer')) {
         continue;
       }
-      if (v.isConnected) {
+      if (!v.isConnected) {
+        continue;
+      }
+      const hasMedia = Boolean(v.currentSrc || v.src || v.readyState > 0) && !v.ended;
+      const inPlayer = typeof v.closest === 'function' && Boolean(v.closest('.videoPlayerContainer, .htmlvideoplayer'));
+      const visible = isElementVisible(v);
+      if (inPlayer && visible && hasMedia) {
         return v;
       }
+      if (visible && hasMedia && !fallbackActive) {
+        fallbackActive = v;
+      } else if (hasMedia && !fallbackActive) {
+        fallbackActive = v;
+      } else if (!fallbackConnected) {
+        fallbackConnected = v;
+      }
     }
-    return null;
+    return fallbackActive || fallbackConnected;
   }
 
   function getBrowserSupportedVideoCodecs() {
@@ -119,24 +154,57 @@
     const path = parsedUrl.pathname || '';
     const params = parsedUrl.searchParams;
 
+    // 0. Ignore our own plugin API requests so we never self-trigger teardown/track-switch logic.
+    if (/\/AIUpscale\//i.test(path)) {
+      return;
+    }
+
+    // 0a. Intercept Jellyfin stop/transcode-abort control plane IMMEDIATELY.
+    if (/\/Sessions\/Playing\/Stopped\/?$/i.test(path) || /\/Videos\/ActiveEncodings\/?$/i.test(path)) {
+      const hasActive = Boolean(state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort);
+      if (!hasActive) return;
+
+      const inTrackSwitchWindow = Date.now() < (state.mediaTiming.trackSwitchDeadlineMs || 0) && isVideoRouteActive();
+      if (inTrackSwitchWindow && state.inPlaceSession && state.inPlaceSession.isOverlay) {
+        // Transient stop fired by Jellyfin Web changeStream() during audio/quality switch:
+        // halt overlay & network polling immediately, and verify within 2s that playback resumed.
+        if (state.inPlaceSession.player) {
+          state.inPlaceSession.player.suspendForTrackSwitch();
+        }
+        if (state.trackSwitchWatchdog) {
+          window.clearTimeout(state.trackSwitchWatchdog);
+        }
+        state.trackSwitchWatchdog = window.setTimeout(() => {
+          state.trackSwitchWatchdog = null;
+          const v = getOriginalVideoElement();
+          if (!isVideoRouteActive() || !v || !v.isConnected || v.ended || (!v.currentSrc && !v.src && v.readyState === 0)) {
+            beginPlaybackExit('track-switch-timeout', { keepalive: true });
+          } else if (state.inPlaceSession && state.inPlaceSession.player) {
+            state.inPlaceSession.player.resumeAfterTrackSwitch();
+          }
+        }, 2000);
+        return;
+      }
+
+      beginPlaybackExit('api-stopped', { keepalive: true, forceMpvStop: false });
+      return;
+    }
+
     // 1. Observe Jellyfin video stream / HLS playlist requests to capture exact StartTimeTicks
     const videoMatch = path.match(/\/videos\/([a-f0-9-]{32,36})\//i);
     if (videoMatch) {
       const itemId = videoMatch[1];
       if (state.inPlaceSession && state.inPlaceSession.isOverlay &&
           normalizeGuid(itemId) !== normalizeGuid(state.inPlaceSession.itemId)) {
-        stopInPlaceSession(false);
+        beginPlaybackExit('new-video', { keepalive: false });
       }
       const startTicksRaw = params.get('StartTimeTicks') || params.get('startTimeTicks');
       if (startTicksRaw !== null && Number.isFinite(Number(startTicksRaw))) {
         state.mediaTiming.itemId = itemId;
         state.mediaTiming.transcodeStartSeconds = Math.max(0, Number(startTicksRaw) / 10000000);
         state.mediaTiming.lastUpdatedMs = Date.now();
-      } else if (/\/(master|main)\.m3u8$/i.test(path) || /\/stream(\.[a-z0-9]+)?$/i.test(path)) {
-        state.mediaTiming.itemId = itemId;
-        state.mediaTiming.transcodeStartSeconds = 0;
-        state.mediaTiming.lastUpdatedMs = Date.now();
       }
+      // NOTE: Do NOT zero transcodeStartSeconds on manifest refreshes lacking StartTimeTicks.
 
       const audioIdxRaw = params.get('AudioStreamIndex') || params.get('audioStreamIndex');
       if (audioIdxRaw !== null && Number.isFinite(Number(audioIdxRaw))) {
@@ -155,6 +223,19 @@
     const pbMatch = path.match(/\/items\/([a-f0-9-]{32,36})\/PlaybackInfo\/?$/i);
     if (pbMatch) {
       const itemId = pbMatch[1];
+      const activeItemId = (state.activeRealtime && state.activeRealtime.itemId) || (state.inPlaceSession && state.inPlaceSession.itemId);
+      if (activeItemId) {
+        if (normalizeGuid(itemId) === normalizeGuid(activeItemId)) {
+          state.mediaTiming.trackSwitchDeadlineMs = Date.now() + 3500;
+          if (state.trackSwitchWatchdog) {
+            window.clearTimeout(state.trackSwitchWatchdog);
+            state.trackSwitchWatchdog = null;
+          }
+        } else {
+          beginPlaybackExit('new-item-playbackinfo', { keepalive: false });
+        }
+      }
+
       let startTicks = params.get('StartTimeTicks') || params.get('startTimeTicks');
       let subIdxRaw = params.get('SubtitleStreamIndex') || params.get('subtitleStreamIndex');
       let audioIdxRaw = params.get('AudioStreamIndex') || params.get('audioStreamIndex');
@@ -190,10 +271,26 @@
       return;
     }
 
-    // 3. Observe Jellyfin playback progress reports to calibrate transcode offset & subtitle switches
+    // 3. Observe Jellyfin playback start/progress reports to capture PlaySessionId, calibrate offset & track subs
     if (/\/Sessions\/Playing(\/Progress)?\/?$/i.test(path) && typeof bodyText === 'string' && bodyText.trim().startsWith('{')) {
       try {
         const parsedBody = JSON.parse(bodyText);
+        if (/\/Sessions\/Playing\/?$/i.test(path)) {
+          state.mediaTiming.isStopping = false;
+          if (state.trackSwitchWatchdog) {
+            window.clearTimeout(state.trackSwitchWatchdog);
+            state.trackSwitchWatchdog = null;
+          }
+          if (state.inPlaceSession && state.inPlaceSession.player) {
+            state.inPlaceSession.player.resumeAfterTrackSwitch();
+          }
+        }
+        if (parsedBody.PlaySessionId) {
+          state.mediaTiming.playSessionId = String(parsedBody.PlaySessionId);
+        }
+        if (parsedBody.ItemId) {
+          state.mediaTiming.itemId = String(parsedBody.ItemId);
+        }
         const origVideo = getOriginalVideoElement();
         if (
           origVideo &&
@@ -205,7 +302,6 @@
           const src = origVideo.currentSrc || origVideo.src || '';
           const diff = reportedSec - origVideo.currentTime;
           if (src.startsWith('blob:') && diff > 4.0) {
-            // Only calibrate when we don't already have a fresh StartTimeTicks capture
             if (Math.abs((state.mediaTiming.transcodeStartSeconds || 0) - diff) > 2.5) {
               state.mediaTiming.transcodeStartSeconds = Math.max(0, diff);
               state.mediaTiming.lastUpdatedMs = Date.now();
@@ -226,6 +322,23 @@
     }
   }
 
+  function handleObservedPlaybackInfoResponse(json) {
+    try {
+      if (!json || typeof json !== 'object') return;
+      if (json.PlaySessionId) {
+        state.mediaTiming.playSessionId = String(json.PlaySessionId);
+      }
+      if (Array.isArray(json.MediaSources) && json.MediaSources[0] && json.MediaSources[0].TranscodingUrl) {
+        const tUrl = new URL(json.MediaSources[0].TranscodingUrl, window.location.href);
+        const st = tUrl.searchParams.get('StartTimeTicks') || tUrl.searchParams.get('startTimeTicks');
+        if (st !== null && Number.isFinite(Number(st))) {
+          state.mediaTiming.transcodeStartSeconds = Math.max(0, Number(st) / 10000000);
+          state.mediaTiming.lastUpdatedMs = Date.now();
+        }
+      }
+    } catch (_) {}
+  }
+
   function installPlaybackNetworkObserver() {
     if (window.__AIUpscaleNetworkObserverInstalled) return;
     window.__AIUpscaleNetworkObserverInstalled = true;
@@ -233,12 +346,23 @@
     if (typeof window.fetch === 'function') {
       const origFetch = window.fetch;
       window.fetch = function (input, init) {
+        let url = '';
         try {
-          const url = typeof input === 'string' ? input : (input && input.url);
+          url = typeof input === 'string' ? input : (input && input.url) || '';
           const bodyText = init && typeof init.body === 'string' ? init.body : null;
           handleObservedMediaRequest(url, bodyText);
         } catch (_) {}
-        return origFetch.apply(this, arguments);
+        const promise = origFetch.apply(this, arguments);
+        if (url && /\/items\/[a-f0-9-]{32,36}\/PlaybackInfo\/?(?:\?|$)/i.test(url)) {
+          promise.then((resp) => {
+            try {
+              if (resp && resp.ok && typeof resp.clone === 'function') {
+                resp.clone().json().then(handleObservedPlaybackInfoResponse).catch(() => {});
+              }
+            } catch (_) {}
+          }).catch(() => {});
+        }
+        return promise;
       };
     }
 
@@ -259,9 +383,30 @@
               this.__aiuObservedUrl,
               typeof body === 'string' ? body : null
             );
+            if (/\/items\/[a-f0-9-]{32,36}\/PlaybackInfo\/?(?:\?|$)/i.test(this.__aiuObservedUrl)) {
+              this.addEventListener('load', () => {
+                try {
+                  if (this.status === 200 && this.responseText) {
+                    handleObservedPlaybackInfoResponse(JSON.parse(this.responseText));
+                  }
+                } catch (_) {}
+              }, { once: true });
+            }
           }
         } catch (_) {}
         return origSend.apply(this, arguments);
+      };
+    }
+
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const origBeacon = navigator.sendBeacon.bind(navigator);
+      navigator.sendBeacon = function (url, data) {
+        try {
+          const urlStr = typeof url === 'string' ? url : String(url || '');
+          const bodyText = typeof data === 'string' ? data : null;
+          handleObservedMediaRequest(urlStr, bodyText);
+        } catch (_) {}
+        return origBeacon(url, data);
       };
     }
   }
@@ -290,7 +435,7 @@
     state.bitmapSubSwitchTimer = window.setTimeout(() => {
       state.bitmapSubSwitchTimer = null;
       const cur = state.inPlaceSession;
-      if (!cur || !cur.isOverlay || !cur.player) return;
+      if (!cur || !cur.isOverlay || !cur.player || state.mediaTiming.isStopping || !isVideoRouteActive()) return;
       const curSec = cur.player.getMovieTimeSeconds();
       applyRealtimeOptions(
         cur.itemId,
@@ -303,6 +448,7 @@
         Math.floor(Math.max(0, curSec) * 10000000),
         {
           silent: true,
+          overlayOnly: true,
           subtitleStreamIndex: newSubIndex === null ? -1 : newSubIndex,
         }
       );
@@ -369,6 +515,25 @@
     }
 
     const hvcC = findIsoBox(bytes, 'hvcC');
+    if (hvcC && hvcC.size >= 13) {
+      const profileSpace = (bytes[hvcC.offset + 1] >> 6) & 0x3;
+      const tierFlag = (bytes[hvcC.offset + 1] >> 5) & 0x1;
+      const profileIdc = bytes[hvcC.offset + 1] & 0x1f;
+      const compat = (
+        ((bytes[hvcC.offset + 2] << 24) >>> 0) +
+        (bytes[hvcC.offset + 3] << 16) +
+        (bytes[hvcC.offset + 4] << 8) +
+        bytes[hvcC.offset + 5]
+      );
+      const levelIdc = bytes[hvcC.offset + 12];
+      const spacePrefix = profileSpace === 1 ? 'A' : (profileSpace === 2 ? 'B' : (profileSpace === 3 ? 'C' : ''));
+      const tierChar = tierFlag ? 'H' : 'L';
+      const compatHex = compat.toString(16);
+      videoCandidates.push(
+        `hvc1.${spacePrefix}${profileIdc}.${compatHex}.${tierChar}${levelIdc}.B0`,
+        `hev1.${spacePrefix}${profileIdc}.${compatHex}.${tierChar}${levelIdc}.B0`
+      );
+    }
     if (hvcC || findIsoBox(bytes, 'hvc1') || findIsoBox(bytes, 'hev1')) {
       videoCandidates.push(
         'hvc1.1.6.L120.90',
@@ -411,7 +576,10 @@
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
     let initUrl = null;
     let ended = false;
+    let isVod = false;
     let targetDuration = 2.0;
+    let pendingDur = 0;
+    let runningStart = 0;
     const segments = [];
 
     for (let i = 0; i < lines.length; i++) {
@@ -419,23 +587,35 @@
       if (!line) continue;
       if (line.startsWith('#EXT-X-ENDLIST')) {
         ended = true;
+      } else if (line.startsWith('#EXT-X-PLAYLIST-TYPE:VOD')) {
+        isVod = true;
       } else if (line.startsWith('#EXT-X-TARGETDURATION:')) {
         const parsed = parseFloat(line.slice('#EXT-X-TARGETDURATION:'.length));
         if (Number.isFinite(parsed) && parsed > 0) targetDuration = parsed;
+      } else if (line.startsWith('#EXTINF:')) {
+        const rawDur = parseFloat(line.slice('#EXTINF:'.length).split(',')[0]);
+        pendingDur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : targetDuration;
       } else if (line.startsWith('#EXT-X-MAP:')) {
         const m = line.match(/URI="([^"]+)"/i);
         if (m && m[1]) {
           initUrl = new URL(m[1], base).toString();
         }
       } else if (!line.startsWith('#')) {
+        const dur = pendingDur > 0 ? pendingDur : targetDuration;
         segments.push({
+          index: segments.length,
           key: line.split('?')[0],
           url: new URL(line, base).toString(),
+          start: runningStart,
+          end: runningStart + dur,
+          duration: dur,
         });
+        runningStart += dur;
+        pendingDur = 0;
       }
     }
 
-    return { initUrl, segments, ended, targetDuration };
+    return { initUrl, segments, ended, isVod, targetDuration, totalDuration: runningStart };
   }
 
   class MseHlsPlayer {
@@ -447,6 +627,10 @@
       this.codecHint = opts.codecHint || '';
       this.hasAudioHint = Boolean(opts.hasAudioHint);
       this.isOverlay = opts.isOverlay !== false;
+      this.vodTimeline = Boolean(opts.vodTimeline);
+      this.segments = [];
+      this.suspendedForTrackSwitch = false;
+      this.sourceOpenTimer = null;
       this.onFatalError = opts.onFatalError || null;
       this.onSeekApplied = opts.onSeekApplied || null;
       this.onSessionLost = opts.onSessionLost || null;
@@ -496,10 +680,52 @@
       this._boundOrigSeeked = this._onOrigSeeked.bind(this);
       this._boundOrigRateChange = this._onOrigRateChange.bind(this);
       this._boundOrigLoadStart = this._onOrigLoadStart.bind(this);
+      this._boundOrigEnded = this._onOrigEnded.bind(this);
       this._boundSyncTextTracks = this._syncTextTracks.bind(this);
       this._boundRenderCues = this._renderSubtitleMirror.bind(this);
       this._boundResize = this._syncOverlayGeometry.bind(this);
       this._watchedTracks = new Set();
+    }
+
+    _findSegmentIndexForTime(seconds) {
+      if (!this.segments || this.segments.length === 0) return -1;
+      const t = Math.max(0, Number(seconds) || 0);
+      for (let i = 0; i < this.segments.length; i++) {
+        const s = this.segments[i];
+        if (t >= s.start - 0.05 && t < s.end) {
+          return i;
+        }
+      }
+      return t >= this.segments[this.segments.length - 1].end ? this.segments.length - 1 : 0;
+    }
+
+    suspendForTrackSwitch() {
+      this.suspendedForTrackSwitch = true;
+      this.isOrigBuffering = true;
+      this.latchedStreamOffset = null;
+      this._setOverlayVisible(false);
+      if (this.overlayVideo) {
+        try {
+          this.overlayVideo.pause();
+        } catch (_) {}
+      }
+    }
+
+    resumeAfterTrackSwitch() {
+      if (this.destroyed) return;
+      this.suspendedForTrackSwitch = false;
+      this.latchedStreamOffset = null;
+      if (this.origVideo) {
+        this.isOrigBuffering = this.origVideo.readyState < 3;
+      }
+      if (!this.pumping && !this.isSeekingWorker) {
+        this._pumpTick();
+      }
+    }
+
+    _onOrigEnded() {
+      if (this.destroyed) return;
+      beginPlaybackExit('video-ended', { keepalive: true, forceMpvStop: false });
     }
 
     async _fetchBytes(url) {
@@ -533,7 +759,7 @@
       return parseHlsPlaylist(await resp.text(), this.playlistUrl);
     }
 
-    async prepare() {
+    async prepare(targetMovieSeconds = null) {
       let parsed = null;
       let lastErr = null;
       const deadline = Date.now() + 15000;
@@ -560,6 +786,17 @@
         };
       }
 
+      if (parsed.isVod || parsed.ended) {
+        this.segments = parsed.segments;
+        this.playlistEnded = Boolean(parsed.ended);
+        if (parsed.isVod) {
+          this.vodTimeline = true;
+          if (parsed.totalDuration > 0 && this.totalDurationSeconds <= 0) {
+            this.totalDurationSeconds = parsed.totalDuration;
+          }
+        }
+      }
+
       const initBuf = await this._fetchBytes(parsed.initUrl);
       const mimeCodec = detectInitMp4MimeCodec(initBuf, this.codecHint, this.hasAudioHint);
       if (!mimeCodec) {
@@ -569,14 +806,23 @@
         };
       }
 
-      const firstSeg = parsed.segments[0];
+      let firstSeg = parsed.segments[0];
+      if (this.vodTimeline && this.segments.length > 0) {
+        const lookupSec = Number.isFinite(targetMovieSeconds) && targetMovieSeconds >= 0
+          ? targetMovieSeconds
+          : this.startSeconds;
+        const segIdx = this._findSegmentIndexForTime(lookupSec);
+        if (segIdx >= 0) {
+          firstSeg = this.segments[segIdx];
+        }
+      }
       const firstSegBuf = await this._fetchBytes(firstSeg.url);
 
       this.mimeCodec = mimeCodec;
       this.initBuffer = initBuf;
       this.firstSegment = firstSeg;
       this.firstSegmentBuffer = firstSegBuf;
-      this.initialEnded = parsed.ended && parsed.segments.length === 1;
+      this.initialEnded = !this.vodTimeline && parsed.ended && parsed.segments.length === 1;
       return { supported: true, mimeCodec };
     }
 
@@ -868,6 +1114,9 @@
       origVideo.addEventListener('ratechange', this._boundOrigRateChange);
       origVideo.addEventListener('loadstart', this._boundOrigLoadStart);
       origVideo.addEventListener('emptied', this._boundOrigLoadStart);
+      origVideo.addEventListener('ended', this._boundOrigEnded);
+      origVideo.addEventListener('abort', this._boundOrigLoadStart);
+      origVideo.addEventListener('error', this._boundOrigLoadStart);
 
       if (origVideo.textTracks) {
         try {
@@ -891,6 +1140,9 @@
       origVideo.removeEventListener('ratechange', this._boundOrigRateChange);
       origVideo.removeEventListener('loadstart', this._boundOrigLoadStart);
       origVideo.removeEventListener('emptied', this._boundOrigLoadStart);
+      origVideo.removeEventListener('ended', this._boundOrigEnded);
+      origVideo.removeEventListener('abort', this._boundOrigLoadStart);
+      origVideo.removeEventListener('error', this._boundOrigLoadStart);
 
       if (origVideo.textTracks) {
         try {
@@ -1005,6 +1257,10 @@
       try {
         overlay.disablePictureInPicture = true;
       } catch (_) {}
+      try {
+        // Required for Safari ManagedMediaSource so sourceopen fires cleanly.
+        overlay.disableRemotePlayback = true;
+      } catch (_) {}
 
       const mirror = document.createElement('div');
       mirror.className = 'aiu-subtitle-mirror';
@@ -1022,16 +1278,30 @@
       this.objectUrl = URL.createObjectURL(ms);
 
       await new Promise((resolve, reject) => {
-        const onOpen = () => {
+        let settled = false;
+        const finish = (fn, arg) => {
+          if (settled) return;
+          settled = true;
+          if (this.sourceOpenTimer) {
+            window.clearTimeout(this.sourceOpenTimer);
+            this.sourceOpenTimer = null;
+          }
           ms.removeEventListener('sourceopen', onOpen);
-          resolve();
+          overlay.removeEventListener('error', onMediaErr);
+          fn(arg);
         };
+        const onOpen = () => finish(resolve);
+        const onMediaErr = () => finish(reject, new Error('MediaSource failed to open video element.'));
+        this.sourceOpenTimer = window.setTimeout(
+          () => finish(reject, new Error('Timed out waiting for MediaSource sourceopen.')),
+          5000
+        );
         ms.addEventListener('sourceopen', onOpen, { once: true });
+        overlay.addEventListener('error', onMediaErr, { once: true });
         try {
           overlay.src = this.objectUrl;
         } catch (err) {
-          ms.removeEventListener('sourceopen', onOpen);
-          reject(err);
+          finish(reject, err);
         }
       });
 
@@ -1050,7 +1320,7 @@
       }
 
       await this._enqueueBufferOp(async () => {
-        sb.timestampOffset = this.startSeconds;
+        sb.timestampOffset = this.vodTimeline ? 0 : this.startSeconds;
         await this._appendBufferImmediate(this.initBuffer);
         await this._appendBufferImmediate(this.firstSegmentBuffer);
         this.appendedKeys.add(this.firstSegment.key);
@@ -1224,6 +1494,23 @@
       const overlay = this.overlayVideo;
       if (!orig || !overlay || !this.sourceBuffer) return;
 
+      if (
+        !orig.isConnected ||
+        !overlay.isConnected ||
+        orig.ended ||
+        this.suspendedForTrackSwitch ||
+        state.mediaTiming.isStopping ||
+        !isVideoRouteActive()
+      ) {
+        if (!overlay.paused) {
+          try {
+            overlay.pause();
+          } catch (_) {}
+        }
+        this._setOverlayVisible(false);
+        return;
+      }
+
       const nowMs = performance.now();
       if (nowMs - this.lastStyleSyncAt > 1000) {
         this.lastStyleSyncAt = nowMs;
@@ -1331,11 +1618,26 @@
     }
 
     async _pumpTick() {
-      if (this.destroyed || this.pumping || this.isSeekingWorker) return;
+      if (
+        this.destroyed ||
+        this.pumping ||
+        this.isSeekingWorker ||
+        this.suspendedForTrackSwitch ||
+        state.mediaTiming.isStopping
+      ) {
+        return;
+      }
+      if (!this.origVideo || !this.origVideo.isConnected || this.origVideo.ended || !isVideoRouteActive()) {
+        return;
+      }
       if (!this.videoEl || !this.videoEl.isConnected) {
         return;
       }
       if (!this.mediaSource || this.mediaSource.readyState !== 'open' || !this.sourceBuffer) {
+        return;
+      }
+      // Pause network traffic when playback is paused and we already have >= 10s buffered ahead.
+      if (this.origVideo.paused && this._getBufferedAheadSeconds() >= 10) {
         return;
       }
 
@@ -1344,24 +1646,40 @@
       try {
         await this._enqueueBufferOp(() => this._evictOldBuffer(30));
 
-        if (this._getBufferedAheadSeconds() > 25 && !this.playlistEnded) {
+        if (this._getBufferedAheadSeconds() > 25 && (this.vodTimeline || !this.playlistEnded)) {
           return;
         }
 
-        const parsed = await this._fetchPlaylist();
-        if (this.destroyed || gen !== this.seekGeneration) return;
-        this.playlistEnded = parsed.ended;
+        let candidateSegments = [];
+        let playlistEnded = this.playlistEnded;
+        if (this.vodTimeline && this.segments.length > 0) {
+          const movieSec = this.getMovieTimeSeconds();
+          const startIdx = Math.max(0, this._findSegmentIndexForTime(movieSec));
+          const maxLookaheadSegs = 6;
+          candidateSegments = this.segments.slice(startIdx, startIdx + maxLookaheadSegs);
+          playlistEnded = true;
+        } else {
+          const parsed = await this._fetchPlaylist();
+          if (this.destroyed || gen !== this.seekGeneration) return;
+          playlistEnded = parsed.ended;
+          this.playlistEnded = parsed.ended;
+          if (parsed.isVod && parsed.segments.length > 0) {
+            this.vodTimeline = true;
+            this.segments = parsed.segments;
+          }
+          candidateSegments = parsed.segments;
+        }
 
         let appendedThisTick = 0;
-        for (const seg of parsed.segments) {
-          if (this.destroyed || gen !== this.seekGeneration) return;
+        for (const seg of candidateSegments) {
+          if (this.destroyed || gen !== this.seekGeneration || this.suspendedForTrackSwitch || state.mediaTiming.isStopping) return;
           if (this.appendedKeys.has(seg.key)) continue;
           if (appendedThisTick >= 2 && this._getBufferedAheadSeconds() >= 12) {
             break;
           }
 
           const segBuf = await this._fetchBytes(seg.url);
-          if (this.destroyed || gen !== this.seekGeneration) return;
+          if (this.destroyed || gen !== this.seekGeneration || this.suspendedForTrackSwitch || state.mediaTiming.isStopping) return;
 
           await this._enqueueBufferOp(async () => {
             if (this.destroyed || gen !== this.seekGeneration) return;
@@ -1380,8 +1698,9 @@
           appendedThisTick++;
         }
 
-        const allAppended = parsed.segments.every((s) => this.appendedKeys.has(s.key));
-        if (parsed.ended && allAppended && !this.endOfStreamCalled && gen === this.seekGeneration) {
+        const allSegsList = this.vodTimeline ? this.segments : candidateSegments;
+        const allAppended = allSegsList.length > 0 && allSegsList.every((s) => this.appendedKeys.has(s.key));
+        if (playlistEnded && allAppended && !this.endOfStreamCalled && gen === this.seekGeneration) {
           await this._enqueueBufferOp(async () => {
             if (
               !this.destroyed &&
@@ -1398,10 +1717,10 @@
         }
       } catch (err) {
         if (this.destroyed || (err && err.name === 'AbortError')) return;
-        if (err && err.status === 404 && !this.sessionLostTriggered) {
+        if (err && (err.status === 404 || err.status === 410) && !this.sessionLostTriggered) {
           this.sessionLostTriggered = true;
           if (typeof this.onSessionLost === 'function') {
-            this.onSessionLost(this.getMovieTimeSeconds());
+            this.onSessionLost(this.getMovieTimeSeconds(), err.status);
           }
         }
       } finally {
@@ -1446,6 +1765,48 @@
       this.abortController = new AbortController();
 
       try {
+        if (this.vodTimeline && this.segments.length > 0) {
+          const segIdx = this._findSegmentIndexForTime(clampedTarget);
+          const targetSeg = this.segments[Math.max(0, segIdx)];
+          const segBuf = await this._fetchBytes(targetSeg.url);
+          if (this.destroyed || gen !== this.seekGeneration) return;
+
+          await this._enqueueBufferOp(async () => {
+            if (this.destroyed || gen !== this.seekGeneration) return;
+            const sb = this.sourceBuffer;
+            const ms = this.mediaSource;
+            if (!sb || !ms || ms.readyState === 'closed') return;
+
+            if (sb.buffered.length > 0) {
+              const firstStart = sb.buffered.start(0);
+              const lastEnd = sb.buffered.end(sb.buffered.length - 1);
+              await this._removeRangeImmediate(Math.max(0, firstStart - 1), lastEnd + 1);
+            }
+
+            this.startSeconds = targetSeg.start;
+            this.appendedKeys.clear();
+            this.endOfStreamCalled = false;
+
+            sb.timestampOffset = 0;
+            await this._appendBufferImmediate(segBuf);
+            this.appendedKeys.add(targetSeg.key);
+          });
+
+          const liveTarget = this.isOverlay ? this.getMovieTimeSeconds() : targetSeg.start;
+          this._alignPlayheadToBuffered(liveTarget);
+          const shouldPlay = this.origVideo ? (!this.origVideo.paused && this.origVideo.readyState >= 3) : false;
+          if (shouldPlay) {
+            this.videoEl.play().catch(() => {});
+          }
+          if (this._isTimeBuffered(liveTarget, 1.0)) {
+            this._setOverlayVisible(true);
+          }
+          if (typeof this.onSeekApplied === 'function') {
+            this.onSeekApplied(targetSeg.start);
+          }
+          return;
+        }
+
         const updated = await apiJson(`AIUpscale/Sessions/${encodeURIComponent(this.sessionId)}/Seek`, {
           method: 'POST',
           body: JSON.stringify({ PositionSeconds: clampedTarget }),
@@ -1515,10 +1876,11 @@
         }
       } catch (err) {
         if (!this.destroyed && (!err || err.name !== 'AbortError')) {
-          if (err && (err.status === 404 || /404/.test(String(err.message || ''))) && !this.sessionLostTriggered) {
+          const code = err && err.status;
+          if ((code === 404 || code === 410 || /404|410/.test(String((err && err.message) || ''))) && !this.sessionLostTriggered) {
             this.sessionLostTriggered = true;
             if (typeof this.onSessionLost === 'function') {
-              this.onSessionLost(this.getMovieTimeSeconds());
+              this.onSessionLost(this.getMovieTimeSeconds(), code || 404);
             }
           }
         }
@@ -1544,6 +1906,10 @@
       if (this.seekDebounceTimer) {
         window.clearTimeout(this.seekDebounceTimer);
         this.seekDebounceTimer = null;
+      }
+      if (this.sourceOpenTimer) {
+        window.clearTimeout(this.sourceOpenTimer);
+        this.sourceOpenTimer = null;
       }
       window.removeEventListener('resize', this._boundResize);
       try {
@@ -1621,6 +1987,14 @@
     );
   }
 
+  function isNativeMpvClient() {
+    return !getOriginalVideoElement() && Boolean(
+      window.jmpInfo ||
+      /JellyfinMediaPlayer|Jellyfin Desktop/i.test(navigator.userAgent || '') ||
+      window.NativeShell
+    );
+  }
+
   function buildAuthHeaders() {
     const api = getApiClient();
     const headers = { 'Content-Type': 'application/json' };
@@ -1692,6 +2066,7 @@
   function parseClockToSeconds(text) {
     if (!text) return null;
     const firstPart = String(text).split('/')[0].trim();
+    if (firstPart.startsWith('-')) return null;
     const match = firstPart.match(/^(\d+):(\d{2})(?::(\d{2}))?$/);
     if (!match) return null;
     if (match[3] !== undefined) {
@@ -1908,10 +2283,163 @@
     state.popoverOpen = false;
   }
 
+  function stopHeartbeat() {
+    if (state.heartbeatTimer) {
+      window.clearInterval(state.heartbeatTimer);
+      state.heartbeatTimer = null;
+    }
+  }
+
+  function startHeartbeat() {
+    stopHeartbeat();
+    const rt = state.activeRealtime;
+    if (!rt || !rt.heartbeatUrl) return;
+    const targetUrl = apiUrl(rt.heartbeatUrl);
+    state.heartbeatTimer = window.setInterval(() => {
+      const cur = state.activeRealtime;
+      if (!cur || state.mediaTiming.isStopping) {
+        stopHeartbeat();
+        return;
+      }
+      const v = getOriginalVideoElement();
+      const isPaused = Boolean(v ? v.paused : (state.playbackState && state.playbackState.IsPaused));
+      fetch(targetUrl, {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+        body: JSON.stringify({ IsPaused: isPaused }),
+        keepalive: true,
+      }).catch(() => {});
+    }, 8000);
+  }
+
+  function sendStopBeacon(stopUrl, sessionId) {
+    const resolvedPath = stopUrl || (sessionId ? `AIUpscale/Sessions/${encodeURIComponent(sessionId)}/Stop` : null);
+    if (!resolvedPath) return;
+    const fullUrl = apiUrl(resolvedPath);
+    let sent = false;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        sent = navigator.sendBeacon(fullUrl, new Blob(['{}'], { type: 'application/json' }));
+      }
+    } catch (_) {}
+    if (!sent) {
+      try {
+        fetch(fullUrl, {
+          method: 'POST',
+          headers: buildAuthHeaders(),
+          body: '{}',
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_) {}
+    }
+  }
+
+  function beginPlaybackExit(reason, opts = {}) {
+    const keepalive = opts.keepalive !== false;
+    const forceMpvStop = Boolean(opts.forceMpvStop);
+    const activeOverlay = state.inPlaceSession;
+    const activeRt = state.activeRealtime;
+    const hasPending = Boolean(state.pendingSwitchAbort);
+
+    if (!activeOverlay && !activeRt && !hasPending && state.mediaTiming.isStopping) {
+      return;
+    }
+
+    state.playbackEpoch++;
+    state.mediaTiming.isStopping = true;
+    state.mediaTiming.trackSwitchDeadlineMs = 0;
+
+    if (state.pendingSwitchAbort) {
+      try {
+        state.pendingSwitchAbort.abort();
+      } catch (_) {}
+      state.pendingSwitchAbort = null;
+    }
+    if (state.bitmapSubSwitchTimer) {
+      window.clearTimeout(state.bitmapSubSwitchTimer);
+      state.bitmapSubSwitchTimer = null;
+    }
+    if (state.trackSwitchWatchdog) {
+      window.clearTimeout(state.trackSwitchWatchdog);
+      state.trackSwitchWatchdog = null;
+    }
+    stopHeartbeat();
+
+    const stopUrl = (activeRt && activeRt.stopUrl) || (activeOverlay && activeOverlay.stopUrl) || null;
+    const sessionId = (activeOverlay && activeOverlay.sessionId) || (activeRt && activeRt.sessionId) || null;
+
+    state.inPlaceSession = null;
+    state.activeRealtime = null;
+    state.overlayRecoveryAttempts = 0;
+
+    if (activeOverlay && activeOverlay.player) {
+      try {
+        activeOverlay.player.destroy();
+      } catch (_) {}
+    }
+
+    if (sessionId || stopUrl) {
+      if (keepalive) {
+        sendStopBeacon(stopUrl, sessionId);
+      } else if (sessionId) {
+        fetch(apiUrl(`AIUpscale/Sessions/${encodeURIComponent(sessionId)}`), {
+          method: 'DELETE',
+          headers: buildAuthHeaders(),
+        }).catch(() => {});
+      }
+    }
+
+    if (state.playbackState && sessionId && state.playbackState.ActiveRealtimeSession &&
+        state.playbackState.ActiveRealtimeSession.SessionId === sessionId) {
+      state.playbackState.IsAiUpscaleActive = false;
+      state.playbackState.ActiveRealtimeSession = null;
+      state.playbackState.UsesInPlacePlayer = false;
+    }
+
+    closeRealtimePopover();
+    updateOsdButtonState();
+
+    // 150ms failsafe: guarantee playback does not keep running in background when user closes.
+    if (state.exitFailsafeTimer) {
+      window.clearTimeout(state.exitFailsafeTimer);
+      state.exitFailsafeTimer = null;
+    }
+    if (reason !== 'new-video' && reason !== 'new-item-playbackinfo' && reason !== 'disable-button') {
+      state.exitFailsafeTimer = window.setTimeout(() => {
+        state.exitFailsafeTimer = null;
+        if (isVideoRouteActive()) return;
+        const v = getOriginalVideoElement();
+        if (v && !v.paused && document.pictureInPictureElement !== v) {
+          try {
+            v.pause();
+          } catch (_) {}
+        }
+        if (forceMpvStop && isNativeMpvClient()) {
+          try {
+            if (window.api && window.api.player && typeof window.api.player.stop === 'function') {
+              window.api.player.stop();
+            }
+          } catch (_) {}
+        }
+      }, 150);
+    }
+  }
+
   async function stopInPlaceSession(restoreVideo, keepalive = false) {
     const active = state.inPlaceSession;
-    if (!active) return;
+    if (!active) {
+      if (state.activeRealtime) {
+        beginPlaybackExit('disable-button', { keepalive });
+      }
+      return;
+    }
+    const stopUrl = active.stopUrl || (state.activeRealtime && state.activeRealtime.stopUrl) || null;
+    const sessionId = active.sessionId;
     state.inPlaceSession = null;
+    if (state.activeRealtime && state.activeRealtime.sessionId === sessionId) {
+      state.activeRealtime = null;
+    }
+    stopHeartbeat();
     if (state.bitmapSubSwitchTimer) {
       window.clearTimeout(state.bitmapSubSwitchTimer);
       state.bitmapSubSwitchTimer = null;
@@ -1923,7 +2451,7 @@
       } catch (_) {}
     }
 
-    // Legacy non-overlay fallback only (e.g. Safari native HLS without MSE):
+    // Legacy non-overlay fallback only:
     if (!active.isOverlay && restoreVideo && active.originalSrc) {
       const videoEl = active.videoEl && active.videoEl.isConnected
         ? active.videoEl
@@ -1952,16 +2480,20 @@
       }
     }
 
-    try {
-      await fetch(apiUrl(`AIUpscale/Sessions/${encodeURIComponent(active.sessionId)}`), {
-        method: 'DELETE',
-        headers: buildAuthHeaders(),
-        keepalive: Boolean(keepalive),
-      });
-    } catch (_) {}
+    if (keepalive && stopUrl) {
+      sendStopBeacon(stopUrl, sessionId);
+    } else {
+      try {
+        await fetch(apiUrl(`AIUpscale/Sessions/${encodeURIComponent(sessionId)}`), {
+          method: 'DELETE',
+          headers: buildAuthHeaders(),
+          keepalive: Boolean(keepalive),
+        });
+      } catch (_) {}
+    }
 
     if (state.playbackState && state.playbackState.ActiveRealtimeSession &&
-        state.playbackState.ActiveRealtimeSession.SessionId === active.sessionId) {
+        state.playbackState.ActiveRealtimeSession.SessionId === sessionId) {
       state.playbackState.IsAiUpscaleActive = false;
       state.playbackState.ActiveRealtimeSession = null;
       state.playbackState.UsesInPlacePlayer = false;
@@ -1984,6 +2516,17 @@
     const explicitSubIndex = extraOpts && extraOpts.subtitleStreamIndex !== undefined
       ? extraOpts.subtitleStreamIndex
       : undefined;
+    const isOverlayOnly = Boolean(extraOpts && extraOpts.overlayOnly);
+
+    const epoch = ++state.playbackEpoch;
+    state.mediaTiming.isStopping = false;
+    if (state.pendingSwitchAbort) {
+      try {
+        state.pendingSwitchAbort.abort();
+      } catch (_) {}
+    }
+    const switchAbort = new AbortController();
+    state.pendingSwitchAbort = switchAbort;
 
     const btn = document.querySelector('#aiupscale-osd-toggle');
     const applyBtn = document.querySelector('#aiu-rt-apply');
@@ -2012,8 +2555,12 @@
     };
     const bounds = resolveTargetBounds(resChoice);
     const freshPlayback = await fetchCurrentPlaybackState();
+    if (epoch !== state.playbackEpoch || state.mediaTiming.isStopping) {
+      return;
+    }
     const videoEl = getOriginalVideoElement();
-    const preferInPlace = canAttemptInPlaceWebSwap(videoEl);
+    const nativeMpv = isNativeMpvClient();
+    const preferInPlace = !nativeMpv && (isOverlayOnly || canAttemptInPlaceWebSwap(videoEl));
     const supportedCodecs = preferInPlace ? getBrowserSupportedVideoCodecs() : [];
     const inPlaceNow = Boolean(state.inPlaceSession);
     const activeNow = isRealtimeActiveNow();
@@ -2053,6 +2600,10 @@
         PositionTicks: positionTicks,
         PositionIsAbsolute: positionIsAbsolute,
         PreferInPlaceSwap: preferInPlace,
+        OverlayOnly: isOverlayOnly || preferInPlace,
+        DeferPlayCommand: !preferInPlace && nativeMpv,
+        PlaySessionId: state.mediaTiming.playSessionId || undefined,
+        ClientInstanceId: state.clientInstanceId,
         AudioPolicy: preferInPlace ? 'none' : 'copy',
         SupportedCodecs: supportedCodecs.length > 0 ? supportedCodecs : undefined,
         TargetWidth: bounds.width,
@@ -2070,14 +2621,26 @@
       const res = await apiJson('AIUpscale/Playback/Switch', {
         method: 'POST',
         body: JSON.stringify(payload),
+        signal: switchAbort.signal,
       });
+
+      if (epoch !== state.playbackEpoch || state.mediaTiming.isStopping || !isVideoRouteActive()) {
+        if (res && res.SessionId) {
+          sendStopBeacon(res.StopUrl, res.SessionId);
+        }
+        return;
+      }
+
+      if (res && res.Aborted) {
+        return;
+      }
 
       const outLabel = res && res.TargetWidth && res.TargetHeight
         ? `${res.TargetWidth}×${res.TargetHeight}`
         : `${bounds.height}p`;
 
       const liveOrigVideo = getOriginalVideoElement() || videoEl;
-      if (res && res.InPlaceSwapReady && res.PlaylistUrl && liveOrigVideo && liveOrigVideo.isConnected) {
+      if (preferInPlace && res && res.InPlaceSwapReady && res.PlaylistUrl && liveOrigVideo && liveOrigVideo.isConnected) {
         const totalDurationSeconds =
           (res.RunTimeTicks > 0 ? res.RunTimeTicks / 10000000 : 0) ||
           (Number.isFinite(liveOrigVideo.duration) && liveOrigVideo.duration > 0 ? liveOrigVideo.duration : 0);
@@ -2090,19 +2653,29 @@
           codecHint: res.Codec || codec || '',
           hasAudioHint: Boolean(res.HasAudio),
           isOverlay: true,
+          vodTimeline: Boolean(res.VodTimeline),
           onSeekApplied: (newStart) => {
             if (state.inPlaceSession && state.inPlaceSession.sessionId === res.SessionId) {
               state.inPlaceSession.startSeconds = newStart;
             }
             updateOsdButtonState();
           },
-          onSessionLost: (resumeSec) => {
-            if (state.overlayRecovering) return;
+          onSessionLost: (resumeSec, statusCode) => {
             const cur = state.inPlaceSession;
             if (!cur || cur.sessionId !== res.SessionId) return;
+            // On explicit 404/410 stop or inactive playback, tear down cleanly — NEVER escalate to SendPlayCommand.
+            if (statusCode === 410 || state.mediaTiming.isStopping || !isVideoRouteActive()) {
+              beginPlaybackExit('session-lost', { keepalive: false });
+              return;
+            }
             const curOrig = getOriginalVideoElement();
-            if (!curOrig || !curOrig.isConnected || !isMediaPlaybackActive()) return;
+            if (!curOrig || !curOrig.isConnected || curOrig.ended || curOrig.paused || state.overlayRecoveryAttempts >= 1) {
+              beginPlaybackExit('session-lost', { keepalive: false });
+              return;
+            }
+            if (state.overlayRecovering) return;
             state.overlayRecovering = true;
+            state.overlayRecoveryAttempts++;
             applyRealtimeOptions(
               cur.itemId,
               state.lastOptions.res,
@@ -2112,7 +2685,7 @@
               state.lastOptions.deinterlace,
               state.lastOptions.dedupMode,
               Math.floor(Math.max(0, resumeSec || 0) * 10000000),
-              { silent: true }
+              { silent: true, overlayOnly: true }
             ).finally(() => {
               state.overlayRecovering = false;
             });
@@ -2121,19 +2694,36 @@
 
         let prep = { supported: false, reason: 'Overlay MSE preparation failed.' };
         try {
-          prep = await msePlayer.prepare();
+          prep = await msePlayer.prepare(positionTicks / 10000000);
         } catch (prepErr) {
           prep = { supported: false, reason: prepErr.message };
         }
 
+        if (epoch !== state.playbackEpoch || state.mediaTiming.isStopping || !isVideoRouteActive()) {
+          msePlayer.destroy();
+          if (res && res.SessionId) {
+            sendStopBeacon(res.StopUrl, res.SessionId);
+          }
+          return;
+        }
+
         if (prep.supported) {
           await msePlayer.attachOverlay(liveOrigVideo);
+          if (epoch !== state.playbackEpoch || state.mediaTiming.isStopping || !isVideoRouteActive()) {
+            msePlayer.destroy();
+            sendStopBeacon(res.StopUrl, res.SessionId);
+            return;
+          }
+          state.overlayRecoveryAttempts = 0;
           state.inPlaceSession = {
             sessionId: res.SessionId,
             itemId,
             videoEl: liveOrigVideo,
             isOverlay: true,
             originalSrc: null,
+            stopUrl: res.StopUrl || null,
+            heartbeatUrl: res.HeartbeatUrl || null,
+            vodTimeline: Boolean(res.VodTimeline),
             startSeconds: msePlayer.startSeconds,
             totalDurationSeconds,
             modelId: res.ModelId,
@@ -2145,6 +2735,15 @@
             bitmapSubtitleIndices: Array.isArray(res.BitmapSubtitleIndices) ? res.BitmapSubtitleIndices : [],
             player: msePlayer,
           };
+          state.activeRealtime = {
+            sessionId: res.SessionId,
+            itemId,
+            mode: 'overlay',
+            stopUrl: res.StopUrl || null,
+            heartbeatUrl: res.HeartbeatUrl || null,
+            vodTimeline: Boolean(res.VodTimeline),
+          };
+          startHeartbeat();
           closeRealtimePopover();
           if (!silent) {
             showToast(
@@ -2156,8 +2755,8 @@
           return;
         }
 
-        // If a non-H.264 codec failed MSE on Web, retry once in-place with H.264 overlay
-        // rather than falling back to SendPlayCommand (which would start a new stream).
+        // Zero-hijack Web invariant: retry once in-place with H.264 NVENC overlay,
+        // NEVER replace origVideo.src and NEVER fall back to SendPlayCommand on Web.
         msePlayer.destroy();
         const usedCodec = String(res.Codec || codec || '').toLowerCase();
         const alreadyRetriedH264 = Boolean(extraOpts && extraOpts.retriedH264);
@@ -2174,39 +2773,78 @@
             deinterlace,
             dedupMode,
             positionTicks,
-            { ...(extraOpts || {}), retriedH264: true }
+            { ...(extraOpts || {}), retriedH264: true, overlayOnly: true }
           );
         }
 
-        // Only fall back to session switch when the browser has no supported MSE video codecs at all.
-        if (supportedCodecs.length === 0) {
-          const fbRes = await apiJson('AIUpscale/Playback/FallbackSwitch', {
-            method: 'POST',
-            body: JSON.stringify({
-              DeviceId: deviceId || undefined,
-              ItemId: itemId,
-              SessionId: res.SessionId,
-            }),
-          });
-
-          if (fbRes && fbRes.SwitchedViaSession) {
-            closeRealtimePopover();
-            const atSuffix = res.PositionTicks > 0 ? ` (from ${formatTicksClock(res.PositionTicks)})` : '';
-            showToast(
-              `AI Upscale active (session switch fallback): ${res.ModelId || 'auto'} → ${outLabel}${atSuffix}`,
-              5500
-            );
-            setTimeout(() => fetchCurrentPlaybackState(), 1500);
-            return;
-          }
-        }
         try {
           await apiJson(`AIUpscale/Sessions/${encodeURIComponent(res.SessionId)}`, { method: 'DELETE' });
         } catch (_) {}
         throw new Error(prep.reason || 'Browser MSE could not play the AI overlay stream.');
       }
 
+      if (preferInPlace) {
+        // Web requested an overlay-only switch; never hijack origVideo.src or trigger a session switch.
+        if (res && res.SessionId) {
+          sendStopBeacon(res.StopUrl, res.SessionId);
+        }
+        throw new Error('Seamless overlay stream was unavailable for this video.');
+      }
+
+      // JMP / native mpv two-phase deferred commit so closing during GPU warmup never restarts playback.
+      if (!preferInPlace && nativeMpv && res && res.SessionId && !res.SwitchedViaSession) {
+        if (epoch !== state.playbackEpoch || state.mediaTiming.isStopping || !isVideoRouteActive()) {
+          sendStopBeacon(res.StopUrl, res.SessionId);
+          return;
+        }
+        try {
+          if (window.api && window.api.player && typeof window.api.player.pause === 'function') {
+            window.api.player.pause();
+          }
+        } catch (_) {}
+        const commitRes = await apiJson('AIUpscale/Playback/CommitSwitch', {
+          method: 'POST',
+          body: JSON.stringify({
+            DeviceId: deviceId || undefined,
+            ItemId: itemId,
+            SessionId: res.SessionId,
+            PositionTicks: res.PositionTicks || positionTicks,
+          }),
+          signal: switchAbort.signal,
+        });
+        if (commitRes && commitRes.SwitchedViaSession) {
+          state.activeRealtime = {
+            sessionId: res.SessionId,
+            itemId,
+            mode: 'jmp',
+            stopUrl: commitRes.StopUrl || res.StopUrl || null,
+            heartbeatUrl: commitRes.HeartbeatUrl || res.HeartbeatUrl || null,
+            vodTimeline: Boolean(commitRes.VodTimeline || res.VodTimeline),
+          };
+          startHeartbeat();
+          closeRealtimePopover();
+          const atSuffix = res.PositionTicks > 0 ? ` (from ${formatTicksClock(res.PositionTicks)})` : '';
+          showToast(
+            `AI Upscale active on ${commitRes.Client || res.Client || 'Jellyfin Media Player'}: ${res.ModelId || 'auto'} → ${outLabel}${atSuffix}`,
+            5000
+          );
+          setTimeout(() => fetchCurrentPlaybackState(), 1500);
+          return;
+        }
+        sendStopBeacon(res.StopUrl, res.SessionId);
+        throw new Error('Could not commit AI Upscale session on Jellyfin Media Player.');
+      }
+
       if (res && res.SwitchedViaSession) {
+        state.activeRealtime = {
+          sessionId: res.SessionId,
+          itemId,
+          mode: 'jmp',
+          stopUrl: res.StopUrl || null,
+          heartbeatUrl: res.HeartbeatUrl || null,
+          vodTimeline: Boolean(res.VodTimeline),
+        };
+        startHeartbeat();
         closeRealtimePopover();
         const atSuffix = res.PositionTicks > 0 ? ` (from ${formatTicksClock(res.PositionTicks)})` : '';
         showToast(
@@ -2214,35 +2852,11 @@
           5000
         );
         setTimeout(() => fetchCurrentPlaybackState(), 1500);
-      } else if (res && res.PlaylistUrl) {
-        // Native HLS fallback (e.g. Safari without MSE) when server session could not receive PlayNow.
-        if (!liveOrigVideo) {
-          throw new Error('Could not send Play command to active player session.');
-        }
-        const originalSrc = liveOrigVideo.currentSrc || liveOrigVideo.src;
-        liveOrigVideo.src = apiUrl(res.PlaylistUrl);
-        liveOrigVideo.play().catch(() => {});
-        state.inPlaceSession = {
-          sessionId: res.SessionId,
-          itemId,
-          videoEl: liveOrigVideo,
-          isOverlay: false,
-          originalSrc,
-          startSeconds: (res.PositionTicks || 0) / 10000000,
-          totalDurationSeconds: res.RunTimeTicks > 0 ? res.RunTimeTicks / 10000000 : 0,
-          modelId: res.ModelId,
-          codec: res.Codec,
-          precision: res.Precision,
-          outputWidth: res.TargetWidth,
-          outputHeight: res.TargetHeight,
-          burnedSubtitleStreamIndex: res.BurnedSubtitleStreamIndex ?? null,
-          bitmapSubtitleIndices: Array.isArray(res.BitmapSubtitleIndices) ? res.BitmapSubtitleIndices : [],
-          player: null,
-        };
-        closeRealtimePopover();
-        showToast(`AI Upscale active: ${res.ModelId} → ${outLabel}`, 5000);
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
       if (recBox && recBox.isConnected) {
         recBox.classList.remove('is-active');
         recBox.textContent = `Error: ${err.message}`;
@@ -2255,6 +2869,9 @@
         showToast(`Real-time AI Upscale failed: ${err.message}`, 7000);
       }
     } finally {
+      if (state.pendingSwitchAbort === switchAbort) {
+        state.pendingSwitchAbort = null;
+      }
       if (btn) btn.classList.remove('aiu-busy');
       updateOsdButtonState();
     }
@@ -2268,6 +2885,8 @@
       if (state.inPlaceSession) {
         await stopInPlaceSession(true);
       } else {
+        stopHeartbeat();
+        state.activeRealtime = null;
         const serverTicks = state.playbackState ? state.playbackState.PositionTicks : 0;
         const positionTicks = getLivePositionTicks(serverTicks, true, false);
         await apiJson('AIUpscale/Playback/Restore', {
@@ -2281,6 +2900,7 @@
         });
         setTimeout(() => fetchCurrentPlaybackState(), 1200);
       }
+      state.overlayRecoveryAttempts = 0;
       closeRealtimePopover();
       showToast('AI Upscale disabled — restored original stream.', 4000);
     } catch (err) {
@@ -2495,7 +3115,13 @@
         const timelineSlider = pop.querySelector('#aiu-rt-timeline-slider');
         const timelineClock = pop.querySelector('#aiu-rt-timeline-clock');
         const timelineJump = pop.querySelector('#aiu-rt-timeline-jump');
-        if (!state.inPlaceSession && totalTicks > 0 && timelineBox && timelineSlider && timelineClock && timelineJump) {
+        const isVodTimelineActive = Boolean(
+          (state.activeRealtime && state.activeRealtime.vodTimeline) ||
+          (playback && playback.ActiveRealtimeSession && playback.ActiveRealtimeSession.VodTimeline) ||
+          (rt && rt.VodTimeline) ||
+          (rt && rt.vodTimeline)
+        );
+        if (!state.inPlaceSession && !isVodTimelineActive && totalTicks > 0 && timelineBox && timelineSlider && timelineClock && timelineJump) {
           const totalSec = Math.max(1, Math.floor(totalTicks / 10000000));
           const curSec = Math.min(totalSec, Math.max(0, Math.floor(absTicks / 10000000)));
           timelineSlider.max = String(totalSec);
@@ -2889,15 +3515,25 @@
     if (typeof el.closest === 'function' && el.closest('.hide')) return false;
     if (el.hidden) return false;
     const style = window.getComputedStyle ? window.getComputedStyle(el) : el.style;
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+    if (typeof el.getBoundingClientRect === 'function') {
+      const rect = el.getBoundingClientRect();
+      if (rect && rect.width <= 0 && rect.height <= 0) return false;
+    }
     return true;
   }
 
-  function isJellyfinPlayerViewActive() {
-    if (document.fullscreenElement || document.webkitFullscreenElement) return true;
-
+  function isVideoRouteActive() {
     const hash = window.location.hash || '';
-    if (/^#?!\/(?:video|nowplaying)(?:[/?#]|$)/i.test(hash)) return true;
+    const pathname = window.location.pathname || '';
+    if (/^[#]?[!]?\/(?:video|nowplaying)(?:[/?#]|$)/i.test(hash)) return true;
+    if (/\/(?:video|nowplaying)(?:[/?#]|$)/i.test(pathname)) return true;
+    return false;
+  }
+
+  function isJellyfinPlayerViewActive() {
+    const onVideoRoute = isVideoRouteActive();
+    if (onVideoRoute) return true;
 
     const playbackSelectors = [
       '#videoOsdPage',
@@ -2916,7 +3552,7 @@
     for (const v of videos) {
       if (v.classList && (v.classList.contains('aiu-overlay-video') || v.classList.contains('backdropVideo'))) continue;
       if (typeof v.closest === 'function' && v.closest('.backdropContainer')) continue;
-      if (isElementVisible(v) && (v.currentSrc || v.src || v.readyState > 0)) {
+      if (isElementVisible(v) && !v.ended && (v.currentSrc || v.src || v.readyState > 0)) {
         return true;
       }
     }
@@ -2925,7 +3561,7 @@
   }
 
   function isMediaPlaybackActive() {
-    return Boolean(state.inPlaceSession) || isJellyfinPlayerViewActive();
+    return isJellyfinPlayerViewActive();
   }
 
   function removeQueueWidgets() {
@@ -3133,36 +3769,43 @@
   function scanDom() {
     if (state.inPlaceSession) {
       const active = state.inPlaceSession;
-      if (active.videoEl && !active.videoEl.isConnected) {
+      if (!isVideoRouteActive() && !isJellyfinPlayerViewActive()) {
+        beginPlaybackExit('route-left', { keepalive: true });
+      } else if (active.videoEl && !active.videoEl.isConnected) {
         const replacementVideo = getOriginalVideoElement();
         if (active.isOverlay && active.player && replacementVideo && isJellyfinPlayerViewActive()) {
           // Jellyfin recreated the <video> node (e.g. during an audio track switch): rebind seamlessly!
           active.videoMissingSince = 0;
           active.videoEl = replacementVideo;
           active.player.rebindOriginalVideo(replacementVideo);
-        } else if (active.isOverlay && isJellyfinPlayerViewActive()) {
-          // During language switches Jellyfin briefly detaches <video> while awaiting PlaybackInfo;
-          // wait up to 5s for the replacement <video> before tearing down the overlay session.
+        } else if (
+          active.isOverlay &&
+          isVideoRouteActive() &&
+          Date.now() < (state.mediaTiming.trackSwitchDeadlineMs || 0)
+        ) {
+          // Only wait briefly during an explicit in-progress PlaybackInfo track switch.
           const now = Date.now();
           if (!active.videoMissingSince) {
             active.videoMissingSince = now;
           }
-          if (now - active.videoMissingSince > 5000) {
-            stopInPlaceSession(false);
+          if (now - active.videoMissingSince > 2500) {
+            beginPlaybackExit('video-detached-timeout', { keepalive: true });
           } else {
             scheduleScanDom();
           }
         } else {
-          stopInPlaceSession(false);
+          beginPlaybackExit('video-detached', { keepalive: true });
         }
       } else {
         if (active.videoMissingSince) {
           active.videoMissingSince = 0;
         }
         if (active.isOverlay && !isJellyfinPlayerViewActive()) {
-          stopInPlaceSession(false);
+          beginPlaybackExit('player-hidden', { keepalive: true });
         }
       }
+    } else if (state.activeRealtime && !isVideoRouteActive() && !isJellyfinPlayerViewActive()) {
+      beginPlaybackExit('route-left', { keepalive: true });
     }
     injectOsdToggleButton();
     syncQueueWidgetVisibility();
@@ -3202,17 +3845,52 @@
     }
   });
 
-  window.addEventListener('hashchange', syncQueueWidgetVisibility);
-  window.addEventListener('popstate', syncQueueWidgetVisibility);
+  function handleRouteChange() {
+    if ((state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort) && !isVideoRouteActive() && !isJellyfinPlayerViewActive()) {
+      beginPlaybackExit('route-change', { keepalive: true, forceMpvStop: true });
+    }
+    syncQueueWidgetVisibility();
+  }
+
+  function handleViewExitEvent(ev) {
+    const target = ev && ev.target;
+    if (!target) return;
+    const isOsdView = target.id === 'videoOsdPage' || (typeof target.closest === 'function' && Boolean(target.closest('#videoOsdPage')));
+    if (isOsdView && (state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort)) {
+      beginPlaybackExit(`view-${ev.type}`, { keepalive: true, forceMpvStop: true });
+    }
+  }
+
+  document.addEventListener('viewbeforehide', handleViewExitEvent, true);
+  document.addEventListener('viewhide', handleViewExitEvent, true);
+  document.addEventListener('viewdestroy', handleViewExitEvent, true);
+
+  window.addEventListener('hashchange', handleRouteChange);
+  window.addEventListener('popstate', handleRouteChange);
   document.addEventListener('fullscreenchange', syncQueueWidgetVisibility);
   document.addEventListener('webkitfullscreenchange', syncQueueWidgetVisibility);
 
-  const observer = new MutationObserver(() => scheduleScanDom());
+  const observer = new MutationObserver(() => {
+    // Synchronous detach fast-path: kill overlay immediately if <video> vanished outside a track switch.
+    const active = state.inPlaceSession;
+    if (active && active.videoEl && !active.videoEl.isConnected) {
+      const inSwitch = Date.now() < (state.mediaTiming.trackSwitchDeadlineMs || 0) && isVideoRouteActive();
+      if (!inSwitch && !getOriginalVideoElement()) {
+        beginPlaybackExit('mutation-detach', { keepalive: true, forceMpvStop: true });
+      }
+    }
+    scheduleScanDom();
+  });
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
+  window.addEventListener('pagehide', () => {
+    if (state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort) {
+      beginPlaybackExit('pagehide', { keepalive: true, forceMpvStop: true });
+    }
+  });
   window.addEventListener('beforeunload', () => {
-    if (state.inPlaceSession) {
-      stopInPlaceSession(false, true);
+    if (state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort) {
+      beginPlaybackExit('beforeunload', { keepalive: true, forceMpvStop: true });
     }
   });
 

@@ -233,7 +233,7 @@ def test_hls_encoder_command_supports_selected_audio_track_and_bitmap_subtitle_b
     reason="ffmpeg/ffprobe required for mid-video HLS seek test",
 )
 def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path) -> None:
-    """Starting an HLS session at 3.5s on a red(0-3s)->blue(3-6s) clip must emit blue frames."""
+    """Starting a VOD HLS session at 3.5s quantizes to seg 3 (3.0s) and supports seek & probe."""
     src = tmp_path / "red_then_blue.mkv"
     subprocess.run(
         [
@@ -273,39 +273,22 @@ def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path
         check=True,
     )
 
-    mgr = RealtimeSessionManager(
+    settings = WorkerSettings(
+        api_key="vod-hls-test-secret-key-0123456789",
+        data_dir=tmp_path / "data",
         cache_dir=tmp_path / "cache",
-        registry=ModelRegistry(tmp_path / "data"),
-        engine_cache=EngineCache(tmp_path / "data"),
+        allowed_media_roots=[tmp_path],
         runtime_tier="cpu-dev",
     )
-    try:
-        info = mgr.start_session(
-            RealtimeSessionRequest(
-                source_path=str(src),
-                model_id="lanczos_2x",
-                backend="lanczos",
-                target_height=240,
-                target_width=426,
-                start_seconds=3.5,
-                codec="libx264",
-                segment_seconds=1.0,
-                lookahead_segments=1,
-            )
-        )
-        assert info.start_seconds == 3.5
-        playlist = mgr.resolve_session_file(info.session_id, "index.m3u8")
-        assert playlist is not None
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"X-API-Key": "vod-hls-test-secret-key-0123456789"}
 
-        # Wait briefly for this 2.5s clip to emit #EXT-X-ENDLIST so ffprobe/ffmpeg
-        # does not treat it as an open live HLS stream and race with Windows file renames.
-        end_deadline = time.monotonic() + 10.0
-        while time.monotonic() < end_deadline:
-            if "#EXT-X-ENDLIST" in playlist.read_text(encoding="utf-8"):
-                break
-            time.sleep(0.05)
-
-        # Decode first RGB frame from the generated HLS playlist and verify it is blue (not red!)
+    def _decode_first_rgb(
+        init_bytes: bytes, seg_bytes: bytes, width: int, height: int
+    ) -> tuple[int, int, int]:
+        mux_path = tmp_path / f"probe_{time.monotonic_ns()}.mp4"
+        mux_path.write_bytes(init_bytes + seg_bytes)
         probe = subprocess.run(
             [
                 "ffmpeg",
@@ -313,7 +296,7 @@ def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path
                 "-loglevel",
                 "error",
                 "-i",
-                str(playlist),
+                str(mux_path),
                 "-frames:v",
                 "1",
                 "-f",
@@ -326,13 +309,178 @@ def test_realtime_hls_starting_halfway_outputs_second_half_frames(tmp_path: Path
             timeout=15,
             check=True,
         )
-        assert len(probe.stdout) >= info.output_width * info.output_height * 3
-        mid_y, mid_x = info.output_height // 2, info.output_width // 2
-        center_offset = (mid_y * info.output_width + mid_x) * 3
-        r, g, b = probe.stdout[center_offset : center_offset + 3]
-        assert b > 180 and r < 60, f"Expected blue frame from 3.5s seek, got RGB=({r},{g},{b})"
+        assert len(probe.stdout) >= width * height * 3
+        mid_y, mid_x = height // 2, width // 2
+        center_offset = (mid_y * width + mid_x) * 3
+        return (
+            probe.stdout[center_offset],
+            probe.stdout[center_offset + 1],
+            probe.stdout[center_offset + 2],
+        )
+
+    try:
+        create_resp = client.post(
+            "/sessions",
+            headers=headers,
+            json={
+                "source_path": str(src),
+                "model_id": "lanczos_2x",
+                "backend": "lanczos",
+                "target_height": 240,
+                "target_width": 426,
+                "start_seconds": 3.5,
+                "codec": "libx264",
+                "segment_seconds": 1.0,
+                "lookahead_segments": 1,
+            },
+        )
+        assert create_resp.status_code == 201
+        info = create_resp.json()
+        sid = info["session_id"]
+        assert info["vod_timeline"] is True
+        assert info["start_seconds"] == 3.0
+        assert info["total_segments"] >= 6
+
+        # Static virtual-VOD playlist lists the full timeline immediately
+        m3u8 = client.get(f"/sessions/{sid}/index.m3u8", headers=headers)
+        assert m3u8.status_code == 200
+        assert "#EXT-X-PLAYLIST-TYPE:VOD" in m3u8.text
+        assert "#EXT-X-ENDLIST" in m3u8.text
+
+        init_bytes_1 = client.get(f"/sessions/{sid}/init.mp4", headers=headers).content
+        assert len(init_bytes_1) > 0
+
+        # One-shot mpv probe on seg_00000.m4s must succeed with zeroed dts_time=0.0
+        seg0_probe = client.get(f"/sessions/{sid}/seg_00000.m4s", headers=headers)
+        assert seg0_probe.status_code == 200
+        probe_mp4 = tmp_path / "mpv_probe.mp4"
+        probe_mp4.write_bytes(init_bytes_1 + seg0_probe.content)
+        ffp = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=dts_time",
+                "-read_intervals",
+                "%+#1",
+                "-of",
+                "csv=p=0",
+                str(probe_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        dts_val = float(ffp.stdout.strip().splitlines()[0].rstrip(","))
+        assert abs(dts_val) < 0.05, (
+            f"Expected zeroed tfdt dts_time~0.0 on seg_00000 probe, got {dts_val}"
+        )
+
+        # Requested start segment 3 must emit blue frames (from 3-6s)
+        seg3 = client.get(f"/sessions/{sid}/seg_00003.m4s", headers=headers)
+        assert seg3.status_code == 200
+        r, g, b = _decode_first_rgb(
+            init_bytes_1, seg3.content, info["output_width"], info["output_height"]
+        )
+        assert b > 180 and r < 60, f"Expected blue frame at seg_00003 (3.0s), got RGB=({r},{g},{b})"
+
+        # Backward seek to seg_00000.m4s after start segment served must emit red with same init.mp4
+        seg0_seek = client.get(f"/sessions/{sid}/seg_00000.m4s", headers=headers)
+        assert seg0_seek.status_code == 200
+        init_bytes_2 = client.get(f"/sessions/{sid}/init.mp4", headers=headers).content
+        assert init_bytes_2 == init_bytes_1
+        r0, g0, b0 = _decode_first_rgb(
+            init_bytes_2, seg0_seek.content, info["output_width"], info["output_height"]
+        )
+        assert r0 > 180 and b0 < 60, (
+            f"Expected red frame after backward seek to seg_00000, got RGB=({r0},{g0},{b0})"
+        )
     finally:
-        mgr.shutdown()
+        app.state.session_manager.shutdown()
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for fast teardown and heartbeat TTL test",
+)
+def test_realtime_fast_delete_teardown_and_dual_ttl_heartbeat(tmp_path: Path) -> None:
+    src = tmp_path / "long_clip.mkv"
+    _generate_hls_sample(src, duration=4, fps=24)
+
+    settings = WorkerSettings(
+        api_key="teardown-hb-secret-key-0123456789",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[tmp_path],
+        runtime_tier="cpu-dev",
+        realtime_idle_timeout_seconds=5.0,
+        realtime_paused_timeout_seconds=120.0,
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"X-API-Key": "teardown-hb-secret-key-0123456789"}
+
+    try:
+        create_resp = client.post(
+            "/sessions",
+            headers=headers,
+            json={
+                "source_path": str(src),
+                "model_id": "lanczos_2x",
+                "backend": "lanczos",
+                "target_height": 360,
+                "target_width": 640,
+                "codec": "libx264",
+                "segment_seconds": 1.0,
+                "lookahead_segments": 1,
+            },
+        )
+        assert create_resp.status_code == 201
+        sid = create_resp.json()["session_id"]
+
+        # Paused heartbeat extends TTL beyond idle_timeout (5s) up to paused_timeout (120s)
+        hb_paused = client.post(
+            f"/sessions/{sid}/heartbeat",
+            headers=headers,
+            json={"paused": True},
+        )
+        assert hb_paused.status_code == 200
+        assert hb_paused.json()["paused"] is True
+
+        mgr = app.state.session_manager
+        base_now = time.monotonic()
+        assert mgr.reap_idle_sessions(now_monotonic=base_now + 10.0) == []
+        assert mgr.reap_idle_sessions(now_monotonic=base_now + 125.0) == [sid]
+
+        # Fast teardown via DELETE must complete in < 1.5s and clean directory
+        create_resp2 = client.post(
+            "/sessions",
+            headers=headers,
+            json={
+                "source_path": str(src),
+                "model_id": "lanczos_2x",
+                "backend": "lanczos",
+                "target_height": 360,
+                "target_width": 640,
+                "codec": "libx264",
+                "segment_seconds": 1.0,
+                "lookahead_segments": 1,
+            },
+        )
+        assert create_resp2.status_code == 201
+        sid2 = create_resp2.json()["session_id"]
+        t0 = time.monotonic()
+        del_resp = client.delete(f"/sessions/{sid2}", headers=headers)
+        elapsed = time.monotonic() - t0
+        assert del_resp.status_code == 200
+        assert elapsed < 1.5, f"Expected DELETE teardown < 1.5s, took {elapsed:.3f}s"
+        assert not (tmp_path / "cache" / "realtime" / sid2).exists()
+    finally:
+        app.state.session_manager.shutdown()
 
 
 def test_realtime_api_rejects_disallowed_media_root_and_invalid_codec_preset(

@@ -249,7 +249,9 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
                 TargetHeight = pending?.TargetHeight ?? config.DefaultTargetHeight,
                 ModelId = pending?.ModelId,
                 Codec = pending?.Codec,
-                Precision = pending?.Precision
+                Precision = pending?.Precision,
+                RunTimeTicks = item.RunTimeTicks ?? 0,
+                Mode = RealtimeSessionMode.LiveStream
             },
             cancellationToken).ConfigureAwait(false);
 

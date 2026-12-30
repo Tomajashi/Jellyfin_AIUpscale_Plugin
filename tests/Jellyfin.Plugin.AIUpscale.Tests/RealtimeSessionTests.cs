@@ -667,5 +667,132 @@ public class RealtimeSessionTests
         Assert.Equal(
             TimeSpan.FromSeconds(135).Ticks,
             recFromZero.ComputeAbsolutePositionTicks(TimeSpan.FromSeconds(135).Ticks));
+
+        // Case 3: Virtual-VOD session always has ServerOnlyOffsetTicks == 0 and reports absolute position directly
+        var recVod = new RealtimeSessionRecord
+        {
+            SessionId = "rt-vod-1",
+            StartSeconds = 600.0,
+            UsesVodTimeline = true,
+            RunTimeTicks = TimeSpan.FromMinutes(24).Ticks,
+            StreamToken = "tok"
+        };
+        Assert.Equal(0L, recVod.ServerOnlyOffsetTicks);
+        Assert.Equal(
+            TimeSpan.FromSeconds(615).Ticks,
+            recVod.ComputeAbsolutePositionTicks(TimeSpan.FromSeconds(615).Ticks));
+        Assert.DoesNotContain("StartTimeTicks=", recVod.GetTranscodingUrl("ps-1", "dev-1"), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("PlaySessionId=ps-1", recVod.GetTranscodingUrl("ps-1", "dev-1"), StringComparison.Ordinal);
+        Assert.Contains("DeviceId=dev-1", recVod.GetTranscodingUrl("ps-1", "dev-1"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PlaySessionCorrelation_DeviceIsolation_TrackSwitchSurvival_AndOrphanReaping()
+    {
+        var worker = new StubRealtimeWorker();
+        var config = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 4 };
+        var mgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid userId = Guid.NewGuid();
+        Guid itemId = Guid.NewGuid();
+        var source = new SourceVideoMetrics { Width = 1280, Height = 720, Fps = 24.0 };
+
+        // Start session for Device A with superseded pre-switch PlaySessionId
+        RealtimeSessionRecord recA = await mgr.StartSessionAsync(
+            itemId,
+            "/media/show/ep1.mkv",
+            userId,
+            new ContentMetadataSnapshot(),
+            source,
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                ModelId = "lanczos_2x",
+                DeviceId = "dev-a",
+                Mode = RealtimeSessionMode.SessionSwitch,
+                SupersededPlaySessionId = "ps-old"
+            });
+
+        // Start independent session for Device B on same item
+        RealtimeSessionRecord recB = await mgr.StartSessionAsync(
+            itemId,
+            "/media/show/ep1.mkv",
+            userId,
+            new ContentMetadataSnapshot(),
+            source,
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                ModelId = "lanczos_2x",
+                DeviceId = "dev-b",
+                Mode = RealtimeSessionMode.WebOverlay,
+                UsesInPlacePlayer = true
+            });
+
+        // Device B is isolated from Device A lookup
+        Assert.Equal(recA.SessionId, mgr.GetActiveSessionForItem(itemId, userId, "dev-a")?.SessionId);
+        Assert.Equal(recB.SessionId, mgr.GetActiveSessionForItem(itemId, userId, "dev-b")?.SessionId);
+
+        // Superseded PlaySessionId stop is ignored exactly once; new PlaySessionId binds and stops immediately
+        int ignored = await mgr.HandlePlaybackStoppedAsync(itemId, userId, "dev-a", "ps-old", playedToCompletion: false);
+        Assert.Equal(0, ignored);
+        Assert.NotNull(mgr.GetSession(recA.SessionId));
+
+        await mgr.OnPlaybackStartedAsync(userId, "dev-a", itemId, "ps-new");
+        Assert.Equal("ps-new", mgr.GetSession(recA.SessionId)?.BoundPlaySessionId);
+        int stoppedA = await mgr.HandlePlaybackStoppedAsync(itemId, userId, "dev-a", "ps-new", playedToCompletion: false);
+        Assert.Equal(1, stoppedA);
+        Assert.Null(mgr.GetSession(recA.SessionId));
+        Assert.NotNull(mgr.GetSession(recB.SessionId));
+
+        // WebOverlay survives stop ONLY during explicit MarkTrackSwitchPending window and confirms via OnPlaybackStarted
+        mgr.MarkTrackSwitchPending(userId, "dev-b", itemId, TimeSpan.FromSeconds(5));
+        int keptB = await mgr.HandlePlaybackStoppedAsync(itemId, userId, "dev-b", "ps-b1", playedToCompletion: false);
+        Assert.Equal(0, keptB);
+        await mgr.OnPlaybackStartedAsync(userId, "dev-b", itemId, "ps-b2");
+        Assert.Equal(RealtimeSessionState.Active, mgr.GetSession(recB.SessionId)?.State);
+        // Without pending window, WebOverlay stops immediately (no LastAccessUtc veto!)
+        recB.LastAccessUtc = DateTime.UtcNow;
+        int stoppedB = await mgr.HandlePlaybackStoppedAsync(itemId, userId, "dev-b", "ps-b2", playedToCompletion: false);
+        Assert.Equal(1, stoppedB);
+        Assert.Null(mgr.GetSession(recB.SessionId));
+
+        // CancelProvisioning increments owner slot generation and cancels linked token
+        OwnerSlot slot = mgr.GetOrCreateOwnerSlot(new PlaybackOwnerKey(userId, "dev-c", itemId));
+        long genBefore = slot.CurrentGeneration;
+        using CancellationTokenSource provCts = slot.BeginProvisioningCts(CancellationToken.None);
+        mgr.CancelProvisioning(userId, "dev-c", itemId);
+        Assert.True(provCts.IsCancellationRequested);
+        Assert.True(slot.CurrentGeneration > genBefore);
+        slot.EndProvisioningCts(provCts);
+
+        // ResolveDefaultAudioStreamIndex prefers IsDefault audio, falling back to first audio stream
+        List<MediaStream> streams =
+        [
+            new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" },
+            new() { Index = 1, Type = MediaStreamType.Audio, Codec = "aac", IsDefault = false },
+            new() { Index = 2, Type = MediaStreamType.Audio, Codec = "aac", IsDefault = true }
+        ];
+        Assert.Equal(2, RealtimeSessionManager.ResolveDefaultAudioStreamIndex(streams, requestedAudioIndex: null));
+        Assert.Equal(1, RealtimeSessionManager.ResolveDefaultAudioStreamIndex(streams, requestedAudioIndex: 1));
+
+        // ReapOrphanedSessionsAsync reaps sessions whose attach deadline expired or heartbeat went stale
+        RealtimeSessionRecord orphan = await mgr.StartSessionAsync(
+            itemId,
+            "/media/show/ep2.mkv",
+            userId,
+            new ContentMetadataSnapshot(),
+            source,
+            new StartRealtimeUpscaleRequest { ItemId = itemId, ModelId = "lanczos_2x", DeviceId = "dev-orphan" });
+        orphan.State = RealtimeSessionState.AwaitingSwitchAttach;
+        orphan.AttachDeadlineUtc = DateTime.UtcNow.AddSeconds(-10);
+        int reaped = await mgr.ReapOrphanedSessionsAsync([]);
+        Assert.Equal(1, reaped);
+        Assert.Null(mgr.GetSession(orphan.SessionId));
     }
 }

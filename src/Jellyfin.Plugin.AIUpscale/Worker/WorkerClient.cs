@@ -220,7 +220,9 @@ public sealed class WorkerClient : IWorkerClient
             GpuIndex = hasGpuOverride ? node.GpuIndex : request.GpuIndex,
             AllowCpuFallback = hasCpuOverride ? node.AllowCpuEncodeFallback!.Value : request.AllowCpuFallback,
             Deinterlace = request.Deinterlace,
-            DedupMode = request.DedupMode
+            DedupMode = request.DedupMode,
+            DurationSeconds = request.DurationSeconds,
+            LookaheadSegments = request.LookaheadSegments
         };
     }
 
@@ -1168,6 +1170,29 @@ public sealed class WorkerClient : IWorkerClient
     }
 
     /// <inheritdoc />
+    public async Task<bool> HeartbeatRealtimeSessionAsync(
+        string sessionId,
+        bool isPaused,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerNodeConfig? targetNode = ResolveSessionNode(sessionId);
+        using HttpClient client = CreateClient(TimeSpan.FromSeconds(5));
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Post,
+            $"sessions/{Uri.EscapeDataString(sessionId)}/heartbeat",
+            new { paused = isPaused },
+            targetNode: targetNode);
+        using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <inheritdoc />
     public async Task<bool> StopRealtimeSessionAsync(
         string sessionId,
         CancellationToken cancellationToken = default)
@@ -1225,7 +1250,7 @@ public sealed class WorkerClient : IWorkerClient
         CancellationToken cancellationToken = default)
     {
         WorkerNodeConfig? targetNode = ResolveSessionNode(sessionId);
-        HttpClient client = CreateClient(TimeSpan.FromSeconds(30));
+        HttpClient client = CreateClient(TimeSpan.FromSeconds(35));
         HttpResponseMessage? res = null;
         try
         {

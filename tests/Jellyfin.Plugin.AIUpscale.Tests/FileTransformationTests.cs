@@ -512,4 +512,135 @@ public class FileTransformationTests
         Assert.Equal(3, worker.Started.Count);
         Assert.Equal(1, worker.Started[2].BurnSubtitleIndex); // 0=ass(idx3), 1=pgssub(idx4)
     }
+
+    [Fact]
+    public async Task WebClientInjectionMiddleware_HandlesControlPlaneStopsAndPlaybackInfoCorrelation()
+    {
+        var worker = new MinimalRealtimeWorker();
+        var config = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 4 };
+        var sessionMgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid itemId = Guid.NewGuid();
+        Guid userId = Guid.NewGuid();
+        var movie = new TrackTestMovie
+        {
+            Id = itemId,
+            Name = "Control Plane Test",
+            Path = "/media/movies/cp.mkv",
+            RunTimeTicks = TimeSpan.FromMinutes(20).Ticks
+        };
+
+        ILibraryManager libMgr = MiddlewareProxyStub.Create<ILibraryManager>((m, args) =>
+            m.Name == nameof(ILibraryManager.GetItemById) && args?.Length == 1 && args[0] is Guid g && g == itemId
+                ? movie
+                : null);
+
+        const string pbJson = """
+            {"PlaySessionId":"ps-from-pb","MediaSources":[{"Id":"ms1","SupportsDirectPlay":true,"SupportsTranscoding":true,"TranscodingUrl":null,"MediaStreams":[
+              {"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720},
+              {"Index":1,"Type":"Audio","Codec":"aac","Language":"jpn","IsDefault":true},
+              {"Index":2,"Type":"Audio","Codec":"aac","Language":"eng","IsDefault":false}
+            ]}]}
+            """;
+
+        var middleware = new WebClientInjectionMiddleware(
+            async ctx =>
+            {
+                ctx.User = new ClaimsPrincipal(new ClaimsIdentity(
+                    [new Claim("Jellyfin-UserId", userId.ToString("N"))],
+                    "JellyfinAuth"));
+                ctx.Response.StatusCode = StatusCodes.Status200OK;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                await ctx.Response.WriteAsync(pbJson);
+            },
+            NullLogger<WebClientInjectionMiddleware>.Instance,
+            sessionMgr,
+            libMgr);
+
+        // 1. SessionSwitch with AudioStreamIndex=null and default audio ordinal 0 must NOT double-restart,
+        //    and must capture PlaySessionId from PlaybackInfo response JSON.
+        RealtimeSessionRecord recSwitch = await sessionMgr.StartSessionAsync(
+            itemId,
+            movie.Path,
+            userId,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                ModelId = "lanczos_2x",
+                DeviceId = "dev-jmp",
+                AudioStreamIndex = 1,
+                AudioStreamOrdinal = 0,
+                RunTimeTicks = movie.RunTimeTicks!.Value,
+                Mode = RealtimeSessionMode.SessionSwitch
+            });
+        Assert.Single(worker.Started);
+
+        var ctxPb = new DefaultHttpContext();
+        ctxPb.Request.Method = HttpMethods.Post;
+        ctxPb.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxPb.Request.QueryString = new QueryString("?deviceId=dev-jmp");
+        using var bodyPb = new MemoryStream();
+        ctxPb.Response.Body = bodyPb;
+        await middleware.InvokeAsync(ctxPb);
+        Assert.Single(worker.Started); // No spurious restart!
+        Assert.Equal("ps-from-pb", sessionMgr.GetSession(recSwitch.SessionId)?.BoundPlaySessionId);
+
+        // 2. DELETE /Videos/ActiveEncodings stops the matching device/playSession immediately.
+        var ctxDel = new DefaultHttpContext();
+        ctxDel.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim("Jellyfin-UserId", userId.ToString("N"))],
+            "JellyfinAuth"));
+        ctxDel.Request.Method = HttpMethods.Delete;
+        ctxDel.Request.Path = "/Videos/ActiveEncodings";
+        ctxDel.Request.QueryString = new QueryString("?deviceId=dev-jmp&playSessionId=ps-from-pb");
+        await middleware.InvokeAsync(ctxDel);
+        Assert.Null(sessionMgr.GetSession(recSwitch.SessionId));
+
+        // 3. WebOverlay same-item PlaybackInfo marks TrackSwitchPendingUntilUtc read-only without rewriting JSON.
+        RealtimeSessionRecord recWeb = await sessionMgr.StartSessionAsync(
+            itemId,
+            movie.Path,
+            userId,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                ModelId = "lanczos_2x",
+                DeviceId = "dev-web",
+                Mode = RealtimeSessionMode.WebOverlay,
+                UsesInPlacePlayer = true
+            });
+        var ctxWebPb = new DefaultHttpContext();
+        ctxWebPb.Request.Method = HttpMethods.Post;
+        ctxWebPb.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxWebPb.Request.QueryString = new QueryString("?deviceId=dev-web");
+        using var bodyWebPb = new MemoryStream();
+        ctxWebPb.Response.Body = bodyWebPb;
+        await middleware.InvokeAsync(ctxWebPb);
+        Assert.Equal(pbJson, Encoding.UTF8.GetString(bodyWebPb.ToArray()));
+        Assert.NotNull(sessionMgr.GetSession(recWeb.SessionId)?.TrackSwitchPendingUntilUtc);
+
+        // 4. POST /Sessions/Playing/Stopped with explicit matching PlaySessionId stops session.
+        recWeb.BoundPlaySessionId = "ps-web-stop";
+        recWeb.TrackSwitchPendingUntilUtc = null;
+        var ctxStopped = new DefaultHttpContext();
+        ctxStopped.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim("Jellyfin-UserId", userId.ToString("N"))],
+            "JellyfinAuth"));
+        ctxStopped.Request.Method = HttpMethods.Post;
+        ctxStopped.Request.Path = "/Sessions/Playing/Stopped";
+        ctxStopped.Request.ContentType = "application/json";
+        ctxStopped.Request.Body = new MemoryStream(
+            Encoding.UTF8.GetBytes($"{{\"ItemId\":\"{itemId:N}\",\"PlaySessionId\":\"ps-web-stop\",\"DeviceId\":\"dev-web\"}}"));
+        await middleware.InvokeAsync(ctxStopped);
+        Assert.Null(sessionMgr.GetSession(recWeb.SessionId));
+    }
 }

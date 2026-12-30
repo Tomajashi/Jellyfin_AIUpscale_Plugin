@@ -12,6 +12,115 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.AIUpscale.Sessions;
 
 /// <summary>
+/// How a real-time AI upscaling session is delivered to its client player.
+/// </summary>
+public enum RealtimeSessionMode
+{
+    /// <summary>
+    /// Synchronized video-only MSE overlay on Jellyfin Web (original stream untouched).
+    /// </summary>
+    WebOverlay,
+
+    /// <summary>
+    /// Full-VOD HLS session delivered via <c>PlaybackInfo</c> rewrite (JMP / native players).
+    /// </summary>
+    SessionSwitch,
+
+    /// <summary>
+    /// Opened directly via Jellyfin's <c>IMediaSourceProvider</c> version selector.
+    /// </summary>
+    LiveStream
+}
+
+/// <summary>
+/// Deterministic lifecycle states for a real-time AI upscaling session.
+/// </summary>
+public enum RealtimeSessionState
+{
+    Provisioning,
+    AwaitingSwitchAttach,
+    Active,
+    Reconfiguring,
+    StopConfirmPending,
+    Stopped
+}
+
+/// <summary>
+/// Per-(user, device, item) ownership key isolating devices from cross-hijacking each other.
+/// </summary>
+public readonly record struct PlaybackOwnerKey(Guid UserId, string DeviceId, Guid ItemId)
+{
+    public static PlaybackOwnerKey Create(Guid userId, string? deviceId, Guid itemId)
+        => new(userId, (deviceId ?? string.Empty).Trim().ToLowerInvariant(), itemId);
+}
+
+/// <summary>
+/// Per-owner serialization and generation fence preventing warmup/stop races.
+/// </summary>
+public sealed class OwnerSlot
+{
+    private long _generation;
+
+    public SemaphoreSlim Gate { get; } = new(1, 1);
+
+    public long CurrentGeneration => Interlocked.Read(ref _generation);
+
+    public CancellationTokenSource? ProvisioningCts { get; set; }
+
+    public long NextGeneration() => Interlocked.Increment(ref _generation);
+
+    public void CancelProvisioning()
+    {
+        Interlocked.Increment(ref _generation);
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _activeCts, null);
+        ProvisioningCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private CancellationTokenSource? _activeCts;
+
+    public CancellationTokenSource BeginProvisioningCts(CancellationToken externalToken)
+    {
+        CancellationTokenSource? prev = Interlocked.Exchange(ref _activeCts, null);
+        if (prev is not null)
+        {
+            try
+            {
+                prev.Cancel();
+                prev.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+        _activeCts = linked;
+        ProvisioningCts = linked;
+        return linked;
+    }
+
+    public void EndProvisioningCts(CancellationTokenSource cts)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _activeCts, null, cts), cts))
+        {
+            ProvisioningCts = null;
+        }
+
+        cts.Dispose();
+    }
+}
+
+/// <summary>
 /// Parameters for starting a real-time upscaling stream for a Jellyfin video item.
 /// </summary>
 public sealed class StartRealtimeUpscaleRequest
@@ -53,6 +162,22 @@ public sealed class StartRealtimeUpscaleRequest
     public long ClientStartTimeTicks { get; set; }
 
     public bool UsesInPlacePlayer { get; set; }
+
+    public string? DeviceId { get; set; }
+
+    public string? JellyfinSessionId { get; set; }
+
+    public string? ClientInstanceId { get; set; }
+
+    public string? SupersededPlaySessionId { get; set; }
+
+    public string? BoundPlaySessionId { get; set; }
+
+    public RealtimeSessionMode? Mode { get; set; }
+
+    public long Generation { get; set; }
+
+    public int LookaheadSegments { get; set; } = 1;
 }
 
 /// <summary>
@@ -61,6 +186,45 @@ public sealed class StartRealtimeUpscaleRequest
 public sealed class PendingRealtimePlaybackOptions
 {
     public Guid UserId { get; init; }
+
+    public string DeviceId { get; init; } = string.Empty;
+
+    public string? JellyfinSessionId { get; set; }
+
+    public string? ClientInstanceId { get; init; }
+
+    public RealtimeSessionMode Mode { get; set; } = RealtimeSessionMode.SessionSwitch;
+
+    public RealtimeSessionState State { get; set; } = RealtimeSessionState.Active;
+
+    public long Generation { get; init; }
+
+    public string? SupersededPlaySessionId { get; set; }
+
+    public string? BoundPlaySessionId { get; set; }
+
+    public bool UsesVodTimeline { get; init; }
+
+    public double SegmentSeconds { get; init; } = 2.0;
+
+    public int TotalSegments { get; init; }
+
+    public bool IsPaused { get; set; }
+
+    public DateTime LastHeartbeatUtc { get; set; } = DateTime.UtcNow;
+
+    public DateTime? TrackSwitchPendingUntilUtc { get; set; }
+
+    public DateTime? AttachDeadlineUtc { get; set; }
+
+    [JsonIgnore]
+    public long StopConfirmGeneration;
+
+    [JsonIgnore]
+    public CancellationTokenSource SessionCts { get; } = new();
+
+    [JsonIgnore]
+    public bool IsStopped => State == RealtimeSessionState.Stopped || SessionCts.IsCancellationRequested;
 
     public Guid ItemId { get; init; }
 
@@ -91,6 +255,45 @@ public sealed class RealtimeSessionRecord
     public Guid ItemId { get; init; }
 
     public Guid UserId { get; init; }
+
+    public string DeviceId { get; init; } = string.Empty;
+
+    public string? JellyfinSessionId { get; set; }
+
+    public string? ClientInstanceId { get; init; }
+
+    public RealtimeSessionMode Mode { get; set; } = RealtimeSessionMode.SessionSwitch;
+
+    public RealtimeSessionState State { get; set; } = RealtimeSessionState.Active;
+
+    public long Generation { get; init; }
+
+    public string? SupersededPlaySessionId { get; set; }
+
+    public string? BoundPlaySessionId { get; set; }
+
+    public bool UsesVodTimeline { get; init; }
+
+    public double SegmentSeconds { get; init; } = 2.0;
+
+    public int TotalSegments { get; init; }
+
+    public bool IsPaused { get; set; }
+
+    public DateTime LastHeartbeatUtc { get; set; } = DateTime.UtcNow;
+
+    public DateTime? TrackSwitchPendingUntilUtc { get; set; }
+
+    public DateTime? AttachDeadlineUtc { get; set; }
+
+    [JsonIgnore]
+    public long StopConfirmGeneration;
+
+    [JsonIgnore]
+    public CancellationTokenSource SessionCts { get; } = new();
+
+    [JsonIgnore]
+    public bool IsStopped => State == RealtimeSessionState.Stopped || SessionCts.IsCancellationRequested;
 
     public string ModelId { get; init; } = string.Empty;
 
@@ -153,7 +356,7 @@ public sealed class RealtimeSessionRecord
     /// by <see cref="ClientStartTimeTicks"/> on the player.
     /// </summary>
     [JsonIgnore]
-    public long ServerOnlyOffsetTicks => Math.Max(0L, StartPositionTicks - Math.Max(0L, ClientStartTimeTicks));
+    public long ServerOnlyOffsetTicks => UsesVodTimeline ? 0L : Math.Max(0L, StartPositionTicks - Math.Max(0L, ClientStartTimeTicks));
 
     /// <summary>
     /// Latest relative playback timestamp reported by a session-switched player (since <see cref="StartSeconds"/>).
@@ -180,7 +383,7 @@ public sealed class RealtimeSessionRecord
     {
         long startTicks = StartPositionTicks;
         long clampedReported = Math.Max(0L, reportedTicks);
-        long resolved = (UsesInPlacePlayer || positionIsAbsolute)
+        long resolved = (UsesVodTimeline || UsesInPlacePlayer || positionIsAbsolute)
             ? (clampedReported > 0 ? clampedReported : startTicks)
             : ServerOnlyOffsetTicks + clampedReported;
 
@@ -226,20 +429,50 @@ public sealed class RealtimeSessionRecord
         ? $"/AIUpscale/Stream/{SessionId}/index.m3u8"
         : $"/AIUpscale/Stream/{SessionId}/index.m3u8?st={Uri.EscapeDataString(StreamToken)}";
 
+    [JsonIgnore]
+    public string StopUrl => string.IsNullOrEmpty(StreamToken)
+        ? $"/AIUpscale/Sessions/{SessionId}/Stop"
+        : $"/AIUpscale/Sessions/{SessionId}/Stop?st={Uri.EscapeDataString(StreamToken)}";
+
+    [JsonIgnore]
+    public string HeartbeatUrl => string.IsNullOrEmpty(StreamToken)
+        ? $"/AIUpscale/Sessions/{SessionId}/Heartbeat"
+        : $"/AIUpscale/Sessions/{SessionId}/Heartbeat?st={Uri.EscapeDataString(StreamToken)}";
+
     /// <summary>
-    /// Returns <see cref="PlaylistUrl"/> annotated with <c>StartTimeTicks</c> when the client
-    /// initiated a mid-stream track switch so Jellyfin players treat the stream as already seeked.
+    /// Returns <see cref="PlaylistUrl"/> annotated with <c>StartTimeTicks</c> (non-VOD legacy mode)
+    /// and correlation identifiers (<c>PlaySessionId</c>, <c>DeviceId</c>) when available.
     /// </summary>
-    public string GetTranscodingUrl()
+    public string GetTranscodingUrl(string? playSessionId = null, string? deviceId = null)
     {
-        string baseUrl = PlaylistUrl;
-        if (ClientStartTimeTicks <= 0)
+        string url = PlaylistUrl;
+        void AppendParam(string key, string value)
         {
-            return baseUrl;
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+
+            string sep = url.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+            url = $"{url}{sep}{key}={Uri.EscapeDataString(value)}";
         }
 
-        string sep = baseUrl.Contains('?', StringComparison.Ordinal) ? "&" : "?";
-        return $"{baseUrl}{sep}StartTimeTicks={ClientStartTimeTicks}";
+        if (!UsesVodTimeline && ClientStartTimeTicks > 0)
+        {
+            AppendParam("StartTimeTicks", ClientStartTimeTicks.ToString());
+        }
+
+        if (!string.IsNullOrWhiteSpace(playSessionId))
+        {
+            AppendParam("PlaySessionId", playSessionId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            AppendParam("DeviceId", deviceId);
+        }
+
+        return url;
     }
 
     public DateTime StartedAtUtc { get; init; } = DateTime.UtcNow;
@@ -270,9 +503,13 @@ public sealed class RealtimeSessionManager
     private readonly Func<PluginConfiguration> _configProvider;
     private readonly ILogger<RealtimeSessionManager> _logger;
     private readonly ConcurrentDictionary<string, RealtimeSessionRecord> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<PlaybackOwnerKey, OwnerSlot> _ownerSlots = new();
+    private readonly ConcurrentDictionary<(Guid UserId, string DeviceId, Guid ItemId), string> _livePlaySessionIds = new();
     private readonly ConcurrentDictionary<Guid, PendingRealtimePlaybackOptions> _pendingOptions = new();
     private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), string> _originalMediaSources = new();
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<(Guid UserId, string DeviceId, Guid ItemId), string> _originalMediaSourcesByDevice = new();
+    private readonly object _capacityLock = new();
+    private int _reservedProvisioningSlots;
 
     public RealtimeSessionManager(
         IWorkerClient worker,
@@ -302,22 +539,190 @@ public sealed class RealtimeSessionManager
         _logger = logger;
     }
 
-    public IReadOnlyList<RealtimeSessionRecord> GetActiveSessions() => [.. _sessions.Values];
+    private static string NormalizeDeviceId(string? deviceId)
+        => (deviceId ?? string.Empty).Trim().ToLowerInvariant();
+
+    public OwnerSlot GetOrCreateOwnerSlot(PlaybackOwnerKey key)
+        => _ownerSlots.GetOrAdd(key, _ => new OwnerSlot());
+
+    public bool IsGenerationCurrent(PlaybackOwnerKey key, long generation)
+        => _ownerSlots.TryGetValue(key, out OwnerSlot? slot) && slot.CurrentGeneration == generation;
+
+    public void CancelProvisioning(Guid userId, string? deviceId, Guid itemId)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty)
+        {
+            return;
+        }
+
+        string normDev = NormalizeDeviceId(deviceId);
+        foreach (KeyValuePair<PlaybackOwnerKey, OwnerSlot> kv in _ownerSlots)
+        {
+            if (kv.Key.UserId == userId && kv.Key.ItemId == itemId &&
+                (string.IsNullOrEmpty(normDev) || string.Equals(kv.Key.DeviceId, normDev, StringComparison.Ordinal)))
+            {
+                kv.Value.CancelProvisioning();
+            }
+        }
+    }
+
+    public void RecordLivePlaySession(Guid userId, string? deviceId, Guid itemId, string? playSessionId)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty || string.IsNullOrWhiteSpace(playSessionId))
+        {
+            return;
+        }
+
+        _livePlaySessionIds[(userId, NormalizeDeviceId(deviceId), itemId)] = playSessionId;
+    }
+
+    public string? GetLivePlaySessionId(Guid userId, string? deviceId, Guid itemId)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty)
+        {
+            return null;
+        }
+
+        if (_livePlaySessionIds.TryGetValue((userId, NormalizeDeviceId(deviceId), itemId), out string? psid))
+        {
+            return psid;
+        }
+
+        return null;
+    }
+
+    public void ClearLivePlaySession(Guid userId, string? deviceId, Guid itemId)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty)
+        {
+            return;
+        }
+
+        _livePlaySessionIds.TryRemove((userId, NormalizeDeviceId(deviceId), itemId), out _);
+    }
+
+    public IReadOnlyList<RealtimeSessionRecord> GetActiveSessions()
+        => [.. _sessions.Values.Where(s => !s.IsStopped)];
 
     public RealtimeSessionRecord? GetSession(string sessionId)
-        => _sessions.TryGetValue(sessionId, out RealtimeSessionRecord? rec) ? rec : null;
+        => _sessions.TryGetValue(sessionId, out RealtimeSessionRecord? rec) && !rec.IsStopped ? rec : null;
 
-    public RealtimeSessionRecord? GetActiveSessionForItem(Guid itemId, Guid userId)
+    public RealtimeSessionRecord? GetActiveSessionForItem(Guid itemId, Guid userId, string? deviceId = null)
     {
         if (itemId == Guid.Empty || userId == Guid.Empty)
         {
             return null;
         }
 
+        string normDev = NormalizeDeviceId(deviceId);
+        List<RealtimeSessionRecord> matches = _sessions.Values
+            .Where(s => !s.IsStopped && s.ItemId == itemId && s.UserId == userId)
+            .OrderByDescending(s => s.StartedAtUtc)
+            .ToList();
+
+        if (!string.IsNullOrEmpty(normDev))
+        {
+            RealtimeSessionRecord? exact = matches.FirstOrDefault(s =>
+                string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal));
+            if (exact is not null)
+            {
+                return exact;
+            }
+
+            return matches.FirstOrDefault(s => string.IsNullOrEmpty(NormalizeDeviceId(s.DeviceId)));
+        }
+
+        return matches.FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Returns an active session eligible for <c>PlaybackInfo</c> URL rewriting (strictly
+    /// <see cref="RealtimeSessionMode.SessionSwitch"/> scoped to the calling device).
+    /// </summary>
+    public RealtimeSessionRecord? GetSessionForPlaybackInfo(Guid itemId, Guid userId, string? deviceId)
+    {
+        if (itemId == Guid.Empty || userId == Guid.Empty)
+        {
+            return null;
+        }
+
+        string normDev = NormalizeDeviceId(deviceId);
         return _sessions.Values
-            .Where(s => s.ItemId == itemId && s.UserId == userId)
+            .Where(s =>
+                !s.IsStopped &&
+                s.ItemId == itemId &&
+                s.UserId == userId &&
+                s.Mode == RealtimeSessionMode.SessionSwitch &&
+                !s.UsesInPlacePlayer &&
+                (string.IsNullOrEmpty(normDev) ||
+                 string.IsNullOrEmpty(NormalizeDeviceId(s.DeviceId)) ||
+                 string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal)))
             .OrderByDescending(s => s.StartedAtUtc)
             .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Returns active <see cref="RealtimeSessionMode.WebOverlay"/> sessions belonging to a user+device.
+    /// </summary>
+    public IReadOnlyList<RealtimeSessionRecord> GetActiveWebOverlaySessions(Guid userId, string? deviceId)
+    {
+        string normDev = NormalizeDeviceId(deviceId);
+        return _sessions.Values
+            .Where(s =>
+                !s.IsStopped &&
+                s.UserId == userId &&
+                s.Mode == RealtimeSessionMode.WebOverlay &&
+                (string.IsNullOrEmpty(normDev) ||
+                 string.IsNullOrEmpty(NormalizeDeviceId(s.DeviceId)) ||
+                 string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal)))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Marks same-item Web overlay sessions as anticipating a transient <c>changeStream()</c>
+    /// stop/restart pair caused by an inbound <c>PlaybackInfo</c> request.
+    /// </summary>
+    public void MarkTrackSwitchPending(Guid userId, string? deviceId, Guid itemId, TimeSpan window)
+    {
+        DateTime until = DateTime.UtcNow.Add(window);
+        string normDev = NormalizeDeviceId(deviceId);
+        foreach (RealtimeSessionRecord rec in _sessions.Values)
+        {
+            if (!rec.IsStopped &&
+                rec.UserId == userId &&
+                rec.ItemId == itemId &&
+                rec.Mode == RealtimeSessionMode.WebOverlay &&
+                (string.IsNullOrEmpty(normDev) ||
+                 string.IsNullOrEmpty(NormalizeDeviceId(rec.DeviceId)) ||
+                 string.Equals(NormalizeDeviceId(rec.DeviceId), normDev, StringComparison.Ordinal)))
+            {
+                rec.TrackSwitchPendingUntilUtc = until;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Binds a newly minted Jellyfin <c>PlaySessionId</c> onto a session record and completes
+    /// <see cref="RealtimeSessionState.AwaitingSwitchAttach"/> transitions.
+    /// </summary>
+    public void BindPlaySessionId(string sessionId, string? playSessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(playSessionId))
+        {
+            return;
+        }
+
+        if (_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? rec) && !rec.IsStopped)
+        {
+            rec.BoundPlaySessionId = playSessionId;
+            if (rec.State == RealtimeSessionState.AwaitingSwitchAttach)
+            {
+                rec.State = RealtimeSessionState.Active;
+                rec.AttachDeadlineUtc = null;
+            }
+
+            RecordLivePlaySession(rec.UserId, rec.DeviceId, rec.ItemId, playSessionId);
+        }
     }
 
     public void SetPendingPlaybackOptions(PendingRealtimePlaybackOptions options)
@@ -352,7 +757,7 @@ public sealed class RealtimeSessionManager
         return null;
     }
 
-    public void RememberOriginalMediaSource(Guid userId, Guid itemId, string? mediaSourceId)
+    public void RememberOriginalMediaSource(Guid userId, Guid itemId, string? mediaSourceId, string? deviceId = null)
     {
         if (string.IsNullOrWhiteSpace(mediaSourceId) ||
             mediaSourceId.StartsWith(MediaSources.UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
@@ -361,10 +766,50 @@ public sealed class RealtimeSessionManager
         }
 
         _originalMediaSources[(userId, itemId)] = mediaSourceId;
+        string normDev = NormalizeDeviceId(deviceId);
+        if (!string.IsNullOrEmpty(normDev))
+        {
+            _originalMediaSourcesByDevice[(userId, normDev, itemId)] = mediaSourceId;
+        }
     }
 
-    public string? GetOriginalMediaSource(Guid userId, Guid itemId)
-        => _originalMediaSources.TryGetValue((userId, itemId), out string? id) ? id : null;
+    public string? GetOriginalMediaSource(Guid userId, Guid itemId, string? deviceId = null)
+    {
+        string normDev = NormalizeDeviceId(deviceId);
+        if (!string.IsNullOrEmpty(normDev) &&
+            _originalMediaSourcesByDevice.TryGetValue((userId, normDev, itemId), out string? devId))
+        {
+            return devId;
+        }
+
+        return _originalMediaSources.TryGetValue((userId, itemId), out string? id) ? id : null;
+    }
+
+    /// <summary>
+    /// Resolves a non-null audio stream index (preferring the requested index, else the default
+    /// or first embedded audio stream) so initial <c>PlaybackInfo</c> does not trigger a spurious
+    /// audio-change worker restart when <c>PlayState.AudioStreamIndex</c> is null.
+    /// </summary>
+    public static int? ResolveDefaultAudioStreamIndex(
+        IReadOnlyList<MediaStream> streams,
+        int? requestedAudioIndex)
+    {
+        if (requestedAudioIndex is >= 0)
+        {
+            return requestedAudioIndex;
+        }
+
+        MediaStream? defaultAudio = streams.FirstOrDefault(s =>
+            s.Type == MediaStreamType.Audio && !s.IsExternal && s.IsDefault);
+        if (defaultAudio is not null)
+        {
+            return defaultAudio.Index;
+        }
+
+        MediaStream? firstAudio = streams.FirstOrDefault(s =>
+            s.Type == MediaStreamType.Audio && !s.IsExternal);
+        return firstAudio?.Index;
+    }
 
     /// <summary>
     /// Validates a per-session opaque stream token in constant time so native players (such as mpv in JMP)
@@ -636,16 +1081,20 @@ public sealed class RealtimeSessionManager
             throw new ArgumentException("A non-empty authenticated user ID is required to start a real-time session.", nameof(userId));
         }
 
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        int maxSessions = Math.Max(1, config.MaxRealtimeSessions);
+        lock (_capacityLock)
         {
-            int maxSessions = Math.Max(1, config.MaxRealtimeSessions);
-            if (_sessions.Count >= maxSessions)
+            if (_sessions.Count + _reservedProvisioningSlots >= maxSessions)
             {
                 throw new InvalidOperationException(
                     $"Maximum concurrent real-time AI upscaling sessions ({maxSessions}) reached.");
             }
 
+            _reservedProvisioningSlots++;
+        }
+
+        try
+        {
             string modelId = request.ModelId ?? string.Empty;
             string explanation = "User-selected model";
             ContentClassificationResult cls = _classifier.Classify(metadata);
@@ -710,6 +1159,10 @@ public sealed class RealtimeSessionManager
                 resolvedAudioPolicy = "copy";
             }
 
+            double? durationSec = request.RunTimeTicks > 0
+                ? request.RunTimeTicks / (double)TimeSpan.TicksPerSecond
+                : null;
+
             var workerReq = new WorkerStartSessionRequest
             {
                 SourcePath = sourcePath,
@@ -728,18 +1181,35 @@ public sealed class RealtimeSessionManager
                 GpuIndex = gpuIndex,
                 AllowCpuFallback = config.AllowCpuEncodeFallback,
                 Deinterlace = resolvedDeinterlace,
-                DedupMode = resolvedDedupMode
+                DedupMode = resolvedDedupMode,
+                DurationSeconds = durationSec,
+                LookaheadSegments = Math.Clamp(request.LookaheadSegments, 1, 5)
             };
 
             WorkerRealtimeSessionInfo info = await _worker
                 .StartRealtimeSessionAsync(workerReq, cancellationToken)
                 .ConfigureAwait(false);
 
+            RealtimeSessionMode mode = request.Mode
+                ?? (request.UsesInPlacePlayer ? RealtimeSessionMode.WebOverlay : RealtimeSessionMode.SessionSwitch);
+            DateTime now = DateTime.UtcNow;
+
             var record = new RealtimeSessionRecord
             {
                 SessionId = info.SessionId,
                 ItemId = itemId,
                 UserId = userId,
+                DeviceId = (request.DeviceId ?? string.Empty).Trim(),
+                JellyfinSessionId = request.JellyfinSessionId,
+                ClientInstanceId = request.ClientInstanceId,
+                Mode = mode,
+                State = RealtimeSessionState.Active,
+                Generation = request.Generation,
+                SupersededPlaySessionId = request.SupersededPlaySessionId,
+                BoundPlaySessionId = request.BoundPlaySessionId,
+                UsesVodTimeline = info.VodTimeline,
+                SegmentSeconds = info.SegmentSeconds > 0 ? info.SegmentSeconds : 2.0,
+                TotalSegments = info.TotalSegments,
                 ModelId = info.ModelId,
                 ModelExplanation = explanation,
                 Codec = resolvedCodec,
@@ -761,17 +1231,20 @@ public sealed class RealtimeSessionManager
                 ClientStartTimeTicks = Math.Max(0L, request.ClientStartTimeTicks),
                 UsesInPlacePlayer = request.UsesInPlacePlayer,
                 LastReportedAbsoluteTicks = (long)Math.Round(Math.Max(0.0, info.StartSeconds) * TimeSpan.TicksPerSecond),
+                LastHeartbeatUtc = now,
                 StreamToken = GenerateStreamToken(),
                 SwitchGraceUntilUtc = request.UsesInPlacePlayer
-                    ? DateTime.UtcNow
-                    : DateTime.UtcNow.AddSeconds(15)
+                    ? now
+                    : now.AddSeconds(15)
             };
 
             _sessions[record.SessionId] = record;
             _logger.LogInformation(
-                "Started real-time AI upscale session {SessionId} for item {ItemId} ({W}x{H}, model={Model}, codec={Codec})",
+                "Started real-time AI upscale session {SessionId} for item {ItemId} (mode={Mode}, vod={Vod}, {W}x{H}, model={Model}, codec={Codec})",
                 record.SessionId,
                 itemId,
+                record.Mode,
+                record.UsesVodTimeline,
                 record.OutputWidth,
                 record.OutputHeight,
                 record.ModelId,
@@ -780,13 +1253,23 @@ public sealed class RealtimeSessionManager
         }
         finally
         {
-            _gate.Release();
+            lock (_capacityLock)
+            {
+                _reservedProvisioningSlots = Math.Max(0, _reservedProvisioningSlots - 1);
+            }
         }
     }
+
+    public Task<int> StopSessionsForItemAsync(
+        Guid itemId,
+        Guid userId,
+        CancellationToken cancellationToken) =>
+        StopSessionsForItemAsync(itemId, userId, deviceId: null, cancellationToken);
 
     public async Task<int> StopSessionsForItemAsync(
         Guid itemId,
         Guid userId,
+        string? deviceId = null,
         CancellationToken cancellationToken = default)
     {
         if (itemId == Guid.Empty || userId == Guid.Empty)
@@ -794,8 +1277,44 @@ public sealed class RealtimeSessionManager
             return 0;
         }
 
+        string normDev = NormalizeDeviceId(deviceId);
         List<string> matchingIds = _sessions.Values
-            .Where(s => s.ItemId == itemId && s.UserId == userId)
+            .Where(s =>
+                s.ItemId == itemId &&
+                s.UserId == userId &&
+                (string.IsNullOrEmpty(normDev) ||
+                 string.IsNullOrEmpty(NormalizeDeviceId(s.DeviceId)) ||
+                 string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal)))
+            .Select(s => s.SessionId)
+            .ToList();
+
+        int stopped = 0;
+        foreach (string sid in matchingIds)
+        {
+            if (await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false))
+            {
+                stopped++;
+            }
+        }
+
+        return stopped;
+    }
+
+    public async Task<int> StopSessionsForDeviceAsync(
+        string? deviceId,
+        Guid? userId = null,
+        CancellationToken cancellationToken = default)
+    {
+        string normDev = NormalizeDeviceId(deviceId);
+        if (string.IsNullOrEmpty(normDev))
+        {
+            return 0;
+        }
+
+        List<string> matchingIds = _sessions.Values
+            .Where(s =>
+                string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal) &&
+                (!userId.HasValue || userId.Value == Guid.Empty || s.UserId == userId.Value))
             .Select(s => s.SessionId)
             .ToList();
 
@@ -812,12 +1331,83 @@ public sealed class RealtimeSessionManager
     }
 
     /// <summary>
-    /// Stops active real-time sessions for an item when playback stops naturally,
-    /// ignoring transitional stop events fired while switching streams during the grace window.
+    /// Handles a client <c>PlaybackStart</c> event: records the live <c>PlaySessionId</c>,
+    /// stops stale sessions on a different item for the same device, and cancels any pending
+    /// track-switch stop confirmation on the same item.
+    /// </summary>
+    public async Task OnPlaybackStartedAsync(
+        Guid userId,
+        string? deviceId,
+        Guid itemId,
+        string? playSessionId,
+        CancellationToken cancellationToken = default)
+    {
+        if (userId == Guid.Empty || itemId == Guid.Empty)
+        {
+            return;
+        }
+
+        RecordLivePlaySession(userId, deviceId, itemId, playSessionId);
+        string normDev = NormalizeDeviceId(deviceId);
+
+        List<string> differentItemIds = [];
+        foreach (RealtimeSessionRecord rec in _sessions.Values)
+        {
+            if (rec.IsStopped || rec.UserId != userId)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(normDev) &&
+                !string.IsNullOrEmpty(NormalizeDeviceId(rec.DeviceId)) &&
+                !string.Equals(NormalizeDeviceId(rec.DeviceId), normDev, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (rec.ItemId == itemId)
+            {
+                if (!string.IsNullOrWhiteSpace(playSessionId) &&
+                    !string.Equals(playSessionId, rec.SupersededPlaySessionId, StringComparison.Ordinal))
+                {
+                    rec.BoundPlaySessionId = playSessionId;
+                    rec.SupersededPlaySessionId = null;
+                    rec.TrackSwitchPendingUntilUtc = null;
+                    rec.AttachDeadlineUtc = null;
+                    Interlocked.Increment(ref rec.StopConfirmGeneration);
+                    rec.State = RealtimeSessionState.Active;
+                }
+            }
+            else if (!string.IsNullOrEmpty(normDev))
+            {
+                differentItemIds.Add(rec.SessionId);
+            }
+        }
+
+        foreach (string sid in differentItemIds)
+        {
+            await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Stops active real-time sessions for an item when playback stops naturally.
+    /// Uses exact <c>PlaySessionId</c> correlation when available (ignoring only a single stop
+    /// for <see cref="RealtimeSessionRecord.SupersededPlaySessionId"/>), falling back to the
+    /// transitional grace window only for legacy clients that omit <c>PlaySessionId</c>.
     /// </summary>
     public async Task<int> HandlePlaybackStoppedAsync(
         Guid itemId,
         Guid userId,
+        CancellationToken cancellationToken = default)
+        => await HandlePlaybackStoppedAsync(itemId, userId, deviceId: null, playSessionId: null, playedToCompletion: false, cancellationToken).ConfigureAwait(false);
+
+    public async Task<int> HandlePlaybackStoppedAsync(
+        Guid itemId,
+        Guid userId,
+        string? deviceId,
+        string? playSessionId,
+        bool playedToCompletion = false,
         CancellationToken cancellationToken = default)
     {
         if (itemId == Guid.Empty || userId == Guid.Empty)
@@ -825,14 +1415,230 @@ public sealed class RealtimeSessionManager
             return 0;
         }
 
+        CancelProvisioning(userId, deviceId, itemId);
+        string normDev = NormalizeDeviceId(deviceId);
         DateTime now = DateTime.UtcNow;
-        List<string> expiredIds = _sessions.Values
-            .Where(s =>
-                s.ItemId == itemId &&
-                s.UserId == userId &&
-                now > s.SwitchGraceUntilUtc)
-            .Select(s => s.SessionId)
-            .ToList();
+
+        List<string> toStop = [];
+        foreach (RealtimeSessionRecord s in _sessions.Values)
+        {
+            if (s.IsStopped || s.ItemId != itemId || s.UserId != userId)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(normDev) &&
+                !string.IsNullOrEmpty(NormalizeDeviceId(s.DeviceId)) &&
+                !string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            // Ignore exactly the one stop emitted by the superseded pre-switch stream.
+            if (!string.IsNullOrEmpty(playSessionId) &&
+                !string.IsNullOrEmpty(s.SupersededPlaySessionId) &&
+                string.Equals(playSessionId, s.SupersededPlaySessionId, StringComparison.Ordinal))
+            {
+                s.SupersededPlaySessionId = null;
+                continue;
+            }
+
+            // If we have an exact BoundPlaySessionId match, stop immediately (zero grace delay!).
+            if (!string.IsNullOrEmpty(playSessionId) &&
+                !string.IsNullOrEmpty(s.BoundPlaySessionId) &&
+                string.Equals(playSessionId, s.BoundPlaySessionId, StringComparison.Ordinal))
+            {
+                toStop.Add(s.SessionId);
+                continue;
+            }
+
+            // Legacy fallback only when PlaySessionId metadata is completely absent.
+            if (string.IsNullOrEmpty(playSessionId) &&
+                string.IsNullOrEmpty(s.BoundPlaySessionId) &&
+                s.Mode != RealtimeSessionMode.WebOverlay &&
+                now <= s.SwitchGraceUntilUtc)
+            {
+                continue;
+            }
+
+            if (!playedToCompletion &&
+                s.Mode == RealtimeSessionMode.WebOverlay &&
+                s.TrackSwitchPendingUntilUtc.HasValue &&
+                now <= s.TrackSwitchPendingUntilUtc.Value)
+            {
+                continue;
+            }
+
+            toStop.Add(s.SessionId);
+        }
+
+        int stopped = 0;
+        foreach (string sid in toStop)
+        {
+            if (await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false))
+            {
+                stopped++;
+            }
+        }
+
+        return stopped;
+    }
+
+    /// <summary>
+    /// Handles Jellyfin's <c>DELETE /Videos/ActiveEncodings</c> transcode-stop signal.
+    /// </summary>
+    public async Task<int> HandleActiveEncodingsDeletedAsync(
+        Guid? userId,
+        string? deviceId,
+        string? playSessionId,
+        CancellationToken cancellationToken = default)
+    {
+        string normDev = NormalizeDeviceId(deviceId);
+        if (string.IsNullOrEmpty(normDev) && string.IsNullOrWhiteSpace(playSessionId))
+        {
+            return 0;
+        }
+
+        DateTime now = DateTime.UtcNow;
+        List<string> toStop = [];
+        foreach (RealtimeSessionRecord s in _sessions.Values)
+        {
+            if (s.IsStopped)
+            {
+                continue;
+            }
+
+            if (userId.HasValue && userId.Value != Guid.Empty && s.UserId != userId.Value)
+            {
+                continue;
+            }
+
+            bool deviceMatches = !string.IsNullOrEmpty(normDev) &&
+                string.Equals(NormalizeDeviceId(s.DeviceId), normDev, StringComparison.Ordinal);
+            bool psidMatches = !string.IsNullOrWhiteSpace(playSessionId) &&
+                !string.IsNullOrWhiteSpace(s.BoundPlaySessionId) &&
+                string.Equals(playSessionId, s.BoundPlaySessionId, StringComparison.Ordinal);
+
+            if (!psidMatches && !deviceMatches)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(playSessionId) &&
+                !string.IsNullOrWhiteSpace(s.SupersededPlaySessionId) &&
+                string.Equals(playSessionId, s.SupersededPlaySessionId, StringComparison.Ordinal))
+            {
+                s.SupersededPlaySessionId = null;
+                continue;
+            }
+
+            if (s.Mode == RealtimeSessionMode.WebOverlay &&
+                s.TrackSwitchPendingUntilUtc.HasValue &&
+                now <= s.TrackSwitchPendingUntilUtc.Value)
+            {
+                continue;
+            }
+
+            if (psidMatches || (deviceMatches && s.State != RealtimeSessionState.AwaitingSwitchAttach))
+            {
+                toStop.Add(s.SessionId);
+            }
+        }
+
+        int stopped = 0;
+        foreach (string sid in toStop)
+        {
+            if (await StopSessionAsync(sid, cancellationToken).ConfigureAwait(false))
+            {
+                stopped++;
+            }
+        }
+
+        return stopped;
+    }
+
+    public async Task<bool> HeartbeatSessionAsync(
+        string sessionId,
+        bool isPaused,
+        CancellationToken cancellationToken = default)
+    {
+        if (!_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? rec) || rec.IsStopped)
+        {
+            return false;
+        }
+
+        rec.LastHeartbeatUtc = DateTime.UtcNow;
+        rec.IsPaused = isPaused;
+        try
+        {
+            bool alive = await _worker
+                .HeartbeatRealtimeSessionAsync(sessionId, isPaused, cancellationToken)
+                .ConfigureAwait(false);
+            if (!alive)
+            {
+                MarkSessionStoppedAndRemove(sessionId);
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Worker heartbeat failed for session {SessionId}.", sessionId);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Periodic server-side reaper removing orphaned, unattached, or dead real-time sessions.
+    /// </summary>
+    public async Task<int> ReapOrphanedSessionsAsync(
+        IReadOnlyCollection<MediaBrowser.Controller.Session.SessionInfo> activeJellyfinSessions,
+        CancellationToken cancellationToken = default)
+    {
+        DateTime now = DateTime.UtcNow;
+        List<string> expiredIds = [];
+
+        foreach (RealtimeSessionRecord s in _sessions.Values)
+        {
+            if (s.IsStopped)
+            {
+                expiredIds.Add(s.SessionId);
+                continue;
+            }
+
+            if (s.State == RealtimeSessionState.AwaitingSwitchAttach &&
+                s.AttachDeadlineUtc.HasValue &&
+                now > s.AttachDeadlineUtc.Value)
+            {
+                expiredIds.Add(s.SessionId);
+                continue;
+            }
+
+            string normDev = NormalizeDeviceId(s.DeviceId);
+            bool hasActivePlayer = activeJellyfinSessions.Any(jf =>
+                jf.UserId == s.UserId &&
+                jf.NowPlayingItem is not null &&
+                jf.NowPlayingItem.Id == s.ItemId &&
+                (string.IsNullOrEmpty(normDev) ||
+                 string.Equals(NormalizeDeviceId(jf.DeviceId), normDev, StringComparison.Ordinal)));
+
+            double ageSec = (now - s.StartedAtUtc).TotalSeconds;
+            double sinceHeartbeat = (now - s.LastHeartbeatUtc).TotalSeconds;
+            double sinceAccess = (now - s.LastAccessUtc).TotalSeconds;
+
+            if (!hasActivePlayer && ageSec > 12.0 && sinceHeartbeat > 12.0 && sinceAccess > 12.0)
+            {
+                expiredIds.Add(s.SessionId);
+                continue;
+            }
+
+            double maxIdle = s.IsPaused ? 120.0 : 45.0;
+            if (sinceHeartbeat > maxIdle && sinceAccess > maxIdle)
+            {
+                expiredIds.Add(s.SessionId);
+            }
+        }
 
         int stopped = 0;
         foreach (string sid in expiredIds)
@@ -851,7 +1657,7 @@ public sealed class RealtimeSessionManager
         double positionSeconds,
         CancellationToken cancellationToken = default)
     {
-        if (!_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? record))
+        if (!_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? record) || record.IsStopped)
         {
             return null;
         }
@@ -862,7 +1668,7 @@ public sealed class RealtimeSessionManager
 
         if (updated is null)
         {
-            _sessions.TryRemove(sessionId, out _);
+            MarkSessionStoppedAndRemove(sessionId);
             return null;
         }
 
@@ -870,12 +1676,33 @@ public sealed class RealtimeSessionManager
         record.LastReportedRelativeTicks = 0;
         record.LastReportedAbsoluteTicks = record.StartPositionTicks;
         record.LastAccessUtc = DateTime.UtcNow;
+        record.LastHeartbeatUtc = DateTime.UtcNow;
         return record;
+    }
+
+    private RealtimeSessionRecord? MarkSessionStoppedAndRemove(string sessionId)
+    {
+        if (_sessions.TryRemove(sessionId, out RealtimeSessionRecord? removed))
+        {
+            removed.State = RealtimeSessionState.Stopped;
+            try
+            {
+                removed.SessionCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            return removed;
+        }
+
+        return null;
     }
 
     public async Task<bool> StopSessionAsync(string sessionId, CancellationToken cancellationToken = default)
     {
-        bool existed = _sessions.TryRemove(sessionId, out _);
+        RealtimeSessionRecord? removed = MarkSessionStoppedAndRemove(sessionId);
+        bool existed = removed is not null;
         try
         {
             bool workerStopped = await _worker
@@ -891,8 +1718,9 @@ public sealed class RealtimeSessionManager
     }
 
     /// <summary>
-    /// Seamlessly restarts a session-switched real-time stream (e.g. JMP / mpv) at its current absolute
+    /// Atomically restarts a session-switched real-time stream (e.g. JMP / mpv) at its current absolute
     /// movie timestamp when the user changes audio language or bitmap subtitles via <c>PlaybackInfo</c>.
+    /// Starts the replacement worker before releasing the old session so concurrent requests never snap back.
     /// </summary>
     public async Task<RealtimeSessionRecord> ReconfigureSessionTracksAsync(
         RealtimeSessionRecord existing,
@@ -915,43 +1743,76 @@ public sealed class RealtimeSessionManager
             throw new InvalidOperationException("Cannot reconfigure a real-time session without a source path.");
         }
 
-        long resumeTicks = overridePositionTicks is > 0
-            ? overridePositionTicks.Value
-            : (existing.LastReportedAbsoluteTicks > 0
-                ? existing.LastReportedAbsoluteTicks
-                : existing.StartPositionTicks);
+        PlaybackOwnerKey ownerKey = PlaybackOwnerKey.Create(existing.UserId, existing.DeviceId, existing.ItemId);
+        OwnerSlot slot = GetOrCreateOwnerSlot(ownerKey);
+        await slot.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            long resumeTicks = overridePositionTicks is > 0
+                ? overridePositionTicks.Value
+                : (existing.LastReportedAbsoluteTicks > 0
+                    ? existing.LastReportedAbsoluteTicks
+                    : existing.StartPositionTicks);
 
-        await StopSessionAsync(existing.SessionId, cancellationToken).ConfigureAwait(false);
+            existing.State = RealtimeSessionState.Reconfiguring;
+            string? oldPlaySessionId = existing.BoundPlaySessionId;
+            bool usesInPlace = overrideUsesInPlacePlayer ?? existing.UsesInPlacePlayer;
 
-        return await StartSessionAsync(
-            existing.ItemId,
-            existing.SourcePath,
-            existing.UserId,
-            metadata,
-            sourceMetrics,
-            new StartRealtimeUpscaleRequest
+            // Stop existing first only if session limit is tight (1 slot); otherwise swap cleanly.
+            PluginConfiguration config = _configProvider();
+            bool needStopFirst = _sessions.Count >= Math.Max(1, config.MaxRealtimeSessions);
+            if (needStopFirst)
             {
-                ItemId = existing.ItemId,
-                PositionTicks = resumeTicks,
-                ClientStartTimeTicks = Math.Max(0L, clientStartTimeTicks ?? 0L),
-                TargetWidth = existing.OutputWidth,
-                TargetHeight = existing.OutputHeight,
-                ModelId = existing.ModelId,
-                Codec = existing.Codec,
-                Precision = existing.Precision,
-                Deinterlace = existing.Deinterlace,
-                DedupMode = existing.DedupMode,
-                AudioPolicy = overrideAudioPolicy ?? existing.AudioPolicy,
-                MediaSourceId = existing.MediaSourceId,
-                AudioStreamIndex = audioStreamIndex,
-                AudioStreamOrdinal = audioStreamOrdinal,
-                SubtitleStreamIndex = subtitleStreamIndex,
-                BurnSubtitleOrdinal = burnSubtitleOrdinal,
-                BurnedSubtitleStreamIndex = burnedSubtitleStreamIndex,
-                RunTimeTicks = existing.RunTimeTicks,
-                UsesInPlacePlayer = overrideUsesInPlacePlayer ?? existing.UsesInPlacePlayer
-            },
-            cancellationToken).ConfigureAwait(false);
+                await StopSessionAsync(existing.SessionId, cancellationToken).ConfigureAwait(false);
+            }
+
+            RealtimeSessionRecord replacement = await StartSessionAsync(
+                existing.ItemId,
+                existing.SourcePath,
+                existing.UserId,
+                metadata,
+                sourceMetrics,
+                new StartRealtimeUpscaleRequest
+                {
+                    ItemId = existing.ItemId,
+                    PositionTicks = resumeTicks,
+                    ClientStartTimeTicks = Math.Max(0L, clientStartTimeTicks ?? 0L),
+                    TargetWidth = existing.OutputWidth,
+                    TargetHeight = existing.OutputHeight,
+                    ModelId = existing.ModelId,
+                    Codec = existing.Codec,
+                    Precision = existing.Precision,
+                    Deinterlace = existing.Deinterlace,
+                    DedupMode = existing.DedupMode,
+                    AudioPolicy = overrideAudioPolicy ?? existing.AudioPolicy,
+                    MediaSourceId = existing.MediaSourceId,
+                    AudioStreamIndex = audioStreamIndex,
+                    AudioStreamOrdinal = audioStreamOrdinal,
+                    SubtitleStreamIndex = subtitleStreamIndex,
+                    BurnSubtitleOrdinal = burnSubtitleOrdinal,
+                    BurnedSubtitleStreamIndex = burnedSubtitleStreamIndex,
+                    RunTimeTicks = existing.RunTimeTicks,
+                    UsesInPlacePlayer = usesInPlace,
+                    DeviceId = existing.DeviceId,
+                    JellyfinSessionId = existing.JellyfinSessionId,
+                    ClientInstanceId = existing.ClientInstanceId,
+                    SupersededPlaySessionId = oldPlaySessionId,
+                    Mode = usesInPlace ? RealtimeSessionMode.WebOverlay : RealtimeSessionMode.SessionSwitch,
+                    Generation = slot.NextGeneration()
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (!needStopFirst)
+            {
+                await StopSessionAsync(existing.SessionId, cancellationToken).ConfigureAwait(false);
+            }
+
+            return replacement;
+        }
+        finally
+        {
+            slot.Gate.Release();
+        }
     }
 
     public async Task<WorkerStreamAsset?> GetStreamAssetAsync(
@@ -967,19 +1828,29 @@ public sealed class RealtimeSessionManager
             return null;
         }
 
-        RealtimeSessionRecord? record = null;
-        if (_sessions.TryGetValue(sessionId, out record))
+        if (!_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? record) || record.IsStopped)
         {
-            record.LastAccessUtc = DateTime.UtcNow;
+            return null;
         }
+
+        record.LastAccessUtc = DateTime.UtcNow;
 
         WorkerStreamAsset? asset = await _worker
             .GetRealtimeStreamAssetAsync(sessionId, filename, cancellationToken)
             .ConfigureAwait(false);
 
-        if (asset is not null &&
-            record is not null &&
-            !string.IsNullOrEmpty(record.StreamToken) &&
+        if (asset is null)
+        {
+            if (filename.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(filename, "init.mp4", StringComparison.OrdinalIgnoreCase))
+            {
+                MarkSessionStoppedAndRemove(sessionId);
+            }
+
+            return null;
+        }
+
+        if (!string.IsNullOrEmpty(record.StreamToken) &&
             filename.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
         {
             string rawPlaylist = Encoding.UTF8.GetString(asset.Content);
@@ -1011,11 +1882,12 @@ public sealed class RealtimeSessionManager
             return null;
         }
 
-        RealtimeSessionRecord? record = null;
-        if (_sessions.TryGetValue(sessionId, out record))
+        if (!_sessions.TryGetValue(sessionId, out RealtimeSessionRecord? record) || record.IsStopped)
         {
-            record.LastAccessUtc = DateTime.UtcNow;
+            return null;
         }
+
+        record.LastAccessUtc = DateTime.UtcNow;
 
         if (filename.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
         {
@@ -1029,9 +1901,15 @@ public sealed class RealtimeSessionManager
                     playlistAsset.Content.Length);
         }
 
-        return await _worker
+        WorkerStreamResponse? response = await _worker
             .OpenRealtimeStreamAssetAsync(sessionId, filename, cancellationToken)
             .ConfigureAwait(false);
+        if (response is null && string.Equals(filename, "init.mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            MarkSessionStoppedAndRemove(sessionId);
+        }
+
+        return response;
     }
 
     /// <summary>
