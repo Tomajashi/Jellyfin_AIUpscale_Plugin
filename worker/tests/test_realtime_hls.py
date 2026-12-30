@@ -1007,3 +1007,53 @@ def test_frame_dedup_partial_frame_modes_and_scene_cut_override() -> None:
     assert d_std.is_duplicate(noisy) is False
     assert d_agg.is_duplicate(base) is False
     assert d_agg.is_duplicate(noisy) is True
+
+
+def test_hls_encoder_command_supports_video_only_overlay_mode(tmp_path: Path) -> None:
+    cmd_plain = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=45.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="h264_nvenc",
+        cq=22,
+        preset="p2",
+        audio_policy="none",
+        source_audio_codecs=["aac", "opus"],
+        segment_seconds=2.0,
+        gpu=None,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+    )
+    # Video-only overlay must NOT open source_path as a second input or map/encode audio.
+    assert "/media/anime.mkv" not in cmd_plain
+    assert "-c:a" not in cmd_plain
+    assert "-shortest" not in cmd_plain
+    assert "0:v:0" in cmd_plain
+
+    # With bitmap subtitle burn-in + video-only mode, source_path is opened
+    # ONLY for subtitles (no audio).
+    cmd_pgs = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=45.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="h264_nvenc",
+        cq=22,
+        preset="p2",
+        audio_policy="none",
+        source_audio_codecs=["aac", "opus"],
+        burn_subtitle_index=0,
+        segment_seconds=2.0,
+        gpu=None,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+    )
+    assert "/media/anime.mkv" in cmd_pgs
+    assert "-filter_complex" in cmd_pgs
+    assert "-c:a" not in cmd_pgs
+    assert "-shortest" not in cmd_pgs

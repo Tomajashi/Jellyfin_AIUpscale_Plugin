@@ -1,8 +1,13 @@
 using System.Security.Claims;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Sessions;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -52,6 +57,7 @@ public sealed class WebClientInjectionMiddleware
     private readonly RequestDelegate _next;
     private readonly ILogger<WebClientInjectionMiddleware> _logger;
     private readonly RealtimeSessionManager? _realtimeSessions;
+    private readonly ILibraryManager? _libraryManager;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WebClientInjectionMiddleware"/> class.
@@ -59,11 +65,13 @@ public sealed class WebClientInjectionMiddleware
     public WebClientInjectionMiddleware(
         RequestDelegate next,
         ILogger<WebClientInjectionMiddleware> logger,
-        RealtimeSessionManager? realtimeSessions = null)
+        RealtimeSessionManager? realtimeSessions = null,
+        ILibraryManager? libraryManager = null)
     {
         _next = next;
         _logger = logger;
         _realtimeSessions = realtimeSessions;
+        _libraryManager = libraryManager;
     }
 
     /// <summary>
@@ -140,6 +148,11 @@ public sealed class WebClientInjectionMiddleware
             ms["RequiresOpening"] = false;
             ms["RequiresClosing"] = false;
             ms["IsInfiniteStream"] = false;
+
+            if (session.AudioStreamIndex.HasValue)
+            {
+                ms["DefaultAudioStreamIndex"] = session.AudioStreamIndex.Value;
+            }
 
             if (session.SubtitleStreamIndex.HasValue)
             {
@@ -291,6 +304,9 @@ public sealed class WebClientInjectionMiddleware
     {
         context.Request.Headers.Remove("Accept-Encoding");
 
+        (bool hasReqAudio, int? reqAudioIndex, bool hasReqSub, int? reqSubIndex) =
+            await TryReadPlaybackInfoTrackSelectionAsync(context).ConfigureAwait(false);
+
         Stream originalBody = context.Response.Body;
         using var buffer = new MemoryStream();
         context.Response.Body = buffer;
@@ -319,6 +335,15 @@ public sealed class WebClientInjectionMiddleware
             {
                 await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
                 return;
+            }
+
+            if (hasReqAudio || hasReqSub)
+            {
+                activeSession = await ReconcileTrackSelectionForSessionAsync(
+                    activeSession,
+                    hasReqAudio ? reqAudioIndex : activeSession.AudioStreamIndex,
+                    hasReqSub ? reqSubIndex : activeSession.SubtitleStreamIndex,
+                    context.RequestAborted).ConfigureAwait(false);
             }
 
             string rawJson = await new StreamReader(buffer, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true)
@@ -362,6 +387,176 @@ public sealed class WebClientInjectionMiddleware
         {
             context.Response.Body = originalBody;
         }
+    }
+
+    private async Task<RealtimeSessionRecord> ReconcileTrackSelectionForSessionAsync(
+        RealtimeSessionRecord activeSession,
+        int? targetAudioIndex,
+        int? targetSubIndex,
+        CancellationToken cancellationToken)
+    {
+        int? normalizedAudio = targetAudioIndex is >= 0 ? targetAudioIndex : null;
+        int? normalizedSub = targetSubIndex is >= 0 ? targetSubIndex : null;
+
+        bool audioChanged = normalizedAudio != activeSession.AudioStreamIndex;
+        bool subChanged = normalizedSub != activeSession.SubtitleStreamIndex;
+        if (!audioChanged && !subChanged)
+        {
+            return activeSession;
+        }
+
+        if (_libraryManager is null || _realtimeSessions is null)
+        {
+            activeSession.SubtitleStreamIndex = normalizedSub;
+            return activeSession;
+        }
+
+        BaseItem? item = _libraryManager.GetItemById(activeSession.ItemId);
+        if (item is null || string.IsNullOrWhiteSpace(item.Path))
+        {
+            activeSession.SubtitleStreamIndex = normalizedSub;
+            return activeSession;
+        }
+
+        IReadOnlyList<MediaStream> itemStreams = item.GetMediaStreams();
+        (int? audioOrdinal, int? burnSubOrdinal, int? burnedSubStreamIndex, _) =
+            RealtimeSessionManager.ResolveStreamMappings(itemStreams, normalizedAudio, normalizedSub);
+
+        bool burnSubChanged = burnedSubStreamIndex != activeSession.BurnedSubtitleStreamIndex;
+        if (!audioChanged && !burnSubChanged)
+        {
+            // Pure text/ASS subtitle switch: update index without restarting the GPU worker!
+            activeSession.SubtitleStreamIndex = normalizedSub;
+            return activeSession;
+        }
+
+        try
+        {
+            MediaStream? videoStream = itemStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
+            var metrics = new SourceVideoMetrics
+            {
+                Width = videoStream?.Width ?? item.Width,
+                Height = videoStream?.Height ?? item.Height,
+                Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
+                BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
+            };
+
+            RealtimeSessionRecord updated = await _realtimeSessions.ReconfigureSessionTracksAsync(
+                activeSession,
+                ContentMetadataSnapshot.FromBaseItem(item),
+                metrics,
+                normalizedAudio,
+                audioOrdinal,
+                normalizedSub,
+                burnSubOrdinal,
+                burnedSubStreamIndex,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            _logger.LogInformation(
+                "Gracefully switched real-time AI upscale session for item {ItemId} (audio={Audio}, subtitle={Sub}, burnedSub={BurnSub}) at {StartSec:0.1f}s -> session {SessionId}.",
+                updated.ItemId,
+                updated.AudioStreamIndex,
+                updated.SubtitleStreamIndex,
+                updated.BurnedSubtitleStreamIndex,
+                updated.StartSeconds,
+                updated.SessionId);
+            return updated;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to reconfigure tracks on real-time session {SessionId}; keeping existing stream.",
+                activeSession.SessionId);
+            activeSession.SubtitleStreamIndex = normalizedSub;
+            return activeSession;
+        }
+    }
+
+    internal static async Task<(bool HasAudio, int? AudioStreamIndex, bool HasSubtitle, int? SubtitleStreamIndex)>
+        TryReadPlaybackInfoTrackSelectionAsync(HttpContext context)
+    {
+        bool hasAudio = false;
+        int? audioIdx = null;
+        bool hasSub = false;
+        int? subIdx = null;
+
+        if (TryParseQueryInt(context.Request.Query, "AudioStreamIndex", out int qAudio))
+        {
+            hasAudio = true;
+            audioIdx = qAudio >= 0 ? qAudio : null;
+        }
+
+        if (TryParseQueryInt(context.Request.Query, "SubtitleStreamIndex", out int qSub))
+        {
+            hasSub = true;
+            subIdx = qSub >= 0 ? qSub : null;
+        }
+
+        if (HttpMethods.IsPost(context.Request.Method) &&
+            context.Request.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true &&
+            context.Request.Body is not null)
+        {
+            try
+            {
+                context.Request.EnableBuffering();
+                using var reader = new StreamReader(context.Request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                string bodyText = await reader.ReadToEndAsync(context.RequestAborted).ConfigureAwait(false);
+                context.Request.Body.Position = 0;
+
+                if (!string.IsNullOrWhiteSpace(bodyText))
+                {
+                    using JsonDocument doc = JsonDocument.Parse(bodyText);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                        {
+                            if (!hasAudio &&
+                                string.Equals(prop.Name, "AudioStreamIndex", StringComparison.OrdinalIgnoreCase) &&
+                                prop.Value.ValueKind == JsonValueKind.Number &&
+                                prop.Value.TryGetInt32(out int bodyAudio))
+                            {
+                                hasAudio = true;
+                                audioIdx = bodyAudio >= 0 ? bodyAudio : null;
+                            }
+                            else if (!hasSub &&
+                                string.Equals(prop.Name, "SubtitleStreamIndex", StringComparison.OrdinalIgnoreCase) &&
+                                prop.Value.ValueKind == JsonValueKind.Number &&
+                                prop.Value.TryGetInt32(out int bodySub))
+                            {
+                                hasSub = true;
+                                subIdx = bodySub >= 0 ? bodySub : null;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                if (context.Request.Body.CanSeek)
+                {
+                    context.Request.Body.Position = 0;
+                }
+            }
+        }
+
+        return (hasAudio, audioIdx, hasSub, subIdx);
+    }
+
+    private static bool TryParseQueryInt(IQueryCollection query, string key, out int value)
+    {
+        value = 0;
+        foreach (KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues> kv in query)
+        {
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(kv.Value.FirstOrDefault(), out int parsed))
+            {
+                value = parsed;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static Guid? ResolveAuthenticatedUserId(HttpContext context)

@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.AIUpscale.Sessions;
@@ -36,6 +37,8 @@ public sealed class StartRealtimeUpscaleRequest
     public string? AudioPolicy { get; set; }
 
     public string? MediaSourceId { get; set; }
+
+    public int? AudioStreamIndex { get; set; }
 
     public int? AudioStreamOrdinal { get; set; }
 
@@ -95,7 +98,14 @@ public sealed class RealtimeSessionRecord
 
     public string Precision { get; init; } = "auto";
 
+    public string Deinterlace { get; init; } = "auto";
+
     public string DedupMode { get; init; } = "auto";
+
+    public string AudioPolicy { get; init; } = "copy";
+
+    [JsonIgnore]
+    public string SourcePath { get; init; } = string.Empty;
 
     public string? WorkerName { get; init; }
 
@@ -103,7 +113,9 @@ public sealed class RealtimeSessionRecord
 
     public string? MediaSourceId { get; init; }
 
-    public int? SubtitleStreamIndex { get; init; }
+    public int? AudioStreamIndex { get; set; }
+
+    public int? SubtitleStreamIndex { get; set; }
 
     public int? BurnedSubtitleStreamIndex { get; init; }
 
@@ -395,6 +407,116 @@ public sealed class RealtimeSessionManager
     }
 
     /// <summary>
+    /// Resolves embedded FFmpeg stream ordinals for the selected audio track and bitmap subtitle track,
+    /// plus the full list of embedded bitmap subtitle indices (PGS / VobSub / DVB) on the item.
+    /// </summary>
+    public static (int? AudioOrdinal, int? BurnSubtitleOrdinal, int? BurnedSubtitleStreamIndex, List<int> BitmapSubtitleIndices) ResolveStreamMappings(
+        IReadOnlyList<MediaStream> streams,
+        int? audioStreamIndex,
+        int? subtitleStreamIndex)
+    {
+        int? audioOrdinal = ResolveEmbeddedStreamOrdinal(streams, MediaStreamType.Audio, audioStreamIndex);
+        int? burnSubOrdinal = null;
+        int? burnedSubStreamIndex = null;
+        var bitmapIndices = new List<int>();
+
+        foreach (MediaStream sub in streams)
+        {
+            if (sub.Type != MediaStreamType.Subtitle || sub.IsExternal)
+            {
+                continue;
+            }
+
+            bool isBitmap = !sub.IsTextSubtitleStream &&
+                ResolveSubtitleDeliveryFormat(sub.Codec) is null;
+            if (isBitmap)
+            {
+                bitmapIndices.Add(sub.Index);
+            }
+        }
+
+        if (subtitleStreamIndex.HasValue && subtitleStreamIndex.Value >= 0 &&
+            bitmapIndices.Contains(subtitleStreamIndex.Value))
+        {
+            burnSubOrdinal = ResolveEmbeddedStreamOrdinal(streams, MediaStreamType.Subtitle, subtitleStreamIndex);
+            if (burnSubOrdinal.HasValue)
+            {
+                burnedSubStreamIndex = subtitleStreamIndex.Value;
+            }
+        }
+
+        return (audioOrdinal, burnSubOrdinal, burnedSubStreamIndex, bitmapIndices);
+    }
+
+    /// <summary>
+    /// Maps a Jellyfin global stream index to its 0-based embedded ordinal within FFmpeg's stream type.
+    /// </summary>
+    public static int? ResolveEmbeddedStreamOrdinal(
+        IReadOnlyList<MediaStream> streams,
+        MediaStreamType streamType,
+        int? jellyfinStreamIndex)
+    {
+        if (!jellyfinStreamIndex.HasValue || jellyfinStreamIndex.Value < 0)
+        {
+            return null;
+        }
+
+        int ordinal = 0;
+        foreach (MediaStream s in streams)
+        {
+            if (s.Type != streamType || s.IsExternal)
+            {
+                continue;
+            }
+
+            if (s.Index == jellyfinStreamIndex.Value)
+            {
+                return ordinal;
+            }
+
+            ordinal++;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Selects a video codec compatible with the client's supported MSE codecs when in-place Web overlay
+    /// playback is requested, preventing unnecessary session-switch fallbacks.
+    /// </summary>
+    public static string ResolvePreferredCodec(
+        string? requestedCodec,
+        string? configuredCodec,
+        IReadOnlyList<string>? clientSupportedCodecs)
+    {
+        string candidate = !string.IsNullOrWhiteSpace(requestedCodec)
+            ? requestedCodec.Trim()
+            : (string.IsNullOrWhiteSpace(configuredCodec) ? "h264_nvenc" : configuredCodec.Trim());
+
+        if (clientSupportedCodecs is null || clientSupportedCodecs.Count == 0)
+        {
+            return candidate;
+        }
+
+        if (clientSupportedCodecs.Any(c => string.Equals(c, candidate, StringComparison.OrdinalIgnoreCase)))
+        {
+            return candidate;
+        }
+
+        // Prefer H.264 NVENC first when falling back to a browser-MSE-supported codec for broadest reliability.
+        string? h264 = clientSupportedCodecs.FirstOrDefault(c =>
+            c.Contains("h264", StringComparison.OrdinalIgnoreCase) ||
+            c.Contains("264", StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrWhiteSpace(h264))
+        {
+            return h264.Trim();
+        }
+
+        string? firstValid = clientSupportedCodecs.FirstOrDefault(c => !string.IsNullOrWhiteSpace(c));
+        return !string.IsNullOrWhiteSpace(firstValid) ? firstValid.Trim() : candidate;
+    }
+
+    /// <summary>
     /// Computes safe target bounds from client screen size without ever downscaling below source height.
     /// </summary>
     public static (int TargetWidth, int TargetHeight) ResolveTargetResolution(
@@ -522,6 +644,14 @@ public sealed class RealtimeSessionManager
                 config.AnimationRealtimeFrameMode,
                 cls.ContentClass == ContentClass.Animation);
 
+            string resolvedAudioPolicy = !string.IsNullOrWhiteSpace(request.AudioPolicy)
+                ? request.AudioPolicy.Trim().ToLowerInvariant()
+                : "copy";
+            if (resolvedAudioPolicy is not ("copy" or "aac" or "none"))
+            {
+                resolvedAudioPolicy = "copy";
+            }
+
             var workerReq = new WorkerStartSessionRequest
             {
                 SourcePath = sourcePath,
@@ -534,7 +664,7 @@ public sealed class RealtimeSessionManager
                 Codec = resolvedCodec,
                 Cq = Math.Clamp(config.DefaultCq + 2, 14, 34),
                 Preset = "p2",
-                AudioPolicy = string.IsNullOrWhiteSpace(request.AudioPolicy) ? "copy" : request.AudioPolicy,
+                AudioPolicy = resolvedAudioPolicy,
                 AudioStreamIndex = request.AudioStreamOrdinal,
                 BurnSubtitleIndex = request.BurnSubtitleOrdinal,
                 GpuIndex = gpuIndex,
@@ -556,10 +686,14 @@ public sealed class RealtimeSessionManager
                 ModelExplanation = explanation,
                 Codec = resolvedCodec,
                 Precision = resolvedPrecision,
+                Deinterlace = resolvedDeinterlace,
                 DedupMode = resolvedDedupMode,
+                AudioPolicy = resolvedAudioPolicy,
+                SourcePath = sourcePath,
                 WorkerName = info.WorkerName,
                 WorkerUrl = info.WorkerUrl,
                 MediaSourceId = request.MediaSourceId,
+                AudioStreamIndex = request.AudioStreamIndex,
                 SubtitleStreamIndex = request.SubtitleStreamIndex,
                 BurnedSubtitleStreamIndex = request.BurnedSubtitleStreamIndex,
                 OutputWidth = info.OutputWidth,
@@ -695,6 +829,68 @@ public sealed class RealtimeSessionManager
             _logger.LogWarning(ex, "Error stopping real-time session {SessionId} on worker.", sessionId);
             return existed;
         }
+    }
+
+    /// <summary>
+    /// Seamlessly restarts a session-switched real-time stream (e.g. JMP / mpv) at its current absolute
+    /// movie timestamp when the user changes audio language or bitmap subtitles via <c>PlaybackInfo</c>.
+    /// </summary>
+    public async Task<RealtimeSessionRecord> ReconfigureSessionTracksAsync(
+        RealtimeSessionRecord existing,
+        ContentMetadataSnapshot metadata,
+        SourceVideoMetrics sourceMetrics,
+        int? audioStreamIndex,
+        int? audioStreamOrdinal,
+        int? subtitleStreamIndex,
+        int? burnSubtitleOrdinal,
+        int? burnedSubtitleStreamIndex,
+        long? overridePositionTicks = null,
+        string? overrideAudioPolicy = null,
+        bool? overrideUsesInPlacePlayer = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(existing);
+        if (string.IsNullOrWhiteSpace(existing.SourcePath))
+        {
+            throw new InvalidOperationException("Cannot reconfigure a real-time session without a source path.");
+        }
+
+        long resumeTicks = overridePositionTicks is > 0
+            ? overridePositionTicks.Value
+            : (existing.LastReportedAbsoluteTicks > 0
+                ? existing.LastReportedAbsoluteTicks
+                : existing.StartPositionTicks);
+
+        await StopSessionAsync(existing.SessionId, cancellationToken).ConfigureAwait(false);
+
+        return await StartSessionAsync(
+            existing.ItemId,
+            existing.SourcePath,
+            existing.UserId,
+            metadata,
+            sourceMetrics,
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = existing.ItemId,
+                PositionTicks = resumeTicks,
+                TargetWidth = existing.OutputWidth,
+                TargetHeight = existing.OutputHeight,
+                ModelId = existing.ModelId,
+                Codec = existing.Codec,
+                Precision = existing.Precision,
+                Deinterlace = existing.Deinterlace,
+                DedupMode = existing.DedupMode,
+                AudioPolicy = overrideAudioPolicy ?? existing.AudioPolicy,
+                MediaSourceId = existing.MediaSourceId,
+                AudioStreamIndex = audioStreamIndex,
+                AudioStreamOrdinal = audioStreamOrdinal,
+                SubtitleStreamIndex = subtitleStreamIndex,
+                BurnSubtitleOrdinal = burnSubtitleOrdinal,
+                BurnedSubtitleStreamIndex = burnedSubtitleStreamIndex,
+                RunTimeTicks = existing.RunTimeTicks,
+                UsesInPlacePlayer = overrideUsesInPlacePlayer ?? existing.UsesInPlacePlayer
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<WorkerStreamAsset?> GetStreamAssetAsync(

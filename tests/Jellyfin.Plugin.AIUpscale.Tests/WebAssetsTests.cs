@@ -37,6 +37,12 @@ public class WebAssetsTests
         Assert.Contains("aiu-queue-hide-btn", jsText);
         Assert.Contains("aiupscale-queue-restore", jsText);
         Assert.Contains("aiupscale.queueHidden", jsText);
+        Assert.Contains("attachOverlay", jsText);
+        Assert.Contains("aiu-overlay-video", jsText);
+        Assert.Contains("aiu-subtitle-mirror", jsText);
+        Assert.Contains("getBrowserSupportedVideoCodecs", jsText);
+        Assert.Contains("installPlaybackNetworkObserver", jsText);
+        Assert.Contains("rebindOriginalVideo", jsText);
 
         (byte[] Content, string ContentType)? css = WebAssetProvider.ReadEmbeddedAsset("aiupscale.css");
         Assert.NotNull(css);
@@ -48,6 +54,8 @@ public class WebAssetsTests
         Assert.Contains(".aiu-modal", cssText);
         Assert.Contains(".aiu-queue-restore-btn", cssText);
         Assert.Contains(".aiu-queue-icon-btn", cssText);
+        Assert.Contains(".aiu-overlay-video", cssText);
+        Assert.Contains(".aiu-subtitle-mirror", cssText);
         // Guard against Qt6 WebEngine / AMD GPU texture leaks over live libmpv playback
         Assert.DoesNotContain("backdrop-filter", cssText, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("@keyframes", cssText, StringComparison.OrdinalIgnoreCase);

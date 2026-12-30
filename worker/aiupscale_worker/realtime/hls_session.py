@@ -59,7 +59,7 @@ class RealtimeSessionRequest(BaseModel):
     codec: AllowedCodec = "h264_nvenc"
     cq: int = Field(default=22, ge=10, le=40)
     preset: AllowedPreset = "p2"
-    audio_policy: Literal["copy", "aac"] = "copy"
+    audio_policy: Literal["copy", "aac", "none"] = "copy"
     audio_stream_index: int | None = Field(default=None, ge=0)
     burn_subtitle_index: int | None = Field(default=None, ge=0)
     segment_seconds: float = Field(default=2.0, ge=1.0, le=10.0)
@@ -134,7 +134,7 @@ def build_hls_encoder_command(
         )
     preset = normalized_preset
 
-    has_audio = len(source_audio_codecs) > 0
+    has_audio = audio_policy != "none" and len(source_audio_codecs) > 0
     burn_subs = burn_subtitle_index is not None and burn_subtitle_index >= 0
     use_cuda_overlay = bool(burn_subs and is_nvenc and input_pix_fmt == "nv12" and gpu is not None)
 

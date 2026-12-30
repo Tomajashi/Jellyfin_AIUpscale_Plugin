@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
@@ -7,6 +8,10 @@ using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Injection;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -216,6 +221,9 @@ public class FileTransformationTests
 
     private sealed class MinimalRealtimeWorker : IWorkerClient
     {
+        private int _seq;
+        public List<WorkerStartSessionRequest> Started { get; } = [];
+        public List<string> Stopped { get; } = [];
         public Task<WorkerHealthResponse> GetHealthAsync(CancellationToken ct = default) => Task.FromResult(new WorkerHealthResponse { Status = "ok" });
         public Task<bool> IsHealthyAsync(CancellationToken ct = default) => Task.FromResult(true);
         public Task<WorkerGpuStatusResponse> GetGpuStatusAsync(bool probeEncoders = false, CancellationToken ct = default) => Task.FromResult(new WorkerGpuStatusResponse());
@@ -233,17 +241,55 @@ public class FileTransformationTests
         public Task<bool> CancelBatchJobAsync(string jobId, bool deleteCache = false, CancellationToken ct = default) => Task.FromResult(true);
         public Task<WorkerVisualClassificationResult> ClassifyVisualAsync(string videoPath, int numSamples = 8, CancellationToken ct = default) => Task.FromResult(new WorkerVisualClassificationResult());
         public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(WorkerStartSessionRequest request, CancellationToken ct = default)
-            => Task.FromResult(new WorkerRealtimeSessionInfo
+        {
+            Started.Add(request);
+            return Task.FromResult(new WorkerRealtimeSessionInfo
             {
-                SessionId = "rt-mw-1",
+                SessionId = $"rt-mw-{++_seq}",
                 ModelId = request.ModelId,
                 OutputWidth = request.TargetWidth ?? 1920,
                 OutputHeight = request.TargetHeight,
+                StartSeconds = request.StartSeconds,
                 State = "streaming"
             });
+        }
         public Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(string sessionId, double positionSeconds, CancellationToken ct = default) => Task.FromResult<WorkerRealtimeSessionInfo?>(null);
-        public Task<bool> StopRealtimeSessionAsync(string sessionId, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> StopRealtimeSessionAsync(string sessionId, CancellationToken ct = default)
+        {
+            Stopped.Add(sessionId);
+            return Task.FromResult(true);
+        }
         public Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(string sessionId, string filename, CancellationToken ct = default) => Task.FromResult<WorkerStreamAsset?>(null);
+    }
+
+    private sealed class TrackTestMovie : Movie
+    {
+        public override List<MediaStream> GetMediaStreams() =>
+        [
+            new() { Index = 0, Type = MediaStreamType.Video, Width = 1280, Height = 720, AverageFrameRate = 24f },
+            new() { Index = 1, Type = MediaStreamType.Audio, Codec = "aac", Language = "jpn" },
+            new() { Index = 2, Type = MediaStreamType.Audio, Codec = "aac", Language = "eng" },
+            new() { Index = 3, Type = MediaStreamType.Subtitle, Codec = "ass", Language = "eng" },
+            new() { Index = 4, Type = MediaStreamType.Subtitle, Codec = "pgssub", Language = "jpn" }
+        ];
+    }
+
+    private class MiddlewareProxyStub : DispatchProxy
+    {
+        private Func<MethodInfo, object?[]?, object?> _handler = (_, _) => null;
+
+        public static T Create<T>(Func<MethodInfo, object?[]?, object?> handler) where T : class
+        {
+            object proxy = Create<T, MiddlewareProxyStub>();
+            ((MiddlewareProxyStub)proxy)._handler = handler;
+            return (T)proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            ArgumentNullException.ThrowIfNull(targetMethod);
+            return _handler(targetMethod, args);
+        }
     }
 
     [Fact]
@@ -340,5 +386,120 @@ public class FileTransformationTests
         await middleware.InvokeAsync(ctxInPlace);
         string respInPlace = Encoding.UTF8.GetString(bodyInPlace.ToArray());
         Assert.Equal(originalPayload, respInPlace);
+    }
+
+    [Fact]
+    public async Task WebClientInjectionMiddleware_GracefullySwitchesAudioLanguageAndSubtitlesOnPlaybackInfo()
+    {
+        var worker = new MinimalRealtimeWorker();
+        var config = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 2 };
+        var sessionMgr = new RealtimeSessionManager(
+            worker,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            () => config,
+            NullLogger<RealtimeSessionManager>.Instance);
+
+        Guid itemId = Guid.NewGuid();
+        Guid userId = Guid.NewGuid();
+        var movie = new TrackTestMovie
+        {
+            Id = itemId,
+            Name = "Dual Audio Anime",
+            Path = "/media/anime/ep1.mkv",
+            RunTimeTicks = TimeSpan.FromMinutes(24).Ticks
+        };
+
+        ILibraryManager libMgr = MiddlewareProxyStub.Create<ILibraryManager>((m, args) =>
+            m.Name == nameof(ILibraryManager.GetItemById) && args?.Length == 1 && args[0] is Guid g && g == itemId
+                ? movie
+                : null);
+
+        RealtimeSessionRecord initial = await sessionMgr.StartSessionAsync(
+            itemId,
+            movie.Path,
+            userId,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = itemId,
+                ModelId = "lanczos_2x",
+                AudioStreamIndex = 1,
+                AudioStreamOrdinal = 0,
+                SubtitleStreamIndex = null,
+                PositionTicks = TimeSpan.FromMinutes(5).Ticks,
+                RunTimeTicks = movie.RunTimeTicks!.Value,
+                UsesInPlacePlayer = false
+            });
+        initial.LastReportedAbsoluteTicks = TimeSpan.FromMinutes(8).Ticks;
+        Assert.Single(worker.Started);
+
+        const string playbackInfoJson = """
+            {"MediaSources":[{"Id":"abc","SupportsDirectPlay":true,"SupportsTranscoding":true,"TranscodingUrl":null,"MediaStreams":[
+              {"Index":0,"Type":"Video","Codec":"h264","Width":1280,"Height":720},
+              {"Index":1,"Type":"Audio","Codec":"aac","Language":"jpn"},
+              {"Index":2,"Type":"Audio","Codec":"aac","Language":"eng"},
+              {"Index":3,"Type":"Subtitle","Codec":"ass","Language":"eng","IsTextSubtitleStream":true},
+              {"Index":4,"Type":"Subtitle","Codec":"pgssub","Language":"jpn","IsTextSubtitleStream":false}
+            ]}]}
+            """;
+
+        var middleware = new WebClientInjectionMiddleware(
+            async ctx =>
+            {
+                ctx.User = new ClaimsPrincipal(new ClaimsIdentity(
+                    [new Claim("Jellyfin-UserId", userId.ToString("N"))],
+                    "JellyfinAuth"));
+                ctx.Response.StatusCode = StatusCodes.Status200OK;
+                ctx.Response.ContentType = "application/json; charset=utf-8";
+                await ctx.Response.WriteAsync(playbackInfoJson);
+            },
+            NullLogger<WebClientInjectionMiddleware>.Instance,
+            sessionMgr,
+            libMgr);
+
+        // 1. Switching to text ASS subtitle (index 3) must NOT restart the GPU worker!
+        var ctxTextSub = new DefaultHttpContext();
+        ctxTextSub.Request.Method = HttpMethods.Post;
+        ctxTextSub.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxTextSub.Request.QueryString = new QueryString("?AudioStreamIndex=1&SubtitleStreamIndex=3");
+        using var respTextSubBody = new MemoryStream();
+        ctxTextSub.Response.Body = respTextSubBody;
+        await middleware.InvokeAsync(ctxTextSub);
+        Assert.Single(worker.Started); // Still 1 session — no restart!
+        JsonObject root1 = JsonNode.Parse(Encoding.UTF8.GetString(respTextSubBody.ToArray()))!.AsObject();
+        JsonObject ms1 = root1["MediaSources"]!.AsArray()[0]!.AsObject();
+        Assert.Equal(3, ms1["DefaultSubtitleStreamIndex"]!.GetValue<int>());
+        Assert.Contains("rt-mw-1", ms1["TranscodingUrl"]!.GetValue<string>(), StringComparison.Ordinal);
+
+        // 2. Switching audio language (1 -> 2) gracefully reconfigures worker at 8:00 with audio ordinal 1!
+        var ctxAudioSwitch = new DefaultHttpContext();
+        ctxAudioSwitch.Request.Method = HttpMethods.Post;
+        ctxAudioSwitch.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxAudioSwitch.Request.ContentType = "application/json";
+        ctxAudioSwitch.Request.Body = new MemoryStream("{\"AudioStreamIndex\":2,\"SubtitleStreamIndex\":3}"u8.ToArray());
+        using var respAudioBody = new MemoryStream();
+        ctxAudioSwitch.Response.Body = respAudioBody;
+        await middleware.InvokeAsync(ctxAudioSwitch);
+        Assert.Equal(2, worker.Started.Count);
+        Assert.Equal(1, worker.Started[1].AudioStreamIndex); // embedded ordinal 1 = English audio
+        Assert.Equal(480.0, worker.Started[1].StartSeconds); // preserved 8:00 movie timestamp
+        Assert.Contains("rt-mw-1", worker.Stopped);
+        JsonObject root2 = JsonNode.Parse(Encoding.UTF8.GetString(respAudioBody.ToArray()))!.AsObject();
+        JsonObject ms2 = root2["MediaSources"]!.AsArray()[0]!.AsObject();
+        Assert.Equal(2, ms2["DefaultAudioStreamIndex"]!.GetValue<int>());
+        Assert.Contains("rt-mw-2", ms2["TranscodingUrl"]!.GetValue<string>(), StringComparison.Ordinal);
+
+        // 3. Switching to PGS bitmap subtitle (index 4) reconfigures worker with BurnSubtitleIndex=1!
+        var ctxPgsSwitch = new DefaultHttpContext();
+        ctxPgsSwitch.Request.Method = HttpMethods.Post;
+        ctxPgsSwitch.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
+        ctxPgsSwitch.Request.QueryString = new QueryString("?AudioStreamIndex=2&SubtitleStreamIndex=4");
+        using var respPgsBody = new MemoryStream();
+        ctxPgsSwitch.Response.Body = respPgsBody;
+        await middleware.InvokeAsync(ctxPgsSwitch);
+        Assert.Equal(3, worker.Started.Count);
+        Assert.Equal(1, worker.Started[2].BurnSubtitleIndex); // 0=ass(idx3), 1=pgssub(idx4)
     }
 }

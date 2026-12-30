@@ -506,14 +506,19 @@ public class AIUpscaleControllerSecurityTests : IDisposable
                 TargetHeight = 1080,
                 PositionTicks = startTicks,
                 PositionIsAbsolute = true,
-                PreferInPlaceSwap = true
+                PreferInPlaceSwap = true,
+                AudioPolicy = "none",
+                SupportedCodecs = ["h264_nvenc"]
             },
             CancellationToken.None);
 
         SwitchPlaybackResultDto switchDto = Assert.IsType<SwitchPlaybackResultDto>(
             Assert.IsType<OkObjectResult>(switchRes.Result).Value);
         Assert.True(switchDto.InPlaceSwapReady);
+        Assert.True(switchDto.VideoOnlyOverlay);
+        Assert.False(switchDto.HasAudio);
         Assert.False(switchDto.SwitchedViaSession);
+        Assert.Equal("h264_nvenc", switchDto.Codec);
         Assert.Equal(startTicks, switchDto.PositionTicks);
         Assert.Equal(720.0, switchDto.StartSeconds);
         Assert.Equal(movie.RunTimeTicks, switchDto.RunTimeTicks);
@@ -521,6 +526,7 @@ public class AIUpscaleControllerSecurityTests : IDisposable
 
         RealtimeSessionRecord stored = sessionManager.GetSession(switchDto.SessionId)!;
         Assert.True(stored.UsesInPlacePlayer);
+        Assert.Equal("none", stored.AudioPolicy);
 
         // Changing options mid-stream while in-place must NOT double-add StartSeconds
         long secondPos = TimeSpan.FromMinutes(15).Ticks;

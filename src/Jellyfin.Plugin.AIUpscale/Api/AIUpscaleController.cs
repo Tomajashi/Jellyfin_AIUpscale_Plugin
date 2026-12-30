@@ -1772,6 +1772,13 @@ public class AIUpscaleController : ControllerBase
         }
 
         BaseItem? libraryItem = _libraryManager.GetItemById(itemId);
+        IReadOnlyList<MediaStream> itemStreams = libraryItem is not null ? libraryItem.GetMediaStreams() : [];
+        int? currentSubIndex = session.PlayState?.SubtitleStreamIndex;
+        (_, _, int? currentBurnSubIndex, List<int> bitmapSubIndices) = RealtimeSessionManager.ResolveStreamMappings(
+            itemStreams,
+            session.PlayState?.AudioStreamIndex,
+            currentSubIndex);
+
         SourceVideoMetrics metrics = libraryItem is not null
             ? ExtractSourceMetrics(libraryItem)
             : new SourceVideoMetrics
@@ -1805,7 +1812,9 @@ public class AIUpscaleController : ControllerBase
             IsPaused = session.PlayState?.IsPaused ?? false,
             MediaSourceId = mediaSourceId,
             AudioStreamIndex = session.PlayState?.AudioStreamIndex,
-            SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
+            SubtitleStreamIndex = currentSubIndex,
+            ActiveSubtitleIsBitmap = currentBurnSubIndex.HasValue,
+            BitmapSubtitleIndices = bitmapSubIndices,
             IsAiUpscaleActive = isAiActive,
             UsesInPlacePlayer = activeRt?.UsesInPlacePlayer ?? false,
             ActiveRealtimeSession = activeRt,
@@ -1925,30 +1934,26 @@ public class AIUpscaleController : ControllerBase
 
         string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId);
         int? activeAudioIndex = session?.PlayState?.AudioStreamIndex;
-        int? activeSubIndex = session?.PlayState?.SubtitleStreamIndex;
+        int? rawSubIndex = request.SubtitleStreamIndex.HasValue
+            ? (request.SubtitleStreamIndex.Value >= 0 ? request.SubtitleStreamIndex.Value : null)
+            : session?.PlayState?.SubtitleStreamIndex;
+        int? activeSubIndex = rawSubIndex is >= 0 ? rawSubIndex : null;
 
         IReadOnlyList<MediaStream> itemStreams = item.GetMediaStreams();
         bool hasAudio = itemStreams.Any(s => s.Type == MediaStreamType.Audio);
-        int? audioOrdinal = ResolveEmbeddedStreamOrdinal(itemStreams, MediaStreamType.Audio, activeAudioIndex);
-        int? burnSubOrdinal = null;
-        int? burnedSubStreamIndex = null;
+        (int? audioOrdinal, int? burnSubOrdinal, int? burnedSubStreamIndex, List<int> bitmapSubIndices) =
+            RealtimeSessionManager.ResolveStreamMappings(itemStreams, activeAudioIndex, activeSubIndex);
 
-        if (activeSubIndex.HasValue)
-        {
-            MediaStream? selectedSub = itemStreams.FirstOrDefault(s =>
-                s.Type == MediaStreamType.Subtitle && s.Index == activeSubIndex.Value);
-            if (selectedSub is not null &&
-                !selectedSub.IsExternal &&
-                !selectedSub.IsTextSubtitleStream &&
-                RealtimeSessionManager.ResolveSubtitleDeliveryFormat(selectedSub.Codec) is null)
-            {
-                burnSubOrdinal = ResolveEmbeddedStreamOrdinal(itemStreams, MediaStreamType.Subtitle, activeSubIndex);
-                if (burnSubOrdinal.HasValue)
-                {
-                    burnedSubStreamIndex = activeSubIndex.Value;
-                }
-            }
-        }
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        string effectiveCodec = RealtimeSessionManager.ResolvePreferredCodec(
+            request.Codec,
+            config.RealtimeCodec,
+            request.PreferInPlaceSwap ? request.SupportedCodecs : null);
+
+        string effectiveAudioPolicy = request.PreferInPlaceSwap &&
+            string.Equals(request.AudioPolicy, "none", StringComparison.OrdinalIgnoreCase)
+            ? "none"
+            : "copy";
 
         long runTimeTicks = item.RunTimeTicks ?? session?.NowPlayingItem?.RunTimeTicks ?? 0;
 
@@ -1968,11 +1973,13 @@ public class AIUpscaleController : ControllerBase
                     TargetWidth = request.TargetWidth,
                     TargetHeight = request.TargetHeight,
                     ModelId = request.ModelId,
-                    Codec = request.Codec,
+                    Codec = effectiveCodec,
                     Precision = request.Precision,
                     Deinterlace = request.Deinterlace,
                     DedupMode = request.DedupMode,
+                    AudioPolicy = effectiveAudioPolicy,
                     MediaSourceId = realMediaSourceId ?? item.Id.ToString("N"),
+                    AudioStreamIndex = activeAudioIndex,
                     AudioStreamOrdinal = audioOrdinal,
                     SubtitleStreamIndex = activeSubIndex,
                     BurnSubtitleOrdinal = burnSubOrdinal,
@@ -2039,7 +2046,10 @@ public class AIUpscaleController : ControllerBase
             PositionTicks = absoluteSourceTicks,
             StartSeconds = rtRecord.StartSeconds,
             RunTimeTicks = rtRecord.RunTimeTicks,
-            HasAudio = hasAudio,
+            HasAudio = !string.Equals(effectiveAudioPolicy, "none", StringComparison.OrdinalIgnoreCase) && hasAudio,
+            VideoOnlyOverlay = string.Equals(effectiveAudioPolicy, "none", StringComparison.OrdinalIgnoreCase),
+            BurnedSubtitleStreamIndex = burnedSubStreamIndex,
+            BitmapSubtitleIndices = bitmapSubIndices,
             TargetWidth = rtRecord.OutputWidth,
             TargetHeight = rtRecord.OutputHeight,
             ModelId = rtRecord.ModelId,
@@ -2088,6 +2098,31 @@ public class AIUpscaleController : ControllerBase
         if (session is null)
         {
             return NotFound(new { error = "No active Jellyfin playback session found for fallback switch." });
+        }
+
+        if (string.Equals(rtRecord.AudioPolicy, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            BaseItem? fallbackItem = _libraryManager.GetItemById(rtRecord.ItemId);
+            if (fallbackItem is not null && !string.IsNullOrWhiteSpace(fallbackItem.Path))
+            {
+                IReadOnlyList<MediaStream> fbStreams = fallbackItem.GetMediaStreams();
+                int? fbAudioIndex = session.PlayState?.AudioStreamIndex ?? rtRecord.AudioStreamIndex;
+                int? fbSubIndex = session.PlayState?.SubtitleStreamIndex ?? rtRecord.SubtitleStreamIndex;
+                (int? fbAudioOrd, int? fbBurnOrd, int? fbBurnIdx, _) =
+                    RealtimeSessionManager.ResolveStreamMappings(fbStreams, fbAudioIndex, fbSubIndex);
+                rtRecord = await _sessionManager.ReconfigureSessionTracksAsync(
+                    rtRecord,
+                    ContentMetadataSnapshot.FromBaseItem(fallbackItem),
+                    ExtractSourceMetrics(fallbackItem),
+                    fbAudioIndex,
+                    fbAudioOrd,
+                    fbSubIndex,
+                    fbBurnOrd,
+                    fbBurnIdx,
+                    overrideAudioPolicy: "copy",
+                    overrideUsesInPlacePlayer: false,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
         }
 
         rtRecord.UsesInPlacePlayer = false;
@@ -2457,35 +2492,6 @@ public class AIUpscaleController : ControllerBase
         };
     }
 
-    private static int? ResolveEmbeddedStreamOrdinal(
-        IReadOnlyList<MediaStream> streams,
-        MediaStreamType streamType,
-        int? jellyfinStreamIndex)
-    {
-        if (!jellyfinStreamIndex.HasValue)
-        {
-            return null;
-        }
-
-        int ordinal = 0;
-        foreach (MediaStream s in streams)
-        {
-            if (s.Type != streamType || s.IsExternal)
-            {
-                continue;
-            }
-
-            if (s.Index == jellyfinStreamIndex.Value)
-            {
-                return ordinal;
-            }
-
-            ordinal++;
-        }
-
-        return null;
-    }
-
     private SessionInfo? FindCallerPlaybackSession(Guid userId, string? deviceId)
     {
         List<SessionInfo> userSessions = _jellyfinSessions.Sessions
@@ -2832,6 +2838,10 @@ public sealed class CurrentPlaybackStateDto
 
     public int? SubtitleStreamIndex { get; set; }
 
+    public bool ActiveSubtitleIsBitmap { get; set; }
+
+    public List<int> BitmapSubtitleIndices { get; set; } = [];
+
     public bool IsAiUpscaleActive { get; set; }
 
     public bool UsesInPlacePlayer { get; set; }
@@ -2869,6 +2879,12 @@ public sealed class SwitchRealtimePlaybackRequest
     public string? Deinterlace { get; set; }
 
     public string? DedupMode { get; set; }
+
+    public string? AudioPolicy { get; set; }
+
+    public int? SubtitleStreamIndex { get; set; }
+
+    public List<string>? SupportedCodecs { get; set; }
 }
 
 /// <summary>
@@ -2911,6 +2927,12 @@ public sealed class SwitchPlaybackResultDto
     public long RunTimeTicks { get; set; }
 
     public bool HasAudio { get; set; }
+
+    public bool VideoOnlyOverlay { get; set; }
+
+    public int? BurnedSubtitleStreamIndex { get; set; }
+
+    public List<int> BitmapSubtitleIndices { get; set; } = [];
 
     public int? TargetWidth { get; set; }
 
