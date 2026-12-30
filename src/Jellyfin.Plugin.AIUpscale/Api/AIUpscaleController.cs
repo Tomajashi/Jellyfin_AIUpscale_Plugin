@@ -2375,7 +2375,9 @@ public class AIUpscaleController : ControllerBase
         string mediaSourceId = string.IsNullOrWhiteSpace(record.MediaSourceId)
             ? item.Id.ToString("N")
             : record.MediaSourceId;
-        long startTimeTicks = (long)Math.Round(Math.Max(0.0, record.StartSeconds) * TimeSpan.TicksPerSecond);
+        // Subtract any client-known StartTimeTicks offset (set during mid-stream language switches)
+        // so the client's own transcodingOffset / sub-delay does not double-shift subtitles.
+        long startTimeTicks = record.ServerOnlyOffsetTicks;
 
         try
         {

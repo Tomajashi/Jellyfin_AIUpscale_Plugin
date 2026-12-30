@@ -632,4 +632,40 @@ public class RealtimeSessionTests
         Assert.Equal(2, burnOrd2); // 0=ass(idx3), 1=pgssub(idx4), 2=dvdsub(idx5)
         Assert.Equal(5, burnedIdx2);
     }
+
+    [Fact]
+    public void LanguageSwitchTimeline_PreventsSubtitleDoubleShiftAndProgressDoubleCount()
+    {
+        // Case 1: Stream started at 5:00 (300s), user switched language after 45s (client sent StartTimeTicks=45s)
+        var rec = new RealtimeSessionRecord
+        {
+            SessionId = "rt-lang-1",
+            StartSeconds = 345.0,
+            ClientStartTimeTicks = TimeSpan.FromSeconds(45).Ticks,
+            RunTimeTicks = TimeSpan.FromMinutes(24).Ticks,
+            StreamToken = "tok"
+        };
+
+        // Server-only offset is 300s (NOT 345s), so GetRealtimeSubtitles shifts by 300s and client shifts by 45s -> exact 345s sync!
+        Assert.Equal(TimeSpan.FromSeconds(300).Ticks, rec.ServerOnlyOffsetTicks);
+        Assert.Contains("StartTimeTicks=450000000", rec.GetTranscodingUrl(), StringComparison.Ordinal);
+        // Client progress reporting 55s (45s client offset + 10s elapsed) resolves to 355s (NOT 345 + 55 = 400s!)
+        Assert.Equal(
+            TimeSpan.FromSeconds(355).Ticks,
+            rec.ComputeAbsolutePositionTicks(TimeSpan.FromSeconds(55).Ticks));
+
+        // Case 2: Stream started at 0:00, language switched at 2:00 (120s) -> ServerOnlyOffsetTicks = 0 (unshifted subs!)
+        var recFromZero = new RealtimeSessionRecord
+        {
+            SessionId = "rt-lang-2",
+            StartSeconds = 120.0,
+            ClientStartTimeTicks = TimeSpan.FromSeconds(120).Ticks,
+            RunTimeTicks = TimeSpan.FromMinutes(24).Ticks,
+            StreamToken = "tok"
+        };
+        Assert.Equal(0L, recFromZero.ServerOnlyOffsetTicks);
+        Assert.Equal(
+            TimeSpan.FromSeconds(135).Ticks,
+            recFromZero.ComputeAbsolutePositionTicks(TimeSpan.FromSeconds(135).Ticks));
+    }
 }

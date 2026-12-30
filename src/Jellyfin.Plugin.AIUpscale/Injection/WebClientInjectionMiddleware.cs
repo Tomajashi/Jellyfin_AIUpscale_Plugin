@@ -140,7 +140,7 @@ public sealed class WebClientInjectionMiddleware
             ms["SupportsDirectPlay"] = false;
             ms["SupportsDirectStream"] = false;
             ms["SupportsTranscoding"] = true;
-            ms["TranscodingUrl"] = session.PlaylistUrl;
+            ms["TranscodingUrl"] = session.GetTranscodingUrl();
             ms["TranscodingSubProtocol"] = "hls";
             ms["TranscodingContainer"] = "mp4";
             ms["DirectStreamUrl"] = null;
@@ -304,7 +304,7 @@ public sealed class WebClientInjectionMiddleware
     {
         context.Request.Headers.Remove("Accept-Encoding");
 
-        (bool hasReqAudio, int? reqAudioIndex, bool hasReqSub, int? reqSubIndex) =
+        (bool hasReqAudio, int? reqAudioIndex, bool hasReqSub, int? reqSubIndex, long? reqStartTimeTicks) =
             await TryReadPlaybackInfoTrackSelectionAsync(context).ConfigureAwait(false);
 
         Stream originalBody = context.Response.Body;
@@ -343,6 +343,7 @@ public sealed class WebClientInjectionMiddleware
                     activeSession,
                     hasReqAudio ? reqAudioIndex : activeSession.AudioStreamIndex,
                     hasReqSub ? reqSubIndex : activeSession.SubtitleStreamIndex,
+                    reqStartTimeTicks,
                     context.RequestAborted).ConfigureAwait(false);
             }
 
@@ -393,6 +394,7 @@ public sealed class WebClientInjectionMiddleware
         RealtimeSessionRecord activeSession,
         int? targetAudioIndex,
         int? targetSubIndex,
+        long? requestedStartTimeTicks,
         CancellationToken cancellationToken)
     {
         int? normalizedAudio = targetAudioIndex is >= 0 ? targetAudioIndex : null;
@@ -441,6 +443,9 @@ public sealed class WebClientInjectionMiddleware
                 BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
             };
 
+            long exactResumeTicks = activeSession.ResolveTrackSwitchPositionTicks(requestedStartTimeTicks);
+            long clientOffsetTicks = requestedStartTimeTicks is > 0 ? requestedStartTimeTicks.Value : 0L;
+
             RealtimeSessionRecord updated = await _realtimeSessions.ReconfigureSessionTracksAsync(
                 activeSession,
                 ContentMetadataSnapshot.FromBaseItem(item),
@@ -450,14 +455,17 @@ public sealed class WebClientInjectionMiddleware
                 normalizedSub,
                 burnSubOrdinal,
                 burnedSubStreamIndex,
+                overridePositionTicks: exactResumeTicks,
+                clientStartTimeTicks: clientOffsetTicks,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             _logger.LogInformation(
-                "Gracefully switched real-time AI upscale session for item {ItemId} (audio={Audio}, subtitle={Sub}, burnedSub={BurnSub}) at {StartSec:0.1f}s -> session {SessionId}.",
+                "Gracefully switched real-time AI upscale session for item {ItemId} (audio={Audio}, subtitle={Sub}, burnedSub={BurnSub}, clientStart={ClientStartSec:0.1f}s) at {StartSec:0.1f}s -> session {SessionId}.",
                 updated.ItemId,
                 updated.AudioStreamIndex,
                 updated.SubtitleStreamIndex,
                 updated.BurnedSubtitleStreamIndex,
+                updated.ClientStartTimeTicks / (double)TimeSpan.TicksPerSecond,
                 updated.StartSeconds,
                 updated.SessionId);
             return updated;
@@ -473,13 +481,14 @@ public sealed class WebClientInjectionMiddleware
         }
     }
 
-    internal static async Task<(bool HasAudio, int? AudioStreamIndex, bool HasSubtitle, int? SubtitleStreamIndex)>
+    internal static async Task<(bool HasAudio, int? AudioStreamIndex, bool HasSubtitle, int? SubtitleStreamIndex, long? StartTimeTicks)>
         TryReadPlaybackInfoTrackSelectionAsync(HttpContext context)
     {
         bool hasAudio = false;
         int? audioIdx = null;
         bool hasSub = false;
         int? subIdx = null;
+        long? startTimeTicks = null;
 
         if (TryParseQueryInt(context.Request.Query, "AudioStreamIndex", out int qAudio))
         {
@@ -491,6 +500,11 @@ public sealed class WebClientInjectionMiddleware
         {
             hasSub = true;
             subIdx = qSub >= 0 ? qSub : null;
+        }
+
+        if (TryParseQueryLong(context.Request.Query, "StartTimeTicks", out long qStart) && qStart >= 0)
+        {
+            startTimeTicks = qStart;
         }
 
         if (HttpMethods.IsPost(context.Request.Method) &&
@@ -527,6 +541,14 @@ public sealed class WebClientInjectionMiddleware
                                 hasSub = true;
                                 subIdx = bodySub >= 0 ? bodySub : null;
                             }
+                            else if (!startTimeTicks.HasValue &&
+                                string.Equals(prop.Name, "StartTimeTicks", StringComparison.OrdinalIgnoreCase) &&
+                                prop.Value.ValueKind == JsonValueKind.Number &&
+                                prop.Value.TryGetInt64(out long bodyStart) &&
+                                bodyStart >= 0)
+                            {
+                                startTimeTicks = bodyStart;
+                            }
                         }
                     }
                 }
@@ -540,7 +562,7 @@ public sealed class WebClientInjectionMiddleware
             }
         }
 
-        return (hasAudio, audioIdx, hasSub, subIdx);
+        return (hasAudio, audioIdx, hasSub, subIdx, startTimeTicks);
     }
 
     private static bool TryParseQueryInt(IQueryCollection query, string key, out int value)
@@ -550,6 +572,22 @@ public sealed class WebClientInjectionMiddleware
         {
             if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) &&
                 int.TryParse(kv.Value.FirstOrDefault(), out int parsed))
+            {
+                value = parsed;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryParseQueryLong(IQueryCollection query, string key, out long value)
+    {
+        value = 0;
+        foreach (KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues> kv in query)
+        {
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) &&
+                long.TryParse(kv.Value.FirstOrDefault(), out long parsed))
             {
                 value = parsed;
                 return true;

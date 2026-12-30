@@ -200,9 +200,32 @@ def test_hls_encoder_command_supports_selected_audio_track_and_bitmap_subtitle_b
     assert "[0:v:0][sub]overlay=shortest=1:eof_action=pass[vout]" in fc
     assert "[vout]" in cmd
     assert "1:a:1?" in cmd
-    # Selected audio track index 1 is aac -> copied cleanly
-    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    # Non-zero start_seconds must re-encode with aresample=async=1:first_pts=0 for exact A/V sync.
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-af") + 1] == "aresample=async=1:first_pts=0"
     assert "-avoid_negative_ts" in cmd
+
+    # At start_seconds=0.0, compatible AAC audio can still stream-copy cleanly.
+    cmd_zero = build_hls_encoder_command(
+        tmp_path,
+        source_path="/media/anime.mkv",
+        start_seconds=0.0,
+        width=1920,
+        height=1080,
+        fps_rational="24000/1001",
+        codec="h264_nvenc",
+        cq=22,
+        preset="p2",
+        audio_policy="copy",
+        source_audio_codecs=["opus", "aac"],
+        audio_stream_index=1,
+        segment_seconds=2.0,
+        gpu=None,
+        allow_cpu_fallback=True,
+        ffmpeg_path="ffmpeg",
+    )
+    assert cmd_zero[cmd_zero.index("-c:a") + 1] == "copy"
+    assert "-af" not in cmd_zero
 
 
 @pytest.mark.skipif(

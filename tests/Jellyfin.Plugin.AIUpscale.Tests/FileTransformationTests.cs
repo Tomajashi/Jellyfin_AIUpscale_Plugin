@@ -473,23 +473,33 @@ public class FileTransformationTests
         Assert.Equal(3, ms1["DefaultSubtitleStreamIndex"]!.GetValue<int>());
         Assert.Contains("rt-mw-1", ms1["TranscodingUrl"]!.GetValue<string>(), StringComparison.Ordinal);
 
-        // 2. Switching audio language (1 -> 2) gracefully reconfigures worker at 8:00 with audio ordinal 1!
+        // 2. Switching audio language (1 -> 2) with StartTimeTicks=45s (relative to 5:00 start)
+        //    reconfigures worker at exact 5:45 (345s), preserves ServerOnlyOffsetTicks=300s so
+        //    subtitles are NOT double-shifted by 45s, and includes StartTimeTicks in TranscodingUrl!
+        long clientSwitchTicks = TimeSpan.FromSeconds(45).Ticks;
         var ctxAudioSwitch = new DefaultHttpContext();
         ctxAudioSwitch.Request.Method = HttpMethods.Post;
         ctxAudioSwitch.Request.Path = $"/Items/{itemId:N}/PlaybackInfo";
         ctxAudioSwitch.Request.ContentType = "application/json";
-        ctxAudioSwitch.Request.Body = new MemoryStream("{\"AudioStreamIndex\":2,\"SubtitleStreamIndex\":3}"u8.ToArray());
+        ctxAudioSwitch.Request.Body = new MemoryStream(
+            Encoding.UTF8.GetBytes($"{{\"AudioStreamIndex\":2,\"SubtitleStreamIndex\":3,\"StartTimeTicks\":{clientSwitchTicks}}}"));
         using var respAudioBody = new MemoryStream();
         ctxAudioSwitch.Response.Body = respAudioBody;
         await middleware.InvokeAsync(ctxAudioSwitch);
         Assert.Equal(2, worker.Started.Count);
         Assert.Equal(1, worker.Started[1].AudioStreamIndex); // embedded ordinal 1 = English audio
-        Assert.Equal(480.0, worker.Started[1].StartSeconds); // preserved 8:00 movie timestamp
+        Assert.Equal(345.0, worker.Started[1].StartSeconds); // exact 5:00 + 0:45 (not stale LastReportedAbsoluteTicks)
         Assert.Contains("rt-mw-1", worker.Stopped);
+        RealtimeSessionRecord? switchedRec = sessionMgr.GetActiveSessionForItem(itemId, userId);
+        Assert.NotNull(switchedRec);
+        Assert.Equal(clientSwitchTicks, switchedRec!.ClientStartTimeTicks);
+        Assert.Equal(TimeSpan.FromMinutes(5).Ticks, switchedRec.ServerOnlyOffsetTicks);
         JsonObject root2 = JsonNode.Parse(Encoding.UTF8.GetString(respAudioBody.ToArray()))!.AsObject();
         JsonObject ms2 = root2["MediaSources"]!.AsArray()[0]!.AsObject();
         Assert.Equal(2, ms2["DefaultAudioStreamIndex"]!.GetValue<int>());
-        Assert.Contains("rt-mw-2", ms2["TranscodingUrl"]!.GetValue<string>(), StringComparison.Ordinal);
+        string transcodeUrl2 = ms2["TranscodingUrl"]!.GetValue<string>();
+        Assert.Contains("rt-mw-2", transcodeUrl2, StringComparison.Ordinal);
+        Assert.Contains($"StartTimeTicks={clientSwitchTicks}", transcodeUrl2, StringComparison.Ordinal);
 
         // 3. Switching to PGS bitmap subtitle (index 4) reconfigures worker with BurnSubtitleIndex=1!
         var ctxPgsSwitch = new DefaultHttpContext();

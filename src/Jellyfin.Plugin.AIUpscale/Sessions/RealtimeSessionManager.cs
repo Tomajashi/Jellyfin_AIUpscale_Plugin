@@ -50,6 +50,8 @@ public sealed class StartRealtimeUpscaleRequest
 
     public long RunTimeTicks { get; set; }
 
+    public long ClientStartTimeTicks { get; set; }
+
     public bool UsesInPlacePlayer { get; set; }
 }
 
@@ -128,6 +130,13 @@ public sealed class RealtimeSessionRecord
     public long RunTimeTicks { get; init; }
 
     /// <summary>
+    /// Gets or sets the client-side <c>StartTimeTicks</c> offset passed during a mid-stream
+    /// track switch (<c>PlaybackInfo</c>), so external subtitles and progress reporting stay aligned
+    /// with the client's own <c>transcodingOffset</c> / <c>sub-delay</c> without double-shifting.
+    /// </summary>
+    public long ClientStartTimeTicks { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether the client swapped the HLS stream directly
     /// into its active HTML5 video element without issuing a Jellyfin <c>PlayNow</c> restart.
     /// </summary>
@@ -138,6 +147,13 @@ public sealed class RealtimeSessionRecord
     /// </summary>
     [JsonIgnore]
     public long StartPositionTicks => (long)Math.Round(Math.Max(0.0, StartSeconds) * TimeSpan.TicksPerSecond);
+
+    /// <summary>
+    /// Gets the server-only portion of <see cref="StartPositionTicks"/> not already accounted for
+    /// by <see cref="ClientStartTimeTicks"/> on the player.
+    /// </summary>
+    [JsonIgnore]
+    public long ServerOnlyOffsetTicks => Math.Max(0L, StartPositionTicks - Math.Max(0L, ClientStartTimeTicks));
 
     /// <summary>
     /// Latest relative playback timestamp reported by a session-switched player (since <see cref="StartSeconds"/>).
@@ -166,7 +182,7 @@ public sealed class RealtimeSessionRecord
         long clampedReported = Math.Max(0L, reportedTicks);
         long resolved = (UsesInPlacePlayer || positionIsAbsolute)
             ? (clampedReported > 0 ? clampedReported : startTicks)
-            : startTicks + clampedReported;
+            : ServerOnlyOffsetTicks + clampedReported;
 
         if (RunTimeTicks > 0 && resolved > RunTimeTicks)
         {
@@ -176,6 +192,32 @@ public sealed class RealtimeSessionRecord
         return resolved;
     }
 
+    /// <summary>
+    /// Resolves the exact absolute movie timestamp for a mid-stream <c>PlaybackInfo</c> track switch
+    /// using the client's <c>StartTimeTicks</c> when provided, falling back to the last reported ticks.
+    /// </summary>
+    public long ResolveTrackSwitchPositionTicks(long? requestedStartTimeTicks)
+    {
+        if (requestedStartTimeTicks is > 0)
+        {
+            long reqTicks = requestedStartTimeTicks.Value;
+            long relativeCandidate = ComputeAbsolutePositionTicks(reqTicks, positionIsAbsolute: false);
+            if (ServerOnlyOffsetTicks > 0 && LastReportedAbsoluteTicks > 0)
+            {
+                long distAbsolute = Math.Abs(reqTicks - LastReportedAbsoluteTicks);
+                long distRelative = Math.Abs(relativeCandidate - LastReportedAbsoluteTicks);
+                if (distAbsolute < distRelative)
+                {
+                    return RunTimeTicks > 0 ? Math.Min(reqTicks, RunTimeTicks) : reqTicks;
+                }
+            }
+
+            return relativeCandidate;
+        }
+
+        return LastReportedAbsoluteTicks > 0 ? LastReportedAbsoluteTicks : StartPositionTicks;
+    }
+
     [JsonIgnore]
     public string StreamToken { get; init; } = string.Empty;
 
@@ -183,6 +225,22 @@ public sealed class RealtimeSessionRecord
     public string PlaylistUrl => string.IsNullOrEmpty(StreamToken)
         ? $"/AIUpscale/Stream/{SessionId}/index.m3u8"
         : $"/AIUpscale/Stream/{SessionId}/index.m3u8?st={Uri.EscapeDataString(StreamToken)}";
+
+    /// <summary>
+    /// Returns <see cref="PlaylistUrl"/> annotated with <c>StartTimeTicks</c> when the client
+    /// initiated a mid-stream track switch so Jellyfin players treat the stream as already seeked.
+    /// </summary>
+    public string GetTranscodingUrl()
+    {
+        string baseUrl = PlaylistUrl;
+        if (ClientStartTimeTicks <= 0)
+        {
+            return baseUrl;
+        }
+
+        string sep = baseUrl.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+        return $"{baseUrl}{sep}StartTimeTicks={ClientStartTimeTicks}";
+    }
 
     public DateTime StartedAtUtc { get; init; } = DateTime.UtcNow;
 
@@ -700,6 +758,7 @@ public sealed class RealtimeSessionManager
                 OutputHeight = info.OutputHeight,
                 StartSeconds = info.StartSeconds,
                 RunTimeTicks = Math.Max(0L, request.RunTimeTicks),
+                ClientStartTimeTicks = Math.Max(0L, request.ClientStartTimeTicks),
                 UsesInPlacePlayer = request.UsesInPlacePlayer,
                 LastReportedAbsoluteTicks = (long)Math.Round(Math.Max(0.0, info.StartSeconds) * TimeSpan.TicksPerSecond),
                 StreamToken = GenerateStreamToken(),
@@ -845,6 +904,7 @@ public sealed class RealtimeSessionManager
         int? burnSubtitleOrdinal,
         int? burnedSubtitleStreamIndex,
         long? overridePositionTicks = null,
+        long? clientStartTimeTicks = null,
         string? overrideAudioPolicy = null,
         bool? overrideUsesInPlacePlayer = null,
         CancellationToken cancellationToken = default)
@@ -873,6 +933,7 @@ public sealed class RealtimeSessionManager
             {
                 ItemId = existing.ItemId,
                 PositionTicks = resumeTicks,
+                ClientStartTimeTicks = Math.Max(0L, clientStartTimeTicks ?? 0L),
                 TargetWidth = existing.OutputWidth,
                 TargetHeight = existing.OutputHeight,
                 ModelId = existing.ModelId,
