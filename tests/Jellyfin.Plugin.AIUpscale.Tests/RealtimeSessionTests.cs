@@ -592,4 +592,44 @@ public class RealtimeSessionTests
         Assert.Equal("every_3rd", overrideRec.DedupMode);
         Assert.Equal("every_3rd", worker.Started[2].DedupMode);
     }
+
+    [Fact]
+    public void ResolvePreferredCodec_AndStreamMappings_SupportSeamlessWebOverlayAndTrackSwitching()
+    {
+        // Browser supporting only H.264 MSE automatically receives h264_nvenc even when server default is hevc_nvenc
+        Assert.Equal(
+            "h264_nvenc",
+            RealtimeSessionManager.ResolvePreferredCodec(null, "hevc_nvenc", ["h264_nvenc"]));
+        // Browser supporting HEVC keeps hevc_nvenc
+        Assert.Equal(
+            "hevc_nvenc",
+            RealtimeSessionManager.ResolvePreferredCodec(null, "hevc_nvenc", ["h264_nvenc", "hevc_nvenc"]));
+        // Non-overlay / native clients (no SupportedCodecs filter) keep configured/requested codec
+        Assert.Equal(
+            "av1_nvenc",
+            RealtimeSessionManager.ResolvePreferredCodec("av1_nvenc", "hevc_nvenc", null));
+
+        List<MediaStream> streams =
+        [
+            new() { Index = 0, Type = MediaStreamType.Video, Codec = "h264" },
+            new() { Index = 1, Type = MediaStreamType.Audio, Codec = "aac", Language = "jpn" },
+            new() { Index = 2, Type = MediaStreamType.Audio, Codec = "aac", Language = "eng" },
+            new() { Index = 3, Type = MediaStreamType.Subtitle, Codec = "ass", Language = "eng" },
+            new() { Index = 4, Type = MediaStreamType.Subtitle, Codec = "pgssub", Language = "eng" },
+            new() { Index = 5, Type = MediaStreamType.Subtitle, Codec = "dvdsub", Language = "deu" }
+        ];
+
+        var (audioOrd, burnOrd, burnedIdx, bitmapList) =
+            RealtimeSessionManager.ResolveStreamMappings(streams, audioStreamIndex: 2, subtitleStreamIndex: 3);
+        Assert.Equal(1, audioOrd);
+        Assert.Null(burnOrd);
+        Assert.Null(burnedIdx);
+        Assert.Equal([4, 5], bitmapList);
+
+        var (audioOrd2, burnOrd2, burnedIdx2, _) =
+            RealtimeSessionManager.ResolveStreamMappings(streams, audioStreamIndex: 1, subtitleStreamIndex: 5);
+        Assert.Equal(0, audioOrd2);
+        Assert.Equal(2, burnOrd2); // 0=ass(idx3), 1=pgssub(idx4), 2=dvdsub(idx5)
+        Assert.Equal(5, burnedIdx2);
+    }
 }

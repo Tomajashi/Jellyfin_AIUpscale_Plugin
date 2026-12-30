@@ -37,7 +37,16 @@
 
   const state = {
     playbackState: null, // latest GET AIUpscale/Playback/Current payload
-    inPlaceSession: null, // active in-place MSE HLS continuation on Jellyfin Web
+    inPlaceSession: null, // active synchronized video-only MSE overlay on Jellyfin Web
+    mediaTiming: {
+      itemId: null,
+      transcodeStartSeconds: 0,
+      lastAudioStreamIndex: null,
+      lastSubtitleStreamIndex: null,
+      lastUpdatedMs: 0,
+    },
+    bitmapSubSwitchTimer: null,
+    overlayRecovering: false,
     popoverOpen: false,
     queueExpanded: false,
     queueHidden: loadQueueHiddenPreference(),
@@ -57,6 +66,247 @@
 
   function getMediaSourceCtor() {
     return window.MediaSource || window.ManagedMediaSource || null;
+  }
+
+  function getOriginalVideoElement() {
+    const videos = document.querySelectorAll('video');
+    for (const v of videos) {
+      if (v.classList && (v.classList.contains('aiu-overlay-video') || v.classList.contains('backdropVideo'))) {
+        continue;
+      }
+      if (typeof v.closest === 'function' && v.closest('.backdropContainer')) {
+        continue;
+      }
+      if (v.isConnected) {
+        return v;
+      }
+    }
+    return null;
+  }
+
+  function getBrowserSupportedVideoCodecs() {
+    const MediaSourceCtor = getMediaSourceCtor();
+    if (!MediaSourceCtor || typeof MediaSourceCtor.isTypeSupported !== 'function') {
+      return [];
+    }
+    const supported = [];
+    const probes = [
+      { id: 'h264_nvenc', mimes: ['video/mp4; codecs="avc1.640028"', 'video/mp4; codecs="avc1.4d401f"', 'video/mp4; codecs="avc1.42e01e"'] },
+      { id: 'hevc_nvenc', mimes: ['video/mp4; codecs="hvc1.1.6.L120.90"', 'video/mp4; codecs="hev1.1.6.L120.90"'] },
+      { id: 'av1_nvenc', mimes: ['video/mp4; codecs="av01.0.08M.08"', 'video/mp4; codecs="av01.0.04M.08"'] },
+    ];
+    for (const p of probes) {
+      if (p.mimes.some((m) => MediaSourceCtor.isTypeSupported(m))) {
+        supported.push(p.id);
+      }
+    }
+    return supported;
+  }
+
+  function normalizeGuid(raw) {
+    return String(raw || '').replace(/-/g, '').toLowerCase();
+  }
+
+  function handleObservedMediaRequest(rawUrl, bodyText) {
+    if (!rawUrl || typeof rawUrl !== 'string') return;
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawUrl, window.location.href);
+    } catch (_) {
+      return;
+    }
+
+    const path = parsedUrl.pathname || '';
+    const params = parsedUrl.searchParams;
+
+    // 1. Observe Jellyfin video stream / HLS playlist requests to capture exact StartTimeTicks
+    const videoMatch = path.match(/\/videos\/([a-f0-9-]{32,36})\//i);
+    if (videoMatch) {
+      const itemId = videoMatch[1];
+      if (state.inPlaceSession && state.inPlaceSession.isOverlay &&
+          normalizeGuid(itemId) !== normalizeGuid(state.inPlaceSession.itemId)) {
+        stopInPlaceSession(false);
+      }
+      const startTicksRaw = params.get('StartTimeTicks') || params.get('startTimeTicks');
+      if (startTicksRaw !== null && Number.isFinite(Number(startTicksRaw))) {
+        state.mediaTiming.itemId = itemId;
+        state.mediaTiming.transcodeStartSeconds = Math.max(0, Number(startTicksRaw) / 10000000);
+        state.mediaTiming.lastUpdatedMs = Date.now();
+      } else if (/\/(master|main)\.m3u8$/i.test(path) || /\/stream(\.[a-z0-9]+)?$/i.test(path)) {
+        state.mediaTiming.itemId = itemId;
+        state.mediaTiming.transcodeStartSeconds = 0;
+        state.mediaTiming.lastUpdatedMs = Date.now();
+      }
+
+      const audioIdxRaw = params.get('AudioStreamIndex') || params.get('audioStreamIndex');
+      if (audioIdxRaw !== null && Number.isFinite(Number(audioIdxRaw))) {
+        state.mediaTiming.lastAudioStreamIndex = Number(audioIdxRaw);
+      }
+      const subIdxRaw = params.get('SubtitleStreamIndex') || params.get('subtitleStreamIndex');
+      if (subIdxRaw !== null && Number.isFinite(Number(subIdxRaw))) {
+        const subIdx = Number(subIdxRaw);
+        state.mediaTiming.lastSubtitleStreamIndex = subIdx >= 0 ? subIdx : null;
+        handleObservedSubtitleChange(itemId, state.mediaTiming.lastSubtitleStreamIndex);
+      }
+      return;
+    }
+
+    // 2. Observe PlaybackInfo requests (fired when switching audio language or subtitles in OSD)
+    const pbMatch = path.match(/\/items\/([a-f0-9-]{32,36})\/PlaybackInfo\/?$/i);
+    if (pbMatch) {
+      const itemId = pbMatch[1];
+      let startTicks = params.get('StartTimeTicks') || params.get('startTimeTicks');
+      let subIdxRaw = params.get('SubtitleStreamIndex') || params.get('subtitleStreamIndex');
+      let audioIdxRaw = params.get('AudioStreamIndex') || params.get('audioStreamIndex');
+
+      if (typeof bodyText === 'string' && bodyText.trim().startsWith('{')) {
+        try {
+          const parsedBody = JSON.parse(bodyText);
+          if (startTicks === null && Number.isFinite(Number(parsedBody.StartTimeTicks))) {
+            startTicks = String(parsedBody.StartTimeTicks);
+          }
+          if (subIdxRaw === null && parsedBody.SubtitleStreamIndex !== undefined && parsedBody.SubtitleStreamIndex !== null) {
+            subIdxRaw = String(parsedBody.SubtitleStreamIndex);
+          }
+          if (audioIdxRaw === null && parsedBody.AudioStreamIndex !== undefined && parsedBody.AudioStreamIndex !== null) {
+            audioIdxRaw = String(parsedBody.AudioStreamIndex);
+          }
+        } catch (_) {}
+      }
+
+      if (startTicks !== null && Number.isFinite(Number(startTicks))) {
+        state.mediaTiming.itemId = itemId;
+        state.mediaTiming.transcodeStartSeconds = Math.max(0, Number(startTicks) / 10000000);
+        state.mediaTiming.lastUpdatedMs = Date.now();
+      }
+      if (audioIdxRaw !== null && Number.isFinite(Number(audioIdxRaw))) {
+        state.mediaTiming.lastAudioStreamIndex = Number(audioIdxRaw);
+      }
+      if (subIdxRaw !== null && Number.isFinite(Number(subIdxRaw))) {
+        const subIdx = Number(subIdxRaw);
+        state.mediaTiming.lastSubtitleStreamIndex = subIdx >= 0 ? subIdx : null;
+        handleObservedSubtitleChange(itemId, state.mediaTiming.lastSubtitleStreamIndex);
+      }
+      return;
+    }
+
+    // 3. Observe Jellyfin playback progress reports to calibrate transcode offset & subtitle switches
+    if (/\/Sessions\/Playing(\/Progress)?\/?$/i.test(path) && typeof bodyText === 'string' && bodyText.trim().startsWith('{')) {
+      try {
+        const parsedBody = JSON.parse(bodyText);
+        const origVideo = getOriginalVideoElement();
+        if (
+          origVideo &&
+          Number.isFinite(Number(parsedBody.PositionTicks)) &&
+          Number(parsedBody.PositionTicks) > 0 &&
+          Number.isFinite(origVideo.currentTime)
+        ) {
+          const reportedSec = Number(parsedBody.PositionTicks) / 10000000;
+          const src = origVideo.currentSrc || origVideo.src || '';
+          const diff = reportedSec - origVideo.currentTime;
+          if (src.startsWith('blob:') && diff > 4.0) {
+            // Only calibrate when we don't already have a fresh StartTimeTicks capture
+            if (Math.abs((state.mediaTiming.transcodeStartSeconds || 0) - diff) > 2.5) {
+              state.mediaTiming.transcodeStartSeconds = Math.max(0, diff);
+              state.mediaTiming.lastUpdatedMs = Date.now();
+            }
+          } else if (!src.startsWith('blob:')) {
+            state.mediaTiming.transcodeStartSeconds = 0;
+          }
+        }
+        if (parsedBody.SubtitleStreamIndex !== undefined) {
+          const subIdx = Number(parsedBody.SubtitleStreamIndex);
+          const normalizedSub = Number.isFinite(subIdx) && subIdx >= 0 ? subIdx : null;
+          if (normalizedSub !== state.mediaTiming.lastSubtitleStreamIndex) {
+            state.mediaTiming.lastSubtitleStreamIndex = normalizedSub;
+            handleObservedSubtitleChange(parsedBody.ItemId || state.mediaTiming.itemId, normalizedSub);
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  function installPlaybackNetworkObserver() {
+    if (window.__AIUpscaleNetworkObserverInstalled) return;
+    window.__AIUpscaleNetworkObserverInstalled = true;
+
+    if (typeof window.fetch === 'function') {
+      const origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          const url = typeof input === 'string' ? input : (input && input.url);
+          const bodyText = init && typeof init.body === 'string' ? init.body : null;
+          handleObservedMediaRequest(url, bodyText);
+        } catch (_) {}
+        return origFetch.apply(this, arguments);
+      };
+    }
+
+    if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+      const proto = window.XMLHttpRequest.prototype;
+      const origOpen = proto.open;
+      const origSend = proto.send;
+      proto.open = function (method, url) {
+        try {
+          this.__aiuObservedUrl = typeof url === 'string' ? url : String(url || '');
+        } catch (_) {}
+        return origOpen.apply(this, arguments);
+      };
+      proto.send = function (body) {
+        try {
+          if (this.__aiuObservedUrl) {
+            handleObservedMediaRequest(
+              this.__aiuObservedUrl,
+              typeof body === 'string' ? body : null
+            );
+          }
+        } catch (_) {}
+        return origSend.apply(this, arguments);
+      };
+    }
+  }
+
+  function handleObservedSubtitleChange(itemId, newSubIndex) {
+    const active = state.inPlaceSession;
+    if (!active || !active.isOverlay) return;
+    if (itemId && normalizeGuid(itemId) !== normalizeGuid(active.itemId)) return;
+
+    const bitmapSet = new Set(active.bitmapSubtitleIndices || []);
+    const currentBurned = active.burnedSubtitleStreamIndex ?? null;
+    const targetBurned = newSubIndex !== null && newSubIndex !== undefined && bitmapSet.has(newSubIndex)
+      ? newSubIndex
+      : null;
+
+    // Text/ASS/SRT/VTT subtitle switches (and turning text subs off) require ZERO worker changes!
+    if (targetBurned === currentBurned) {
+      return;
+    }
+
+    // Bitmap subtitle (PGS/VobSub) burn-in changed -> seamlessly hot-swap the background video-only
+    // overlay while Jellyfin's original stream keeps playing untouched!
+    if (state.bitmapSubSwitchTimer) {
+      window.clearTimeout(state.bitmapSubSwitchTimer);
+    }
+    state.bitmapSubSwitchTimer = window.setTimeout(() => {
+      state.bitmapSubSwitchTimer = null;
+      const cur = state.inPlaceSession;
+      if (!cur || !cur.isOverlay || !cur.player) return;
+      const curSec = cur.player.getMovieTimeSeconds();
+      applyRealtimeOptions(
+        cur.itemId,
+        state.lastOptions.res,
+        state.lastOptions.modelId,
+        state.lastOptions.codec,
+        state.lastOptions.precision,
+        state.lastOptions.deinterlace,
+        state.lastOptions.dedupMode,
+        Math.floor(Math.max(0, curSec) * 10000000),
+        {
+          silent: true,
+          subtitleStreamIndex: newSubIndex === null ? -1 : newSubIndex,
+        }
+      );
+    }, 350);
   }
 
   function hex2(n) {
@@ -196,9 +446,14 @@
       this.totalDurationSeconds = Math.max(0, Number(opts.totalDurationSeconds) || 0);
       this.codecHint = opts.codecHint || '';
       this.hasAudioHint = Boolean(opts.hasAudioHint);
+      this.isOverlay = opts.isOverlay !== false;
       this.onFatalError = opts.onFatalError || null;
       this.onSeekApplied = opts.onSeekApplied || null;
+      this.onSessionLost = opts.onSessionLost || null;
 
+      this.origVideo = null;
+      this.overlayVideo = null;
+      this.subtitleMirrorEl = null;
       this.videoEl = null;
       this.mediaSource = null;
       this.objectUrl = null;
@@ -208,6 +463,7 @@
       this.firstSegment = null;
       this.firstSegmentBuffer = null;
       this.initialEnded = false;
+      this.initialTranscodeOffset = 0;
 
       this.appendedKeys = new Set();
       this.playlistEnded = false;
@@ -215,14 +471,32 @@
       this.destroyed = false;
       this.isInternalSeek = false;
       this.isSeekingWorker = false;
+      this.isOrigBuffering = false;
+      this.bufferStallStartedAt = 0;
+      this.sessionLostTriggered = false;
       this.seekGeneration = 0;
       this.seekDebounceTimer = null;
       this.pollTimer = null;
+      this.syncRafId = null;
+      this.lastStyleSyncAt = 0;
       this.pumping = false;
       this.abortController = new AbortController();
       this.opChain = Promise.resolve();
+
       this._boundOnSeeking = this._onSeeking.bind(this);
       this._boundOnTimeUpdate = this._onTimeUpdate.bind(this);
+      this._boundOrigPlay = this._onOrigPlay.bind(this);
+      this._boundOrigPause = this._onOrigPause.bind(this);
+      this._boundOrigWaiting = this._onOrigWaiting.bind(this);
+      this._boundOrigPlaying = this._onOrigPlaying.bind(this);
+      this._boundOrigSeeking = this._onOrigSeeking.bind(this);
+      this._boundOrigSeeked = this._onOrigSeeked.bind(this);
+      this._boundOrigRateChange = this._onOrigRateChange.bind(this);
+      this._boundOrigLoadStart = this._onOrigLoadStart.bind(this);
+      this._boundSyncTextTracks = this._syncTextTracks.bind(this);
+      this._boundRenderCues = this._renderSubtitleMirror.bind(this);
+      this._boundResize = this._syncOverlayGeometry.bind(this);
+      this._watchedTracks = new Set();
     }
 
     async _fetchBytes(url) {
@@ -233,7 +507,9 @@
         signal: this.abortController.signal,
       });
       if (!resp.ok) {
-        throw new Error(`Stream fetch failed (${resp.status}) for ${url}`);
+        const err = new Error(`Stream fetch failed (${resp.status}) for ${url}`);
+        err.status = resp.status;
+        throw err;
       }
       return resp.arrayBuffer();
     }
@@ -247,7 +523,9 @@
         signal: this.abortController.signal,
       });
       if (!resp.ok) {
-        throw new Error(`Playlist fetch failed (${resp.status})`);
+        const err = new Error(`Playlist fetch failed (${resp.status})`);
+        err.status = resp.status;
+        throw err;
       }
       return parseHlsPlaylist(await resp.text(), this.playlistUrl);
     }
@@ -285,6 +563,35 @@
       this.firstSegmentBuffer = firstSegBuf;
       this.initialEnded = parsed.ended && parsed.segments.length === 1;
       return { supported: true, mimeCodec };
+    }
+
+    getMovieTimeSeconds() {
+      const orig = this.origVideo;
+      if (!orig) {
+        return this.videoEl && Number.isFinite(this.videoEl.currentTime)
+          ? this.videoEl.currentTime
+          : this.startSeconds;
+      }
+
+      const raw = Number.isFinite(orig.currentTime) ? Math.max(0, orig.currentTime) : 0;
+      const src = orig.currentSrc || orig.src || '';
+      if (!src.startsWith('blob:')) {
+        return raw;
+      }
+
+      // Full-timeline HLS playlists already expose full movie duration on origVideo.
+      if (
+        Number.isFinite(orig.duration) &&
+        this.totalDurationSeconds > 0 &&
+        Math.abs(orig.duration - this.totalDurationSeconds) < 8
+      ) {
+        return raw;
+      }
+
+      const observedOffset = state.mediaTiming.transcodeStartSeconds > 0
+        ? state.mediaTiming.transcodeStartSeconds
+        : this.initialTranscodeOffset;
+      return Math.max(0, observedOffset + raw);
     }
 
     _enqueueBufferOp(fn) {
@@ -375,7 +682,16 @@
       } catch (_) {}
       window.setTimeout(() => {
         this.isInternalSeek = false;
-      }, 300);
+      }, 250);
+    }
+
+    _getBufferedBounds() {
+      const sb = this.sourceBuffer;
+      if (!sb || sb.buffered.length === 0) return null;
+      return {
+        start: sb.buffered.start(0),
+        end: sb.buffered.end(sb.buffered.length - 1),
+      };
     }
 
     _alignPlayheadToBuffered(targetSeconds) {
@@ -399,11 +715,11 @@
       this._setVideoTimeSilently(bestStart);
     }
 
-    _isTimeBuffered(seconds) {
+    _isTimeBuffered(seconds, tolerance = 0.5) {
       const sb = this.sourceBuffer;
       if (!sb) return false;
       for (let i = 0; i < sb.buffered.length; i++) {
-        if (seconds >= sb.buffered.start(i) - 0.5 && seconds <= sb.buffered.end(i) + 0.5) {
+        if (seconds >= sb.buffered.start(i) - tolerance && seconds <= sb.buffered.end(i) + tolerance) {
           return true;
         }
       }
@@ -413,28 +729,222 @@
     _getBufferedAheadSeconds() {
       const sb = this.sourceBuffer;
       if (!sb || !this.videoEl) return 0;
-      const now = this.videoEl.currentTime || 0;
+      const now = this.isOverlay ? this.getMovieTimeSeconds() : (this.videoEl.currentTime || 0);
       for (let i = 0; i < sb.buffered.length; i++) {
         const s = sb.buffered.start(i);
         const e = sb.buffered.end(i);
-        if (now >= s - 1.0 && now <= e + 0.5) {
+        if (now >= s - 1.5 && now <= e + 0.5) {
           return Math.max(0, e - now);
         }
       }
       return 0;
     }
 
-    async attach(videoEl) {
+    _syncOverlayGeometry() {
+      if (!this.origVideo || !this.overlayVideo) return;
+      try {
+        const cs = window.getComputedStyle(this.origVideo);
+        if (cs.objectFit) {
+          this.overlayVideo.style.objectFit = cs.objectFit;
+        }
+        if (cs.objectPosition) {
+          this.overlayVideo.style.objectPosition = cs.objectPosition;
+        }
+        if (cs.transform && cs.transform !== 'none') {
+          this.overlayVideo.style.transform = cs.transform;
+        } else {
+          this.overlayVideo.style.transform = '';
+        }
+      } catch (_) {}
+    }
+
+    _setOverlayVisible(visible) {
+      if (!this.overlayVideo) return;
+      const has = this.overlayVideo.classList.contains('is-visible');
+      if (has !== Boolean(visible)) {
+        this.overlayVideo.classList.toggle('is-visible', Boolean(visible));
+      }
+    }
+
+    _mountOverlayNextTo(origVideo) {
+      const parent = origVideo.parentElement;
+      if (!parent) return;
+      try {
+        const parentPos = window.getComputedStyle(parent).position;
+        if (parentPos === 'static') {
+          parent.style.position = 'relative';
+        }
+      } catch (_) {}
+
+      // Place immediately after origVideo so Jellyfin's .videoSubtitles, JASSUB/libass <canvas>,
+      // and OSD controls remain painted ABOVE the upscaled overlay!
+      if (this.overlayVideo && this.overlayVideo.previousElementSibling !== origVideo) {
+        origVideo.insertAdjacentElement('afterend', this.overlayVideo);
+      }
+      if (this.subtitleMirrorEl && this.overlayVideo) {
+        this.overlayVideo.insertAdjacentElement('afterend', this.subtitleMirrorEl);
+      }
+      this._syncOverlayGeometry();
+    }
+
+    _bindOriginalVideoEvents(origVideo) {
+      if (!origVideo) return;
+      origVideo.addEventListener('play', this._boundOrigPlay);
+      origVideo.addEventListener('playing', this._boundOrigPlaying);
+      origVideo.addEventListener('pause', this._boundOrigPause);
+      origVideo.addEventListener('waiting', this._boundOrigWaiting);
+      origVideo.addEventListener('stalled', this._boundOrigWaiting);
+      origVideo.addEventListener('seeking', this._boundOrigSeeking);
+      origVideo.addEventListener('seeked', this._boundOrigSeeked);
+      origVideo.addEventListener('ratechange', this._boundOrigRateChange);
+      origVideo.addEventListener('loadstart', this._boundOrigLoadStart);
+      origVideo.addEventListener('emptied', this._boundOrigLoadStart);
+
+      if (origVideo.textTracks) {
+        try {
+          origVideo.textTracks.addEventListener('addtrack', this._boundSyncTextTracks);
+          origVideo.textTracks.addEventListener('change', this._boundSyncTextTracks);
+          origVideo.textTracks.addEventListener('removetrack', this._boundSyncTextTracks);
+        } catch (_) {}
+        this._syncTextTracks();
+      }
+    }
+
+    _unbindOriginalVideoEvents(origVideo) {
+      if (!origVideo) return;
+      origVideo.removeEventListener('play', this._boundOrigPlay);
+      origVideo.removeEventListener('playing', this._boundOrigPlaying);
+      origVideo.removeEventListener('pause', this._boundOrigPause);
+      origVideo.removeEventListener('waiting', this._boundOrigWaiting);
+      origVideo.removeEventListener('stalled', this._boundOrigWaiting);
+      origVideo.removeEventListener('seeking', this._boundOrigSeeking);
+      origVideo.removeEventListener('seeked', this._boundOrigSeeked);
+      origVideo.removeEventListener('ratechange', this._boundOrigRateChange);
+      origVideo.removeEventListener('loadstart', this._boundOrigLoadStart);
+      origVideo.removeEventListener('emptied', this._boundOrigLoadStart);
+
+      if (origVideo.textTracks) {
+        try {
+          origVideo.textTracks.removeEventListener('addtrack', this._boundSyncTextTracks);
+          origVideo.textTracks.removeEventListener('change', this._boundSyncTextTracks);
+          origVideo.textTracks.removeEventListener('removetrack', this._boundSyncTextTracks);
+        } catch (_) {}
+      }
+      for (const track of this._watchedTracks) {
+        try {
+          track.removeEventListener('cuechange', this._boundRenderCues);
+        } catch (_) {}
+      }
+      this._watchedTracks.clear();
+    }
+
+    _syncTextTracks() {
+      const orig = this.origVideo;
+      if (!orig || !orig.textTracks) return;
+      for (let i = 0; i < orig.textTracks.length; i++) {
+        const track = orig.textTracks[i];
+        if (!this._watchedTracks.has(track)) {
+          this._watchedTracks.add(track);
+          try {
+            track.addEventListener('cuechange', this._boundRenderCues);
+          } catch (_) {}
+        }
+      }
+      this._renderSubtitleMirror();
+    }
+
+    _renderSubtitleMirror() {
+      const mirror = this.subtitleMirrorEl;
+      const orig = this.origVideo;
+      if (!mirror || !orig || !orig.textTracks) return;
+
+      // If Jellyfin's own DOM subtitle layer is actively displaying text, avoid double-rendering.
+      const jfSubEl = document.querySelector('.videoSubtitlesInner, .videoSubtitles');
+      if (jfSubEl && isElementVisible(jfSubEl) && (jfSubEl.textContent || '').trim().length > 0) {
+        if (mirror.childElementCount > 0) mirror.innerHTML = '';
+        return;
+      }
+
+      const lines = [];
+      for (let i = 0; i < orig.textTracks.length; i++) {
+        const track = orig.textTracks[i];
+        if (track.mode !== 'showing' || !track.activeCues || track.activeCues.length === 0) {
+          continue;
+        }
+        for (let c = 0; c < track.activeCues.length; c++) {
+          const cue = track.activeCues[c];
+          const text = cue && typeof cue.text === 'string' ? cue.text.replace(/<[^>]+>/g, '').trim() : '';
+          if (text) lines.push(text);
+        }
+      }
+
+      if (lines.length === 0) {
+        if (mirror.childElementCount > 0) mirror.innerHTML = '';
+        return;
+      }
+
+      mirror.innerHTML = lines
+        .map((line) => `<span class="aiu-subtitle-mirror-line">${escapeHtml(line)}</span>`)
+        .join('');
+    }
+
+    rebindOriginalVideo(newOrigVideo) {
+      if (this.destroyed || !newOrigVideo || newOrigVideo === this.origVideo) return;
+      this._unbindOriginalVideoEvents(this.origVideo);
+      this.origVideo = newOrigVideo;
+      this.isOrigBuffering = newOrigVideo.readyState < 3;
+      this._mountOverlayNextTo(newOrigVideo);
+      this._bindOriginalVideoEvents(newOrigVideo);
+    }
+
+    async attachOverlay(origVideo) {
       const MediaSourceCtor = getMediaSourceCtor();
       if (!MediaSourceCtor) {
         throw new Error('MediaSource API is unavailable in this browser.');
       }
 
-      this.videoEl = videoEl;
-      const wasPaused = videoEl.paused;
-      const savedRate = videoEl.playbackRate || 1;
-      const savedVolume = videoEl.volume;
-      const savedMuted = videoEl.muted;
+      this.isOverlay = true;
+      this.origVideo = origVideo;
+
+      // Calibrate transcode offset if origVideo was already playing an offset HLS transcode.
+      const origSrc = origVideo.currentSrc || origVideo.src || '';
+      const rawTime = Number.isFinite(origVideo.currentTime) ? Math.max(0, origVideo.currentTime) : 0;
+      const isShortenedBlob =
+        origSrc.startsWith('blob:') &&
+        (!Number.isFinite(origVideo.duration) ||
+          this.totalDurationSeconds <= 0 ||
+          Math.abs(origVideo.duration - this.totalDurationSeconds) >= 8);
+      if (isShortenedBlob && state.mediaTiming.transcodeStartSeconds <= 0) {
+        const inferredOffset = this.startSeconds - rawTime;
+        this.initialTranscodeOffset = inferredOffset > 4.0 ? inferredOffset : 0;
+      } else {
+        this.initialTranscodeOffset = 0;
+      }
+
+      const overlay = document.createElement('video');
+      overlay.className = 'aiu-overlay-video';
+      overlay.muted = true;
+      overlay.defaultMuted = true;
+      overlay.playsInline = true;
+      overlay.controls = false;
+      overlay.preload = 'auto';
+      overlay.setAttribute('muted', '');
+      overlay.setAttribute('playsinline', '');
+      overlay.setAttribute('aria-hidden', 'true');
+      try {
+        overlay.disablePictureInPicture = true;
+      } catch (_) {}
+
+      const mirror = document.createElement('div');
+      mirror.className = 'aiu-subtitle-mirror';
+      mirror.setAttribute('aria-hidden', 'true');
+
+      this.overlayVideo = overlay;
+      this.subtitleMirrorEl = mirror;
+      this.videoEl = overlay;
+
+      this._mountOverlayNextTo(origVideo);
+      window.addEventListener('resize', this._boundResize);
 
       const ms = new MediaSourceCtor();
       this.mediaSource = ms;
@@ -447,7 +957,7 @@
         };
         ms.addEventListener('sourceopen', onOpen, { once: true });
         try {
-          videoEl.src = this.objectUrl;
+          overlay.src = this.objectUrl;
         } catch (err) {
           ms.removeEventListener('sourceopen', onOpen);
           reject(err);
@@ -477,16 +987,16 @@
         this.firstSegmentBuffer = null;
       });
 
-      this._alignPlayheadToBuffered(this.startSeconds);
-      videoEl.playbackRate = savedRate;
-      videoEl.volume = savedVolume;
-      videoEl.muted = savedMuted;
+      // Align immediately to origVideo's CURRENT movie timestamp (which may have advanced 1-2s during GPU warmup).
+      const liveTarget = this.getMovieTimeSeconds();
+      this._alignPlayheadToBuffered(liveTarget);
+      overlay.playbackRate = origVideo.playbackRate || 1;
 
-      videoEl.addEventListener('seeking', this._boundOnSeeking);
-      videoEl.addEventListener('timeupdate', this._boundOnTimeUpdate);
+      this._bindOriginalVideoEvents(origVideo);
+      overlay.addEventListener('timeupdate', this._boundOnTimeUpdate);
 
-      if (!wasPaused) {
-        videoEl.play().catch(() => {});
+      if (!origVideo.paused && origVideo.readyState >= 3) {
+        overlay.play().catch(() => {});
       }
 
       if (this.initialEnded && !this.endOfStreamCalled && ms.readyState === 'open') {
@@ -498,7 +1008,235 @@
         });
       }
 
+      // Cross-fade in smoothly once the first upscaled frame is decoded.
+      const reveal = () => {
+        if (!this.destroyed && !this.isSeekingWorker) {
+          this._setOverlayVisible(true);
+        }
+      };
+      if (overlay.readyState >= 2) {
+        reveal();
+      } else {
+        overlay.addEventListener('loadeddata', reveal, { once: true });
+        window.setTimeout(reveal, 350);
+      }
+
       this._startPump();
+      this._startSyncLoop();
+    }
+
+    async attach(videoEl) {
+      return this.attachOverlay(videoEl);
+    }
+
+    _onOrigPlay() {
+      if (this.destroyed || !this.overlayVideo) return;
+      this.isOrigBuffering = false;
+      if (!this.isSeekingWorker && this._isTimeBuffered(this.getMovieTimeSeconds(), 1.0)) {
+        this.overlayVideo.play().catch(() => {});
+      }
+    }
+
+    _onOrigPlaying() {
+      if (this.destroyed || !this.overlayVideo) return;
+      this.isOrigBuffering = false;
+      const target = this.getMovieTimeSeconds();
+      if (!this.isSeekingWorker && this._isTimeBuffered(target, 1.0)) {
+        if (Math.abs((this.overlayVideo.currentTime || 0) - target) > 0.2) {
+          this._setVideoTimeSilently(target);
+        }
+        this.overlayVideo.playbackRate = this.origVideo ? (this.origVideo.playbackRate || 1) : 1;
+        this.overlayVideo.play().catch(() => {});
+        this._setOverlayVisible(true);
+      }
+    }
+
+    _onOrigPause() {
+      if (this.destroyed || !this.overlayVideo) return;
+      try {
+        this.overlayVideo.pause();
+      } catch (_) {}
+    }
+
+    _onOrigWaiting() {
+      if (this.destroyed || !this.overlayVideo) return;
+      this.isOrigBuffering = true;
+      try {
+        this.overlayVideo.pause();
+      } catch (_) {}
+    }
+
+    _onOrigLoadStart() {
+      // Fired when Jellyfin switches audio track or reloads an HLS manifest in place!
+      // Pause overlay cleanly while origVideo buffers the new audio language — zero worker restart!
+      if (this.destroyed || !this.overlayVideo) return;
+      this.isOrigBuffering = true;
+      try {
+        this.overlayVideo.pause();
+      } catch (_) {}
+    }
+
+    _onOrigRateChange() {
+      if (this.destroyed || !this.overlayVideo || !this.origVideo) return;
+      this.overlayVideo.playbackRate = this.origVideo.playbackRate || 1;
+    }
+
+    _onOrigSeeking() {
+      if (this.destroyed || !this.origVideo || !this.overlayVideo) return;
+      const target = this.getMovieTimeSeconds();
+      if (this._isTimeBuffered(target, 0.75)) {
+        this._setVideoTimeSilently(target);
+        return;
+      }
+      // Temporarily show origVideo immediately during distant scrub so scrubbing stays instant.
+      this._setOverlayVisible(false);
+      try {
+        this.overlayVideo.pause();
+      } catch (_) {}
+    }
+
+    _onOrigSeeked() {
+      if (this.destroyed || !this.origVideo || !this.overlayVideo) return;
+      const target = this.getMovieTimeSeconds();
+      if (this._isTimeBuffered(target, 0.75)) {
+        if (this.seekDebounceTimer) {
+          window.clearTimeout(this.seekDebounceTimer);
+          this.seekDebounceTimer = null;
+        }
+        this._setVideoTimeSilently(target);
+        if (!this.origVideo.paused) {
+          this.overlayVideo.play().catch(() => {});
+        }
+        this._setOverlayVisible(true);
+        return;
+      }
+
+      this._scheduleWorkerSeek(target);
+    }
+
+    _scheduleWorkerSeek(targetSec) {
+      if (this.destroyed || this.isSeekingWorker) return;
+      if (this.seekDebounceTimer) {
+        window.clearTimeout(this.seekDebounceTimer);
+      }
+      this.seekDebounceTimer = window.setTimeout(() => {
+        this.seekDebounceTimer = null;
+        const latestTarget = this.isOverlay ? this.getMovieTimeSeconds() : targetSec;
+        if (this._isTimeBuffered(latestTarget, 1.0)) {
+          this._setVideoTimeSilently(latestTarget);
+          if (this.origVideo && !this.origVideo.paused) {
+            this.overlayVideo.play().catch(() => {});
+          }
+          this._setOverlayVisible(true);
+          return;
+        }
+        this.seekTo(latestTarget);
+      }, 250);
+    }
+
+    _startSyncLoop() {
+      if (this.syncRafId || this.destroyed) return;
+      const step = () => {
+        if (this.destroyed) {
+          this.syncRafId = null;
+          return;
+        }
+        this._syncTick();
+        this.syncRafId = window.requestAnimationFrame(step);
+      };
+      this.syncRafId = window.requestAnimationFrame(step);
+    }
+
+    _syncTick() {
+      const orig = this.origVideo;
+      const overlay = this.overlayVideo;
+      if (!orig || !overlay || !this.sourceBuffer) return;
+
+      const nowMs = performance.now();
+      if (nowMs - this.lastStyleSyncAt > 1000) {
+        this.lastStyleSyncAt = nowMs;
+        this._syncOverlayGeometry();
+      }
+
+      if (this.isSeekingWorker) {
+        return;
+      }
+
+      const targetSec = this.getMovieTimeSeconds();
+      const bounds = this._getBufferedBounds();
+
+      // If Jellyfin is paused or buffering (e.g. mid audio-language switch), hold the overlay cleanly.
+      if (orig.paused || this.isOrigBuffering || orig.readyState < 3) {
+        if (!overlay.paused) {
+          try {
+            overlay.pause();
+          } catch (_) {}
+        }
+        if (orig.paused && !orig.seeking && this._isTimeBuffered(targetSec, 0.3)) {
+          if (Math.abs((overlay.currentTime || 0) - targetSec) > 0.08) {
+            this._setVideoTimeSilently(targetSec);
+          }
+          this._setOverlayVisible(true);
+        }
+        this.bufferStallStartedAt = 0;
+        return;
+      }
+
+      // Check whether targetSec is inside our upscaled buffer.
+      if (this._isTimeBuffered(targetSec, 0.5)) {
+        this.bufferStallStartedAt = 0;
+        const baseRate = orig.playbackRate || 1;
+        const drift = (overlay.currentTime || 0) - targetSec;
+
+        if (Math.abs(drift) > 0.35) {
+          this._setVideoTimeSilently(targetSec);
+          overlay.playbackRate = baseRate;
+        } else if (Math.abs(drift) > 0.04) {
+          const adjust = Math.max(-0.08, Math.min(0.08, -drift * 0.45));
+          overlay.playbackRate = Math.max(0.5, Math.min(2.0, baseRate + adjust));
+        } else if (overlay.playbackRate !== baseRate) {
+          overlay.playbackRate = baseRate;
+        }
+
+        if (overlay.paused) {
+          overlay.play().catch(() => {});
+        }
+        if (overlay.readyState >= 2) {
+          this._setOverlayVisible(true);
+        }
+        return;
+      }
+
+      // targetSec is outside current upscaled buffer.
+      if (bounds && targetSec > bounds.end && targetSec <= bounds.end + 7.0 && !this.playlistEnded) {
+        // Worker is actively encoding just ahead — wait without restarting worker.
+        if (!overlay.paused) {
+          try {
+            overlay.pause();
+          } catch (_) {}
+        }
+        if (!this.bufferStallStartedAt) {
+          this.bufferStallStartedAt = nowMs;
+        } else if (nowMs - this.bufferStallStartedAt > 1200) {
+          // Temporarily reveal origVideo underneath so playback NEVER freezes while GPU catches up!
+          this._setOverlayVisible(false);
+        }
+        if (!this.pumping) {
+          this._pumpTick();
+        }
+        return;
+      }
+
+      // Distant mismatch (e.g. seek or post-track-switch jump) -> reveal origVideo & seek worker.
+      if (bounds && (targetSec < bounds.start - 4.0 || targetSec > bounds.end + 7.0)) {
+        this._setOverlayVisible(false);
+        if (!overlay.paused) {
+          try {
+            overlay.pause();
+          } catch (_) {}
+        }
+        this._scheduleWorkerSeek(targetSec);
+      }
     }
 
     _startPump() {
@@ -512,7 +1250,7 @@
     async _evictOldBuffer(keepBehindSeconds) {
       const sb = this.sourceBuffer;
       if (!sb || !this.videoEl || sb.buffered.length === 0) return;
-      const now = this.videoEl.currentTime || 0;
+      const now = this.isOverlay ? this.getMovieTimeSeconds() : (this.videoEl.currentTime || 0);
       const removeEnd = now - keepBehindSeconds;
       const bufStart = sb.buffered.start(0);
       if (removeEnd > bufStart + 5) {
@@ -588,7 +1326,12 @@
         }
       } catch (err) {
         if (this.destroyed || (err && err.name === 'AbortError')) return;
-        // Transient fetch errors will retry on the next tick.
+        if (err && err.status === 404 && !this.sessionLostTriggered) {
+          this.sessionLostTriggered = true;
+          if (typeof this.onSessionLost === 'function') {
+            this.onSessionLost(this.getMovieTimeSeconds());
+          }
+        }
       } finally {
         this.pumping = false;
       }
@@ -602,19 +1345,12 @@
     }
 
     _onSeeking() {
-      if (this.destroyed || this.isInternalSeek || !this.videoEl) return;
+      if (this.isOverlay || this.destroyed || this.isInternalSeek || !this.videoEl) return;
       const targetSec = Math.max(0, this.videoEl.currentTime || 0);
       if (this._isTimeBuffered(targetSec)) {
         return;
       }
-
-      if (this.seekDebounceTimer) {
-        window.clearTimeout(this.seekDebounceTimer);
-      }
-      this.seekDebounceTimer = window.setTimeout(() => {
-        this.seekDebounceTimer = null;
-        this.seekTo(targetSec);
-      }, 250);
+      this._scheduleWorkerSeek(targetSec);
     }
 
     async seekTo(targetSeconds) {
@@ -629,7 +1365,7 @@
       this.seekGeneration++;
       const gen = this.seekGeneration;
       this.isSeekingWorker = true;
-      const wasPaused = this.videoEl.paused;
+      this._setOverlayVisible(false);
 
       // Abort any in-flight segment fetches from before the seek.
       try {
@@ -638,7 +1374,6 @@
       this.abortController = new AbortController();
 
       try {
-        showToast(`Seeking AI stream to ${formatTicksClock(clampedTarget * 10000000)}…`, 2500);
         const updated = await apiJson(`AIUpscale/Sessions/${encodeURIComponent(this.sessionId)}/Seek`, {
           method: 'POST',
           body: JSON.stringify({ PositionSeconds: clampedTarget }),
@@ -694,16 +1429,26 @@
           this.appendedKeys.add(firstSeg.key);
         });
 
-        this._alignPlayheadToBuffered(newStart);
-        if (!wasPaused) {
+        const liveTarget = this.isOverlay ? this.getMovieTimeSeconds() : newStart;
+        this._alignPlayheadToBuffered(liveTarget);
+        const shouldPlay = this.origVideo ? (!this.origVideo.paused && this.origVideo.readyState >= 3) : false;
+        if (shouldPlay) {
           this.videoEl.play().catch(() => {});
+        }
+        if (this._isTimeBuffered(liveTarget, 1.0)) {
+          this._setOverlayVisible(true);
         }
         if (typeof this.onSeekApplied === 'function') {
           this.onSeekApplied(newStart);
         }
       } catch (err) {
         if (!this.destroyed && (!err || err.name !== 'AbortError')) {
-          showToast(`AI stream seek failed: ${err.message}`, 4000);
+          if (err && (err.status === 404 || /404/.test(String(err.message || ''))) && !this.sessionLostTriggered) {
+            this.sessionLostTriggered = true;
+            if (typeof this.onSessionLost === 'function') {
+              this.onSessionLost(this.getMovieTimeSeconds());
+            }
+          }
         }
       } finally {
         if (gen === this.seekGeneration) {
@@ -716,6 +1461,10 @@
     destroy() {
       this.destroyed = true;
       this.seekGeneration++;
+      if (this.syncRafId) {
+        window.cancelAnimationFrame(this.syncRafId);
+        this.syncRafId = null;
+      }
       if (this.pollTimer) {
         window.clearInterval(this.pollTimer);
         this.pollTimer = null;
@@ -724,9 +1473,11 @@
         window.clearTimeout(this.seekDebounceTimer);
         this.seekDebounceTimer = null;
       }
+      window.removeEventListener('resize', this._boundResize);
       try {
         this.abortController.abort();
       } catch (_) {}
+      this._unbindOriginalVideoEvents(this.origVideo);
       if (this.videoEl) {
         this.videoEl.removeEventListener('seeking', this._boundOnSeeking);
         this.videoEl.removeEventListener('timeupdate', this._boundOnTimeUpdate);
@@ -737,6 +1488,21 @@
             this.mediaSource.endOfStream();
           }
         } catch (_) {}
+      }
+      if (this.overlayVideo) {
+        try {
+          this.overlayVideo.pause();
+          this.overlayVideo.removeAttribute('src');
+          this.overlayVideo.load();
+          this.overlayVideo.remove();
+        } catch (_) {}
+        this.overlayVideo = null;
+      }
+      if (this.subtitleMirrorEl) {
+        try {
+          this.subtitleMirrorEl.remove();
+        } catch (_) {}
+        this.subtitleMirrorEl = null;
       }
       if (this.objectUrl) {
         try {
@@ -750,6 +1516,7 @@
       this.sourceBuffer = null;
       this.mediaSource = null;
       this.videoEl = null;
+      this.origVideo = null;
     }
   }
 
@@ -844,7 +1611,7 @@
   }
 
   function extractItemIdFromVideoSrc() {
-    const videoEl = document.querySelector('video');
+    const videoEl = getOriginalVideoElement();
     const src = videoEl ? (videoEl.currentSrc || videoEl.src || '') : '';
     const m = src.match(/\/videos\/([a-f0-9-]{32,36})\//i);
     return m ? m[1] : null;
@@ -896,30 +1663,35 @@
     if (!getMediaSourceCtor()) {
       return false;
     }
-    // If we already own the <video> element via our in-place MSE session, changing resolution/model stays in-place.
-    if (state.inPlaceSession && state.inPlaceSession.videoEl === videoEl) {
-      return true;
-    }
-    // For Direct Play (HTTP/HTTPS src), no competing Jellyfin hls.js instance owns <video>,
-    // so we can seamlessly swap in-place without triggering PlayCommand.PlayNow or starting a new session.
+    // Synchronized video-only overlay works seamlessly for BOTH Direct Play (HTTP/HTTPS)
+    // and Jellyfin HLS/remux/transcode streams (blob: via hls.js) without ever touching
+    // origVideo.src, starting a new Jellyfin stream, or disrupting audio/subtitle switching!
     const currentSrc = videoEl.currentSrc || videoEl.src || '';
-    return Boolean(currentSrc) && !currentSrc.startsWith('blob:');
+    return Boolean(currentSrc || videoEl.readyState > 0);
   }
 
   function getLivePositionTicks(serverTicks, isAlreadyAiActive, isInPlaceActive) {
-    const videoEl = document.querySelector('video');
+    const videoEl = getOriginalVideoElement();
+    const osdTicks = getOsdPositionTicks();
+    const srvTicks = Number.isFinite(serverTicks) && serverTicks > 0 ? serverTicks : 0;
+
+    // When our synchronized overlay is active, ask it for the exact calibrated movie timestamp.
+    if (isInPlaceActive && state.inPlaceSession && state.inPlaceSession.player) {
+      const overlaySec = state.inPlaceSession.player.getMovieTimeSeconds();
+      if (Number.isFinite(overlaySec) && overlaySec > 0) {
+        return Math.floor(overlaySec * 10000000);
+      }
+    }
+
     const videoSec = videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0
       ? videoEl.currentTime
       : null;
     const videoTicks = videoSec !== null ? Math.floor(videoSec * 10000000) : 0;
-    const osdTicks = getOsdPositionTicks();
-    const srvTicks = Number.isFinite(serverTicks) && serverTicks > 0 ? serverTicks : 0;
 
-    // When already inside our in-place MSE AI stream, SourceBuffer.timestampOffset keeps
-    // video.currentTime aligned directly with the original movie timeline.
+    // When already inside our in-place MSE AI stream, timeline is aligned directly with the movie.
     if (isInPlaceActive) {
-      if (videoTicks > 0) return videoTicks;
       if (osdTicks !== null && osdTicks > 0) return osdTicks;
+      if (videoTicks > 0) return videoTicks;
       return srvTicks;
     }
 
@@ -933,6 +1705,12 @@
 
     // When switching from Original -> AI Upscale, NEVER let a post-seek transcoded
     // video.currentTime (which resets to ~0s on HLS transcodes) clobber the true movie position.
+    if (videoEl) {
+      const src = videoEl.currentSrc || videoEl.src || '';
+      if (!src.startsWith('blob:') && videoTicks > 0) {
+        return videoTicks;
+      }
+    }
     if (osdTicks !== null && osdTicks > 0) {
       return osdTicks;
     }
@@ -943,10 +1721,13 @@
   }
 
   function getResolvedAbsoluteMovieTicks(playback) {
-    const videoEl = document.querySelector('video');
-    if (state.inPlaceSession && videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0) {
-      return Math.floor(videoEl.currentTime * 10000000);
+    if (state.inPlaceSession && state.inPlaceSession.player) {
+      const movieSec = state.inPlaceSession.player.getMovieTimeSeconds();
+      if (Number.isFinite(movieSec) && movieSec > 0) {
+        return Math.floor(movieSec * 10000000);
+      }
     }
+    const videoEl = getOriginalVideoElement();
     if (playback && playback.IsAiUpscaleActive && playback.ActiveRealtimeSession) {
       const rt = playback.ActiveRealtimeSession;
       if (playback.UsesInPlacePlayer) {
@@ -977,6 +1758,20 @@
       const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
       const info = await apiJson(`AIUpscale/Playback/Current${qs}`);
       state.playbackState = info;
+
+      // Sync bitmap subtitle metadata and detect any out-of-band bitmap subtitle switch.
+      if (info && info.HasActivePlayback && state.inPlaceSession && state.inPlaceSession.isOverlay) {
+        if (normalizeGuid(info.ItemId) === normalizeGuid(state.inPlaceSession.itemId)) {
+          if (Array.isArray(info.BitmapSubtitleIndices)) {
+            state.inPlaceSession.bitmapSubtitleIndices = info.BitmapSubtitleIndices;
+          }
+          const srvSub = info.SubtitleStreamIndex !== undefined && info.SubtitleStreamIndex !== null && info.SubtitleStreamIndex >= 0
+            ? info.SubtitleStreamIndex
+            : null;
+          handleObservedSubtitleChange(info.ItemId, srvSub);
+        }
+      }
+
       updateOsdButtonState();
       return info;
     } catch (_) {
@@ -1015,7 +1810,7 @@
     if (active) {
       const height = (ip && ip.outputHeight) || (rt && rt.OutputHeight) || null;
       const model = (ip && ip.modelId) || (rt && rt.ModelId) || 'AI';
-      const modeTag = ip ? ' · In-Place' : '';
+      const modeTag = ip ? (ip.isOverlay ? ' · Seamless Overlay' : ' · In-Place') : '';
       nextTitle = `Real-Time AI Upscale Active (${model}${height ? ` → ${height}p` : ''}${modeTag}) — click for options`;
       nextLabel = height ? `AI ${height}p` : 'AI On';
     } else {
@@ -1045,16 +1840,10 @@
     const active = state.inPlaceSession;
     if (!active) return;
     state.inPlaceSession = null;
-
-    const videoEl = active.videoEl && active.videoEl.isConnected
-      ? active.videoEl
-      : document.querySelector('video');
-    const resumeSeconds =
-      videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0
-        ? videoEl.currentTime
-        : (active.player ? active.player.startSeconds : active.startSeconds || 0);
-    const wasPaused = videoEl ? videoEl.paused : false;
-    const savedRate = videoEl ? (videoEl.playbackRate || 1) : 1;
+    if (state.bitmapSubSwitchTimer) {
+      window.clearTimeout(state.bitmapSubSwitchTimer);
+      state.bitmapSubSwitchTimer = null;
+    }
 
     if (active.player) {
       try {
@@ -1062,21 +1851,33 @@
       } catch (_) {}
     }
 
-    if (restoreVideo && videoEl && active.originalSrc) {
-      videoEl.src = active.originalSrc;
-      videoEl.addEventListener(
-        'loadedmetadata',
-        () => {
-          try {
-            videoEl.currentTime = resumeSeconds;
-            videoEl.playbackRate = savedRate;
-          } catch (_) {}
-          if (!wasPaused) {
-            videoEl.play().catch(() => {});
-          }
-        },
-        { once: true }
-      );
+    // Legacy non-overlay fallback only (e.g. Safari native HLS without MSE):
+    if (!active.isOverlay && restoreVideo && active.originalSrc) {
+      const videoEl = active.videoEl && active.videoEl.isConnected
+        ? active.videoEl
+        : getOriginalVideoElement();
+      if (videoEl) {
+        const resumeSeconds =
+          Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0
+            ? videoEl.currentTime
+            : (active.startSeconds || 0);
+        const wasPaused = videoEl.paused;
+        const savedRate = videoEl.playbackRate || 1;
+        videoEl.src = active.originalSrc;
+        videoEl.addEventListener(
+          'loadedmetadata',
+          () => {
+            try {
+              videoEl.currentTime = resumeSeconds;
+              videoEl.playbackRate = savedRate;
+            } catch (_) {}
+            if (!wasPaused) {
+              videoEl.play().catch(() => {});
+            }
+          },
+          { once: true }
+        );
+      }
     }
 
     try {
@@ -1104,8 +1905,14 @@
     precision,
     deinterlace,
     dedupMode = 'auto',
-    explicitAbsoluteTicks = null
+    explicitAbsoluteTicks = null,
+    extraOpts = null
   ) {
+    const silent = Boolean(extraOpts && extraOpts.silent);
+    const explicitSubIndex = extraOpts && extraOpts.subtitleStreamIndex !== undefined
+      ? extraOpts.subtitleStreamIndex
+      : undefined;
+
     const btn = document.querySelector('#aiupscale-osd-toggle');
     const applyBtn = document.querySelector('#aiu-rt-apply');
     const recBox = document.querySelector('#aiu-rt-rec-box');
@@ -1114,7 +1921,7 @@
     if (btn) btn.classList.add('aiu-busy');
     if (applyBtn) {
       applyBtn.disabled = true;
-      applyBtn.textContent = 'Starting AI stream…';
+      applyBtn.textContent = 'Starting AI overlay…';
     }
 
     // Close the floating popover immediately on Jellyfin Media Player / Desktop so no fixed
@@ -1133,8 +1940,9 @@
     };
     const bounds = resolveTargetBounds(resChoice);
     const freshPlayback = await fetchCurrentPlaybackState();
-    const videoEl = document.querySelector('video');
+    const videoEl = getOriginalVideoElement();
     const preferInPlace = canAttemptInPlaceWebSwap(videoEl);
+    const supportedCodecs = preferInPlace ? getBrowserSupportedVideoCodecs() : [];
     const inPlaceNow = Boolean(state.inPlaceSession);
     const activeNow = isRealtimeActiveNow();
     const serverTicks = freshPlayback
@@ -1148,44 +1956,59 @@
     const positionIsAbsolute = hasExplicitTicks || inPlaceNow || !activeNow;
     const deviceId = getDeviceId();
 
-    showToast(
-      preferInPlace
-        ? `Preparing seamless in-place AI Upscale (${bounds.height}p)…`
-        : `Starting GPU AI Upscale stream (${bounds.height}p)…`,
-      6000
-    );
+    // If replacing an existing overlay (changing resolution/model/bitmap-sub), fade out the old
+    // overlay so origVideo bridges the 1-2s GPU warmup smoothly with zero interruption.
+    if (preferInPlace && state.inPlaceSession && state.inPlaceSession.player) {
+      try {
+        state.inPlaceSession.player.destroy();
+      } catch (_) {}
+      state.inPlaceSession = null;
+    }
+
+    if (!silent) {
+      showToast(
+        preferInPlace
+          ? `Preparing seamless AI Upscale overlay (${bounds.height}p)…`
+          : `Starting GPU AI Upscale stream (${bounds.height}p)…`,
+        5500
+      );
+    }
 
     try {
+      const payload = {
+        DeviceId: deviceId || undefined,
+        ItemId: itemId,
+        PositionTicks: positionTicks,
+        PositionIsAbsolute: positionIsAbsolute,
+        PreferInPlaceSwap: preferInPlace,
+        AudioPolicy: preferInPlace ? 'none' : 'copy',
+        SupportedCodecs: supportedCodecs.length > 0 ? supportedCodecs : undefined,
+        TargetWidth: bounds.width,
+        TargetHeight: bounds.height,
+        ModelId: modelId || 'auto',
+        Codec: codec || undefined,
+        Precision: precision || 'auto',
+        Deinterlace: deinterlace || 'auto',
+        DedupMode: dedupMode || 'auto',
+      };
+      if (explicitSubIndex !== undefined) {
+        payload.SubtitleStreamIndex = explicitSubIndex;
+      }
+
       const res = await apiJson('AIUpscale/Playback/Switch', {
         method: 'POST',
-        body: JSON.stringify({
-          DeviceId: deviceId || undefined,
-          ItemId: itemId,
-          PositionTicks: positionTicks,
-          PositionIsAbsolute: positionIsAbsolute,
-          PreferInPlaceSwap: preferInPlace,
-          TargetWidth: bounds.width,
-          TargetHeight: bounds.height,
-          ModelId: modelId || 'auto',
-          Codec: codec || undefined,
-          Precision: precision || 'auto',
-          Deinterlace: deinterlace || 'auto',
-          DedupMode: dedupMode || 'auto',
-        }),
+        body: JSON.stringify(payload),
       });
 
       const outLabel = res && res.TargetWidth && res.TargetHeight
         ? `${res.TargetWidth}×${res.TargetHeight}`
         : `${bounds.height}p`;
 
-      if (res && res.InPlaceSwapReady && res.PlaylistUrl && videoEl && videoEl.isConnected) {
-        const preservedOriginalSrc =
-          (state.inPlaceSession && state.inPlaceSession.originalSrc) ||
-          videoEl.currentSrc ||
-          videoEl.src;
+      const liveOrigVideo = getOriginalVideoElement() || videoEl;
+      if (res && res.InPlaceSwapReady && res.PlaylistUrl && liveOrigVideo && liveOrigVideo.isConnected) {
         const totalDurationSeconds =
           (res.RunTimeTicks > 0 ? res.RunTimeTicks / 10000000 : 0) ||
-          (Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0);
+          (Number.isFinite(liveOrigVideo.duration) && liveOrigVideo.duration > 0 ? liveOrigVideo.duration : 0);
 
         const msePlayer = new MseHlsPlayer({
           sessionId: res.SessionId,
@@ -1193,16 +2016,38 @@
           startSeconds: Number.isFinite(res.StartSeconds) ? res.StartSeconds : (res.PositionTicks || 0) / 10000000,
           totalDurationSeconds,
           codecHint: res.Codec || codec || '',
-          hasAudioHint: res.HasAudio !== false,
+          hasAudioHint: Boolean(res.HasAudio),
+          isOverlay: true,
           onSeekApplied: (newStart) => {
             if (state.inPlaceSession && state.inPlaceSession.sessionId === res.SessionId) {
               state.inPlaceSession.startSeconds = newStart;
             }
             updateOsdButtonState();
           },
+          onSessionLost: (resumeSec) => {
+            if (state.overlayRecovering) return;
+            const cur = state.inPlaceSession;
+            if (!cur || cur.sessionId !== res.SessionId) return;
+            const curOrig = getOriginalVideoElement();
+            if (!curOrig || !curOrig.isConnected || !isMediaPlaybackActive()) return;
+            state.overlayRecovering = true;
+            applyRealtimeOptions(
+              cur.itemId,
+              state.lastOptions.res,
+              state.lastOptions.modelId,
+              state.lastOptions.codec,
+              state.lastOptions.precision,
+              state.lastOptions.deinterlace,
+              state.lastOptions.dedupMode,
+              Math.floor(Math.max(0, resumeSec || 0) * 10000000),
+              { silent: true }
+            ).finally(() => {
+              state.overlayRecovering = false;
+            });
+          },
         });
 
-        let prep = { supported: false, reason: 'In-place preparation failed.' };
+        let prep = { supported: false, reason: 'Overlay MSE preparation failed.' };
         try {
           prep = await msePlayer.prepare();
         } catch (prepErr) {
@@ -1210,19 +2055,13 @@
         }
 
         if (prep.supported) {
-          // Tear down any previous in-place MSE controller before attaching the new one.
-          if (state.inPlaceSession && state.inPlaceSession.player) {
-            try {
-              state.inPlaceSession.player.destroy();
-            } catch (_) {}
-          }
-
-          await msePlayer.attach(videoEl);
+          await msePlayer.attachOverlay(liveOrigVideo);
           state.inPlaceSession = {
             sessionId: res.SessionId,
             itemId,
-            videoEl,
-            originalSrc: preservedOriginalSrc,
+            videoEl: liveOrigVideo,
+            isOverlay: true,
+            originalSrc: null,
             startSeconds: msePlayer.startSeconds,
             totalDurationSeconds,
             modelId: res.ModelId,
@@ -1230,20 +2069,22 @@
             precision: res.Precision,
             outputWidth: res.TargetWidth,
             outputHeight: res.TargetHeight,
+            burnedSubtitleStreamIndex: res.BurnedSubtitleStreamIndex ?? null,
+            bitmapSubtitleIndices: Array.isArray(res.BitmapSubtitleIndices) ? res.BitmapSubtitleIndices : [],
             player: msePlayer,
           };
           closeRealtimePopover();
-          const atSuffix = res.PositionTicks > 0 ? ` (continuing at ${formatTicksClock(res.PositionTicks)})` : '';
-          showToast(
-            `AI Upscale active in-place: ${res.ModelId || 'auto'} → ${outLabel}${atSuffix}`,
-            5000
-          );
+          if (!silent) {
+            showToast(
+              `AI Upscale active: ${res.ModelId || 'auto'} → ${outLabel} (seamless overlay)`,
+              4500
+            );
+          }
           setTimeout(() => fetchCurrentPlaybackState(), 1200);
           return;
         }
 
-        // Browser MSE did not support the chosen codec (e.g. HEVC on Firefox):
-        // seamlessly hand off the ALREADY-STARTED worker session to PlayNow without restarting GPU.
+        // Browser MSE could not decode even after codec pre-flight: fall back cleanly.
         msePlayer.destroy();
         const fbRes = await apiJson('AIUpscale/Playback/FallbackSwitch', {
           method: 'POST',
@@ -1280,16 +2121,17 @@
         setTimeout(() => fetchCurrentPlaybackState(), 1500);
       } else if (res && res.PlaylistUrl) {
         // Native HLS fallback (e.g. Safari without MSE) when server session could not receive PlayNow.
-        if (!videoEl) {
+        if (!liveOrigVideo) {
           throw new Error('Could not send Play command to active player session.');
         }
-        const originalSrc = videoEl.currentSrc || videoEl.src;
-        videoEl.src = apiUrl(res.PlaylistUrl);
-        videoEl.play().catch(() => {});
+        const originalSrc = liveOrigVideo.currentSrc || liveOrigVideo.src;
+        liveOrigVideo.src = apiUrl(res.PlaylistUrl);
+        liveOrigVideo.play().catch(() => {});
         state.inPlaceSession = {
           sessionId: res.SessionId,
           itemId,
-          videoEl,
+          videoEl: liveOrigVideo,
+          isOverlay: false,
           originalSrc,
           startSeconds: (res.PositionTicks || 0) / 10000000,
           totalDurationSeconds: res.RunTimeTicks > 0 ? res.RunTimeTicks / 10000000 : 0,
@@ -1298,6 +2140,8 @@
           precision: res.Precision,
           outputWidth: res.TargetWidth,
           outputHeight: res.TargetHeight,
+          burnedSubtitleStreamIndex: res.BurnedSubtitleStreamIndex ?? null,
+          bitmapSubtitleIndices: Array.isArray(res.BitmapSubtitleIndices) ? res.BitmapSubtitleIndices : [],
           player: null,
         };
         closeRealtimePopover();
@@ -1312,7 +2156,9 @@
         applyBtn.disabled = false;
         applyBtn.textContent = prevApplyText || 'Enable Real-Time Upscale';
       }
-      showToast(`Real-time AI Upscale failed: ${err.message}`, 7000);
+      if (!silent) {
+        showToast(`Real-time AI Upscale failed: ${err.message}`, 7000);
+      }
     } finally {
       if (btn) btn.classList.remove('aiu-busy');
       updateOsdButtonState();
@@ -1519,7 +2365,9 @@
         const h = rt.OutputHeight || rt.outputHeight;
         const m = rt.ModelId || rt.modelId;
         const c = (rt.Codec || rt.codec) ? ` · ${rt.Codec || rt.codec}` : '';
-        const modeLabel = state.inPlaceSession ? 'In-Place (No Reload)' : 'Session Stream';
+        const modeLabel = state.inPlaceSession
+          ? (state.inPlaceSession.isOverlay ? 'Seamless Overlay (No New Stream)' : 'In-Place (No Reload)')
+          : 'Session Stream';
         const absTicks = getResolvedAbsoluteMovieTicks(playback);
         const totalTicks = (playback && playback.RunTimeTicks) ||
           (state.inPlaceSession && state.inPlaceSession.totalDurationSeconds > 0
@@ -1950,8 +2798,7 @@
     return true;
   }
 
-  function isMediaPlaybackActive() {
-    if (state.inPlaceSession) return true;
+  function isJellyfinPlayerViewActive() {
     if (document.fullscreenElement || document.webkitFullscreenElement) return true;
 
     const hash = window.location.hash || '';
@@ -1972,7 +2819,7 @@
 
     const videos = document.querySelectorAll('video');
     for (const v of videos) {
-      if (v.classList && v.classList.contains('backdropVideo')) continue;
+      if (v.classList && (v.classList.contains('aiu-overlay-video') || v.classList.contains('backdropVideo'))) continue;
       if (typeof v.closest === 'function' && v.closest('.backdropContainer')) continue;
       if (isElementVisible(v) && (v.currentSrc || v.src || v.readyState > 0)) {
         return true;
@@ -1980,6 +2827,10 @@
     }
 
     return false;
+  }
+
+  function isMediaPlaybackActive() {
+    return Boolean(state.inPlaceSession) || isJellyfinPlayerViewActive();
   }
 
   function removeQueueWidgets() {
@@ -2185,8 +3036,20 @@
   }
 
   function scanDom() {
-    if (state.inPlaceSession && state.inPlaceSession.videoEl && !state.inPlaceSession.videoEl.isConnected) {
-      stopInPlaceSession(false);
+    if (state.inPlaceSession) {
+      const active = state.inPlaceSession;
+      if (active.videoEl && !active.videoEl.isConnected) {
+        const replacementVideo = getOriginalVideoElement();
+        if (active.isOverlay && active.player && replacementVideo && isJellyfinPlayerViewActive()) {
+          // Jellyfin recreated the <video> node (e.g. during an audio track switch): rebind seamlessly!
+          active.videoEl = replacementVideo;
+          active.player.rebindOriginalVideo(replacementVideo);
+        } else {
+          stopInPlaceSession(false);
+        }
+      } else if (active.isOverlay && !isJellyfinPlayerViewActive()) {
+        stopInPlaceSession(false);
+      }
     }
     injectOsdToggleButton();
     syncQueueWidgetVisibility();
@@ -2240,6 +3103,7 @@
     }
   });
 
+  installPlaybackNetworkObserver();
   state.emptyQueuePolls = 0;
   scheduleQueuePoll(2000);
   state.playbackPollTimer = window.setInterval(() => {
