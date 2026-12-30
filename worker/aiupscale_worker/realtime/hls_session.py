@@ -280,7 +280,10 @@ def build_hls_encoder_command(
 
     if has_audio:
         selected_audio = source_audio_codecs[audio_idx].lower()
-        if audio_policy == "copy" and selected_audio in ("aac", "mp3"):
+        # Only stream-copy AAC/MP3 at t=0. On non-zero seeks or language switches,
+        # re-encode with aresample=async=1:first_pts=0 so audio aligns sample-accurately
+        # with pipe:0 video (PTS=0) and time-shifted subtitles instead of snapping to keyframes.
+        if audio_policy == "copy" and start_seconds <= 0 and selected_audio in ("aac", "mp3"):
             cmd.extend(["-c:a", "copy"])
         else:
             src_channels = (
@@ -292,6 +295,8 @@ def build_hls_encoder_command(
             audio_bitrate = (
                 "512k" if target_channels >= 5 else ("384k" if target_channels >= 3 else "192k")
             )
+            if start_seconds > 0:
+                cmd.extend(["-af", "aresample=async=1:first_pts=0"])
             cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate, "-ac", str(target_channels)])
 
     if has_audio:

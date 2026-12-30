@@ -109,7 +109,7 @@ public sealed class PlaybackLifecycleListener : IHostedService
             return session.LastReportedAbsoluteTicks;
         }
 
-        if (session.StartSeconds <= 0.0)
+        if (session.ServerOnlyOffsetTicks <= 0)
         {
             if (reportedTicks > 0)
             {
@@ -180,10 +180,11 @@ public sealed class PlaybackLifecycleListener : IHostedService
             return true;
         }
 
-        // During the transitional switch grace window, the newly started HLS stream starts at t=0,
-        // so its elapsed position cannot be close to StartSeconds unless StartSeconds itself is tiny.
+        // During the transitional switch grace window, the newly started HLS stream starts at
+        // ClientStartTimeTicks (0 on initial switch, or the client's StartTimeTicks on a track switch).
         double elapsedWallSec = Math.Max(0.0, (utcNow - session.StartedAtUtc).TotalSeconds);
-        double maxRelativeSec = Math.Max(30.0, (elapsedWallSec * 4.0) + 20.0);
+        double clientBaseSec = Math.Max(0.0, session.ClientStartTimeTicks / (double)TimeSpan.TicksPerSecond);
+        double maxRelativeSec = clientBaseSec + Math.Max(30.0, (elapsedWallSec * 4.0) + 20.0);
         double reportedSec = reportedTicks / (double)TimeSpan.TicksPerSecond;
         return reportedSec <= maxRelativeSec;
     }
@@ -227,6 +228,54 @@ public sealed class PlaybackLifecycleListener : IHostedService
                 e.Session?.PlayState,
                 isFinalStop: true,
                 utcNow);
+        }
+
+        // For in-place Web overlays, Jellyfin Web's changeStream() (e.g. changing audio language)
+        // emits a transient PlaybackStopped right before starting the new audio stream.
+        // Wait briefly and keep the overlay worker alive if the user is still playing or fetching segments.
+        if (activeSession is not null && activeSession.UsesInPlacePlayer)
+        {
+            string overlaySessionId = activeSession.SessionId;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                    RealtimeSessionRecord? current = _realtimeSessions.GetSession(overlaySessionId);
+                    if (current is null)
+                    {
+                        return;
+                    }
+
+                    bool stillPlayingSameItem = _jellyfinSessions.Sessions.Any(s =>
+                        s.UserId == userId &&
+                        s.NowPlayingItem is not null &&
+                        s.NowPlayingItem.Id == itemId);
+                    bool recentlyFetched = current.LastAccessUtc > utcNow.AddSeconds(1);
+
+                    if (stillPlayingSameItem || recentlyFetched)
+                    {
+                        _logger.LogDebug(
+                            "Kept in-place overlay session {SessionId} alive across transient PlaybackStopped (track switch) for item {ItemId}.",
+                            overlaySessionId,
+                            itemId);
+                        return;
+                    }
+
+                    if (await _realtimeSessions.StopSessionAsync(overlaySessionId).ConfigureAwait(false))
+                    {
+                        _logger.LogInformation(
+                            "Released idle in-place AI upscale session {SessionId} after playback stopped for item {ItemId}.",
+                            overlaySessionId,
+                            itemId);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Error cleaning up in-place overlay session {SessionId} after playback stop.", overlaySessionId);
+                }
+            });
+            return;
         }
 
         _ = Task.Run(async () =>
