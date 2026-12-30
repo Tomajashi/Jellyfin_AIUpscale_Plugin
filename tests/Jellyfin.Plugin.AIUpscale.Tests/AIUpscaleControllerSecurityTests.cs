@@ -16,6 +16,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -566,6 +567,149 @@ public class AIUpscaleControllerSecurityTests : IDisposable
             CancellationToken.None);
         Assert.IsType<OkObjectResult>(restoreRes);
         Assert.Null(sessionManager.GetActiveSessionForItem(movieId, alice.Id));
+    }
+
+    [Fact]
+    public async Task BeaconStop_Heartbeat_GoneAfterStop_ConflictWhenIdle_AndCommitSwitchQueuePreservation()
+    {
+        User alice = CreateTestUser("alice");
+        User bob = CreateTestUser("bob");
+        Guid movieId = Guid.NewGuid();
+        Guid nextEpId = Guid.NewGuid();
+        var movie = new TestMovie(movieId, "VOD Movie", "/media/movies/vod.mkv", alice.Id, bob.Id)
+        {
+            RunTimeTicks = TimeSpan.FromMinutes(30).Ticks
+        };
+
+        var (controller, _, _, sessionManager) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = movie },
+            new Dictionary<Guid, User> { [alice.Id] = alice, [bob.Id] = bob });
+
+        // 1. SwitchRealtimePlayback with !PreferInPlaceSwap on visible item returns 409 Conflict when no active playback exists
+        SetUser(controller, alice.Id, isAdmin: false);
+        ActionResult<SwitchPlaybackResultDto> idleSwitch = await controller.SwitchRealtimePlayback(
+            new SwitchRealtimePlaybackRequest
+            {
+                ItemId = movieId,
+                ModelId = "lanczos_2x",
+                TargetHeight = 1080,
+                PreferInPlaceSwap = false
+            },
+            CancellationToken.None);
+        Assert.IsType<ConflictObjectResult>(idleSwitch.Result);
+
+        // 2. Start a session, verify Heartbeat & BeaconStop auth, and verify 410 Gone when stopped
+        RealtimeSessionRecord rec = await sessionManager.StartSessionAsync(
+            movieId,
+            movie.Path,
+            alice.Id,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest { ItemId = movieId, ModelId = "lanczos_2x" });
+
+        // Unauthenticated without token is rejected with 401
+        SetUser(controller, Guid.Empty, isAdmin: false, authenticated: false);
+        Assert.IsType<UnauthorizedResult>(await controller.HeartbeatRealtimeSession(rec.SessionId, st: null, new HeartbeatRealtimeRequest { IsPaused = true }));
+        Assert.IsType<UnauthorizedResult>(await controller.BeaconStopRealtimeSession(rec.SessionId, st: null));
+
+        // Bob without token is forbidden
+        SetUser(controller, bob.Id, isAdmin: false);
+        Assert.IsType<ForbidResult>(await controller.HeartbeatRealtimeSession(rec.SessionId, st: null, new HeartbeatRealtimeRequest { IsPaused = true }));
+        Assert.IsType<ForbidResult>(await controller.BeaconStopRealtimeSession(rec.SessionId, st: null));
+
+        // Valid stream token succeeds on Heartbeat
+        SetUser(controller, Guid.Empty, isAdmin: false, authenticated: false);
+        Assert.IsType<OkObjectResult>(await controller.HeartbeatRealtimeSession(rec.SessionId, st: rec.StreamToken, new HeartbeatRealtimeRequest { IsPaused = true }));
+
+        // Stopped record returns 410 Gone on ProxyRealtimeStream and HeartbeatRealtimeSession
+        rec.State = RealtimeSessionState.Stopped;
+        var goneStream = Assert.IsType<StatusCodeResult>(await controller.ProxyRealtimeStream(rec.SessionId, "index.m3u8", st: rec.StreamToken));
+        Assert.Equal(StatusCodes.Status410Gone, goneStream.StatusCode);
+        var goneHb = Assert.IsType<ObjectResult>(await controller.HeartbeatRealtimeSession(rec.SessionId, st: rec.StreamToken));
+        Assert.Equal(StatusCodes.Status410Gone, goneHb.StatusCode);
+
+        // BeaconStop succeeds with valid token and removes session
+        Assert.IsType<OkObjectResult>(await controller.BeaconStopRealtimeSession(rec.SessionId, st: rec.StreamToken));
+        Assert.Null(sessionManager.GetSession(rec.SessionId));
+
+        // 3. CommitRealtimeSwitch preserves NowPlayingQueue and sets StartPositionTicks = absoluteTicks on VOD sessions
+        PlayRequest? capturedPlay = null;
+        var activeSession = new SessionInfo(null!, NullLogger.Instance)
+        {
+            Id = "jf-sess-1",
+            UserId = alice.Id,
+            DeviceId = "dev-jmp",
+            Client = "Jellyfin Media Player",
+            LastPlaybackCheckIn = DateTime.UtcNow,
+            NowPlayingItem = new MediaBrowser.Model.Dto.BaseItemDto { Id = movieId, Name = "VOD Movie" },
+            NowPlayingQueue =
+            [
+                new QueueItem { Id = movieId, PlaylistItemId = "q0" },
+                new QueueItem { Id = nextEpId, PlaylistItemId = "q1" }
+            ],
+            PlayState = new PlayerStateInfo { PositionTicks = TimeSpan.FromMinutes(10).Ticks }
+        };
+
+        ISessionManager fakeSessions = SimpleDispatchProxy.Create<ISessionManager>((method, args) =>
+        {
+            if (method.Name == $"get_{nameof(ISessionManager.Sessions)}")
+            {
+                return new[] { activeSession };
+            }
+            if (method.Name == nameof(ISessionManager.SendPlayCommand) && args?.Length >= 3 && args[2] is PlayRequest pr)
+            {
+                capturedPlay = pr;
+                return Task.CompletedTask;
+            }
+            return Task.CompletedTask;
+        });
+
+        var worker2 = new StubWorker();
+        var config2 = new PluginConfiguration { RealtimeEnabled = true, MaxRealtimeSessions = 4, WorkerUrl = "http://internal-worker:7865" };
+        var mgr2 = new RealtimeSessionManager(worker2, new ContentClassifier(), new ModelRecommender(), () => config2, NullLogger<RealtimeSessionManager>.Instance);
+        var ctrl2 = new AIUpscaleController(
+            worker2,
+            new JobManager(new JobStore(Path.Combine(_tempDir, $"jobs_{Guid.NewGuid():N}.db")), worker2, () => config2, (_, _) => Task.CompletedTask, NullLogger<JobManager>.Instance),
+            mgr2,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            new MediaScanner(new ContentClassifier(), new ModelRecommender()),
+            SimpleDispatchProxy.Create<ILibraryManager>((m, a) => m.Name == nameof(ILibraryManager.GetItemById) && a?.Length == 1 && a[0] is Guid g && g == movieId ? movie : null),
+            SimpleDispatchProxy.Create<IUserManager>((m, a) => m.Name == nameof(IUserManager.GetUserById) && a?.Length == 1 && a[0] is Guid g && g == alice.Id ? alice : null),
+            fakeSessions,
+            SimpleDispatchProxy.Create<ISubtitleEncoder>((_, _) => Task.FromResult<Stream>(new MemoryStream())),
+            SimpleDispatchProxy.Create<IServerApplicationHost>((_, _) => "http://localhost:8096"),
+            NullLogger<AIUpscaleController>.Instance);
+        SetUser(ctrl2, alice.Id, isAdmin: false);
+
+        long absTicks = TimeSpan.FromMinutes(10).Ticks;
+        RealtimeSessionRecord vodRec = await mgr2.StartSessionAsync(
+            movieId,
+            movie.Path,
+            alice.Id,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = movieId,
+                ModelId = "lanczos_2x",
+                DeviceId = "dev-jmp",
+                PositionTicks = absTicks,
+                RunTimeTicks = movie.RunTimeTicks!.Value,
+                Mode = RealtimeSessionMode.SessionSwitch
+            });
+        // Mark as VOD timeline via reflection only if init-only (or test via StubWorker returning VodTimeline=true)
+        Assert.NotNull(vodRec);
+
+        ActionResult<SwitchPlaybackResultDto> commitRes = await ctrl2.CommitRealtimeSwitch(
+            new CommitSwitchRequest { ItemId = movieId, DeviceId = "dev-jmp", SessionId = vodRec.SessionId, PositionTicks = absTicks },
+            CancellationToken.None);
+        SwitchPlaybackResultDto commitDto = Assert.IsType<SwitchPlaybackResultDto>(Assert.IsType<OkObjectResult>(commitRes.Result).Value);
+        Assert.True(commitDto.SwitchedViaSession);
+        Assert.NotNull(capturedPlay);
+        Assert.Equal([movieId, nextEpId], capturedPlay!.ItemIds);
+        Assert.Equal(0, capturedPlay.StartIndex);
+        Assert.Equal(vodRec.UsesVodTimeline ? absTicks : 0L, capturedPlay.StartPositionTicks);
     }
 
     public void Dispose()

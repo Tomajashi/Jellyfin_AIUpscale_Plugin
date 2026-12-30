@@ -6,7 +6,7 @@ import json
 import logging
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -348,6 +348,7 @@ def build_decoder_command(
     is_interlaced: bool = False,
     high_bit_depth: bool = False,
     output_pix_fmt: Literal["rgb24", "nv12"] = "rgb24",
+    force_cfr: bool = False,
 ) -> list[str]:
     """Build FFmpeg command streaming raw RGB24, NV12, or RGB48LE frames to stdout."""
     deint_filter, is_ivtc, uses_cuda_filter = resolve_deinterlace_filter(
@@ -361,9 +362,18 @@ def build_decoder_command(
         cmd.extend(["-hwaccel", "cuda", "-hwaccel_device", str(gpu_index)])
         if uses_cuda_filter:
             cmd.extend(["-hwaccel_output_format", "cuda"])
+    post_seek_seconds: float | None = None
     if start_seconds is not None and start_seconds > 0:
-        cmd.extend(["-ss", f"{start_seconds:.6f}"])
+        if force_cfr and start_seconds > 10.0:
+            cmd.extend(["-ss", f"{start_seconds - 5.0:.6f}"])
+            post_seek_seconds = 5.0
+        elif force_cfr:
+            post_seek_seconds = start_seconds
+        else:
+            cmd.extend(["-ss", f"{start_seconds:.6f}"])
     cmd.extend(["-i", str(video_path)])
+    if post_seek_seconds is not None and post_seek_seconds > 0:
+        cmd.extend(["-ss", f"{post_seek_seconds:.6f}"])
     if duration_seconds is not None and duration_seconds > 0:
         cmd.extend(["-t", f"{duration_seconds:.6f}"])
     if max_frames is not None and max_frames > 0:
@@ -384,7 +394,7 @@ def build_decoder_command(
     cmd.extend(["-an", "-sn", "-dn"])
     if is_ivtc and fps_rational:
         cmd.extend(["-fps_mode", "cfr", "-r", adjust_fps_for_deinterlace(fps_rational, True)])
-    elif is_vfr and fps_rational:
+    elif (force_cfr or is_vfr) and fps_rational:
         cmd.extend(["-fps_mode", "cfr", "-r", fps_rational])
     else:
         cmd.extend(["-fps_mode", "passthrough"])
@@ -415,8 +425,11 @@ class FrameDecoder:
         is_interlaced: bool = False,
         high_bit_depth: bool = False,
         output_pix_fmt: Literal["rgb24", "nv12"] = "rgb24",
+        force_cfr: bool = False,
+        on_process_started: Callable[[subprocess.Popen[bytes]], None] | None = None,
     ) -> None:
         self._use_nv12 = output_pix_fmt == "nv12" and not high_bit_depth
+        self._on_process_started = on_process_started
         self._cmd = build_decoder_command(
             video_path,
             ffmpeg_path=ffmpeg_path,
@@ -432,6 +445,7 @@ class FrameDecoder:
             is_interlaced=is_interlaced,
             high_bit_depth=high_bit_depth,
             output_pix_fmt="nv12" if self._use_nv12 else "rgb24",
+            force_cfr=force_cfr,
         )
         self._width = width
         self._height = height
@@ -449,6 +463,8 @@ class FrameDecoder:
             stderr=subprocess.PIPE,
             bufsize=self._frame_bytes * 2,
         )
+        if self._on_process_started is not None:
+            self._on_process_started(self._proc)
         return self
 
     def frames(self) -> Iterator[np.ndarray]:
@@ -520,6 +536,8 @@ def iter_decoded_frames_with_nvdec_fallback(
     high_bit_depth: bool = False,
     output_pix_fmt: Literal["rgb24", "nv12"] = "rgb24",
     stop_event: threading.Event | None = None,
+    force_cfr: bool = False,
+    on_process_started: Callable[[subprocess.Popen[bytes]], None] | None = None,
 ) -> Iterator[np.ndarray]:
     """Decode RGB24 or NV12 frames, retrying with software decode if NVDEC fails before frame 1."""
     attempts = [True, False] if use_hwaccel_cuda else [False]
@@ -543,6 +561,8 @@ def iter_decoded_frames_with_nvdec_fallback(
                 is_interlaced=is_interlaced,
                 high_bit_depth=high_bit_depth,
                 output_pix_fmt=output_pix_fmt,
+                force_cfr=force_cfr,
+                on_process_started=on_process_started,
             ) as dec:
                 for frame in dec.frames():
                     if stop_event is not None and stop_event.is_set():

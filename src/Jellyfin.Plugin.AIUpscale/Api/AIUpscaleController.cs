@@ -1760,7 +1760,7 @@ public class AIUpscaleController : ControllerBase
 
         Guid itemId = session.NowPlayingItem.Id;
         string? mediaSourceId = session.PlayState?.MediaSourceId;
-        RealtimeSessionRecord? activeRt = _sessionManager.GetActiveSessionForItem(itemId, userId);
+        RealtimeSessionRecord? activeRt = _sessionManager.GetActiveSessionForItem(itemId, userId, deviceId ?? session.DeviceId);
 
         bool isAiActive = (!string.IsNullOrWhiteSpace(mediaSourceId) &&
             mediaSourceId.StartsWith(UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
@@ -1768,7 +1768,7 @@ public class AIUpscaleController : ControllerBase
 
         if (!string.IsNullOrWhiteSpace(mediaSourceId) && !isAiActive)
         {
-            _sessionManager.RememberOriginalMediaSource(userId, itemId, mediaSourceId);
+            _sessionManager.RememberOriginalMediaSource(userId, itemId, mediaSourceId, deviceId ?? session.DeviceId);
         }
 
         BaseItem? libraryItem = _libraryManager.GetItemById(itemId);
@@ -1843,7 +1843,8 @@ public class AIUpscaleController : ControllerBase
             return Forbid();
         }
 
-        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId);
+        bool requireActive = !request.PreferInPlaceSwap;
+        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId, requireActivePlayback: requireActive);
 
         Guid itemId = request.ItemId != Guid.Empty
             ? request.ItemId
@@ -1859,16 +1860,25 @@ public class AIUpscaleController : ControllerBase
             return NotFound(new { error = $"Library item {itemId} not found or has no media path." });
         }
 
+        if (requireActive && (session is null || session.NowPlayingItem?.Id != itemId))
+        {
+            return Conflict(new { error = "Playback is no longer active.", aborted = true });
+        }
+
+        string effectiveDeviceId = !string.IsNullOrWhiteSpace(request.DeviceId)
+            ? request.DeviceId.Trim()
+            : (session?.DeviceId ?? string.Empty);
+
         string? currentMediaSourceId = session?.PlayState?.MediaSourceId;
         if (!string.IsNullOrWhiteSpace(currentMediaSourceId) &&
             !currentMediaSourceId.StartsWith(UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            _sessionManager.RememberOriginalMediaSource(userId, itemId, currentMediaSourceId);
+            _sessionManager.RememberOriginalMediaSource(userId, itemId, currentMediaSourceId, effectiveDeviceId);
         }
 
         // Preserve real source timestamp even when changing options mid-stream on an active AI session,
         // and guard against transcoded HTML5 video.currentTime resetting near 0s on mid-video switches.
-        RealtimeSessionRecord? priorSession = _sessionManager.GetActiveSessionForItem(itemId, userId);
+        RealtimeSessionRecord? priorSession = _sessionManager.GetActiveSessionForItem(itemId, userId, effectiveDeviceId);
         long clientTicks = request.PositionTicks is > 0 ? request.PositionTicks.Value : 0;
         long sessionTicks = session?.PlayState?.PositionTicks ?? 0;
 
@@ -1927,19 +1937,30 @@ public class AIUpscaleController : ControllerBase
             sessionTicks,
             priorSession is not null);
 
-        // Release any previous AI session for this item before starting the new resolution/model on the GPU.
+        PlaybackOwnerKey ownerKey = PlaybackOwnerKey.Create(userId, effectiveDeviceId, itemId);
+        OwnerSlot slot = _sessionManager.GetOrCreateOwnerSlot(ownerKey);
+        long generation = slot.NextGeneration();
+        using CancellationTokenSource provisioningCts = slot.BeginProvisioningCts(cancellationToken);
+
+        string? supersededPlaySessionId = !string.IsNullOrWhiteSpace(request.PlaySessionId)
+            ? request.PlaySessionId
+            : _sessionManager.GetLivePlaySessionId(userId, effectiveDeviceId, itemId);
+
+        // Release any previous AI session for this item+device before starting the new resolution/model on the GPU.
         await _sessionManager
-            .StopSessionsForItemAsync(itemId, userId, cancellationToken)
+            .StopSessionsForItemAsync(itemId, userId, effectiveDeviceId, provisioningCts.Token)
             .ConfigureAwait(false);
 
-        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId);
-        int? activeAudioIndex = session?.PlayState?.AudioStreamIndex;
+        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId, effectiveDeviceId);
+        IReadOnlyList<MediaStream> itemStreams = item.GetMediaStreams();
+        int? activeAudioIndex = RealtimeSessionManager.ResolveDefaultAudioStreamIndex(
+            itemStreams,
+            session?.PlayState?.AudioStreamIndex);
         int? rawSubIndex = request.SubtitleStreamIndex.HasValue
             ? (request.SubtitleStreamIndex.Value >= 0 ? request.SubtitleStreamIndex.Value : null)
             : session?.PlayState?.SubtitleStreamIndex;
         int? activeSubIndex = rawSubIndex is >= 0 ? rawSubIndex : null;
 
-        IReadOnlyList<MediaStream> itemStreams = item.GetMediaStreams();
         bool hasAudio = itemStreams.Any(s => s.Type == MediaStreamType.Audio);
         (int? audioOrdinal, int? burnSubOrdinal, int? burnedSubStreamIndex, List<int> bitmapSubIndices) =
             RealtimeSessionManager.ResolveStreamMappings(itemStreams, activeAudioIndex, activeSubIndex);
@@ -1985,53 +2006,88 @@ public class AIUpscaleController : ControllerBase
                     BurnSubtitleOrdinal = burnSubOrdinal,
                     BurnedSubtitleStreamIndex = burnedSubStreamIndex,
                     RunTimeTicks = runTimeTicks,
-                    UsesInPlacePlayer = request.PreferInPlaceSwap
+                    UsesInPlacePlayer = request.PreferInPlaceSwap,
+                    DeviceId = effectiveDeviceId,
+                    JellyfinSessionId = session?.Id,
+                    ClientInstanceId = request.ClientInstanceId,
+                    SupersededPlaySessionId = supersededPlaySessionId,
+                    BoundPlaySessionId = request.PreferInPlaceSwap ? supersededPlaySessionId : null,
+                    Mode = request.PreferInPlaceSwap ? RealtimeSessionMode.WebOverlay : RealtimeSessionMode.SessionSwitch,
+                    Generation = generation,
+                    LookaheadSegments = 1
                 },
-                cancellationToken).ConfigureAwait(false);
+                provisioningCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            slot.EndProvisioningCts(provisioningCts);
+            return Conflict(new { error = "Playback closed during warmup.", aborted = true });
         }
         catch (InvalidOperationException ex)
         {
+            slot.EndProvisioningCts(provisioningCts);
             return StatusCode(StatusCodes.Status429TooManyRequests, new { error = ex.Message });
         }
         catch (Exception ex)
         {
+            slot.EndProvisioningCts(provisioningCts);
             return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
+
+        // Post-warmup generation & active-playback fence: NEVER emit PlayNow after user closed playback!
+        if (provisioningCts.IsCancellationRequested || !_sessionManager.IsGenerationCurrent(ownerKey, generation))
+        {
+            slot.EndProvisioningCts(provisioningCts);
+            await _sessionManager.StopSessionAsync(rtRecord.SessionId, CancellationToken.None).ConfigureAwait(false);
+            return Conflict(new { error = "Playback closed during warmup.", aborted = true });
         }
 
         bool switchedViaSession = false;
 
-        if (!request.PreferInPlaceSwap && session is not null)
+        if (!request.PreferInPlaceSwap)
         {
+            SessionInfo? liveSession = FindCallerPlaybackSession(userId, effectiveDeviceId, requireActivePlayback: true);
+            if (liveSession is null || liveSession.NowPlayingItem?.Id != itemId)
+            {
+                slot.EndProvisioningCts(provisioningCts);
+                await _sessionManager.StopSessionAsync(rtRecord.SessionId, CancellationToken.None).ConfigureAwait(false);
+                return Conflict(new { error = "Playback closed during warmup.", aborted = true });
+            }
+
             rtRecord.UsesInPlacePlayer = false;
+            rtRecord.Mode = RealtimeSessionMode.SessionSwitch;
+            rtRecord.State = RealtimeSessionState.AwaitingSwitchAttach;
+            rtRecord.AttachDeadlineUtc = DateTime.UtcNow.AddSeconds(15);
             rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
 
-            try
+            if (!request.DeferPlayCommand)
             {
-                // Send the REAL item GUID (never a synthetic non-GUID MediaSourceId!) with StartPositionTicks = 0
-                // because the worker already seeked to absoluteSourceTicks and emits seg_00000.m4s starting there.
-                // WebClientInjectionMiddleware intercepts the resulting POST /Items/{itemId}/PlaybackInfo call
-                // and points TranscodingUrl to rtRecord.PlaylistUrl for both Jellyfin Web and JMP (mpv).
-                await _jellyfinSessions.SendPlayCommand(
-                    session.Id,
-                    session.Id,
-                    new PlayRequest
-                    {
-                        PlayCommand = PlayCommand.PlayNow,
-                        ItemIds = [itemId],
-                        MediaSourceId = realMediaSourceId,
-                        StartPositionTicks = 0,
-                        AudioStreamIndex = session.PlayState?.AudioStreamIndex,
-                        SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
-                        ControllingUserId = userId
-                    },
-                    cancellationToken).ConfigureAwait(false);
-                switchedViaSession = true;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "SendPlayCommand failed for session {SessionId}; returning direct playlist info for client fallback.", session.Id);
+                try
+                {
+                    PlayRequest playReq = BuildQueuePreservingPlayRequest(
+                        liveSession,
+                        itemId,
+                        realMediaSourceId,
+                        startPositionTicks: rtRecord.UsesVodTimeline ? absoluteSourceTicks : 0,
+                        audioStreamIndex: activeAudioIndex,
+                        subtitleStreamIndex: activeSubIndex,
+                        controllingUserId: userId);
+
+                    await _jellyfinSessions.SendPlayCommand(
+                        liveSession.Id,
+                        liveSession.Id,
+                        playReq,
+                        cancellationToken).ConfigureAwait(false);
+                    switchedViaSession = true;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "SendPlayCommand failed for session {SessionId}; returning direct playlist info for client fallback.", liveSession.Id);
+                }
             }
         }
+
+        slot.EndProvisioningCts(provisioningCts);
 
         return Ok(new SwitchPlaybackResultDto
         {
@@ -2042,10 +2098,15 @@ public class AIUpscaleController : ControllerBase
             ItemId = itemId,
             SessionId = rtRecord.SessionId,
             PlaylistUrl = rtRecord.PlaylistUrl,
+            StopUrl = rtRecord.StopUrl,
+            HeartbeatUrl = rtRecord.HeartbeatUrl,
             MediaSourceId = realMediaSourceId ?? itemId.ToString("N"),
             PositionTicks = absoluteSourceTicks,
             StartSeconds = rtRecord.StartSeconds,
             RunTimeTicks = rtRecord.RunTimeTicks,
+            SegmentSeconds = rtRecord.SegmentSeconds,
+            TotalSegments = rtRecord.TotalSegments,
+            VodTimeline = rtRecord.UsesVodTimeline,
             HasAudio = !string.Equals(effectiveAudioPolicy, "none", StringComparison.OrdinalIgnoreCase) && hasAudio,
             VideoOnlyOverlay = string.Equals(effectiveAudioPolicy, "none", StringComparison.OrdinalIgnoreCase),
             BurnedSubtitleStreamIndex = burnedSubStreamIndex,
@@ -2058,6 +2119,143 @@ public class AIUpscaleController : ControllerBase
             Precision = rtRecord.Precision,
             DedupMode = rtRecord.DedupMode
         });
+    }
+
+    /// <summary>
+    /// Second phase of JMP's pause-first switch: re-verifies playback is still open and dispatches
+    /// a queue-preserving <c>PlayNow</c> command pointing at the already-warmed Full-VOD session.
+    /// </summary>
+    [HttpPost("Playback/CommitSwitch")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<SwitchPlaybackResultDto>> CommitRealtimeSwitch(
+        [FromBody] CommitSwitchRequest request,
+        CancellationToken cancellationToken)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
+        RealtimeSessionRecord? rtRecord = !string.IsNullOrWhiteSpace(request.SessionId)
+            ? _sessionManager.GetSession(request.SessionId)
+            : (request.ItemId != Guid.Empty ? _sessionManager.GetActiveSessionForItem(request.ItemId, userId, request.DeviceId) : null);
+        if (rtRecord is null || rtRecord.IsStopped)
+        {
+            return NotFound(new { error = "Active real-time AI upscale session not found." });
+        }
+
+        if (!isAdmin && rtRecord.UserId != userId)
+        {
+            return Forbid();
+        }
+
+        string effectiveDeviceId = !string.IsNullOrWhiteSpace(request.DeviceId)
+            ? request.DeviceId.Trim()
+            : rtRecord.DeviceId;
+        SessionInfo? liveSession = FindCallerPlaybackSession(userId, effectiveDeviceId, requireActivePlayback: true);
+        if (liveSession is null || liveSession.NowPlayingItem?.Id != rtRecord.ItemId)
+        {
+            await _sessionManager.StopSessionAsync(rtRecord.SessionId, CancellationToken.None).ConfigureAwait(false);
+            return Conflict(new { error = "Playback is no longer active.", aborted = true });
+        }
+
+        long targetTicks = request.PositionTicks is > 0
+            ? request.PositionTicks.Value
+            : rtRecord.StartPositionTicks;
+        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, rtRecord.ItemId, effectiveDeviceId)
+            ?? rtRecord.MediaSourceId;
+
+        rtRecord.Mode = RealtimeSessionMode.SessionSwitch;
+        rtRecord.UsesInPlacePlayer = false;
+        rtRecord.State = RealtimeSessionState.AwaitingSwitchAttach;
+        rtRecord.AttachDeadlineUtc = DateTime.UtcNow.AddSeconds(15);
+        rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
+
+        PlayRequest playReq = BuildQueuePreservingPlayRequest(
+            liveSession,
+            rtRecord.ItemId,
+            realMediaSourceId,
+            startPositionTicks: rtRecord.UsesVodTimeline ? targetTicks : 0,
+            audioStreamIndex: rtRecord.AudioStreamIndex,
+            subtitleStreamIndex: rtRecord.SubtitleStreamIndex,
+            controllingUserId: userId);
+
+        await _jellyfinSessions.SendPlayCommand(
+            liveSession.Id,
+            liveSession.Id,
+            playReq,
+            cancellationToken).ConfigureAwait(false);
+
+        return Ok(new SwitchPlaybackResultDto
+        {
+            SwitchedViaSession = true,
+            InPlaceSwapReady = false,
+            JellyfinSessionId = liveSession.Id,
+            Client = liveSession.Client,
+            ItemId = rtRecord.ItemId,
+            SessionId = rtRecord.SessionId,
+            PlaylistUrl = rtRecord.PlaylistUrl,
+            StopUrl = rtRecord.StopUrl,
+            HeartbeatUrl = rtRecord.HeartbeatUrl,
+            MediaSourceId = realMediaSourceId ?? rtRecord.ItemId.ToString("N"),
+            PositionTicks = targetTicks,
+            StartSeconds = rtRecord.StartSeconds,
+            RunTimeTicks = rtRecord.RunTimeTicks,
+            SegmentSeconds = rtRecord.SegmentSeconds,
+            TotalSegments = rtRecord.TotalSegments,
+            VodTimeline = rtRecord.UsesVodTimeline,
+            TargetWidth = rtRecord.OutputWidth,
+            TargetHeight = rtRecord.OutputHeight,
+            ModelId = rtRecord.ModelId,
+            ModelExplanation = rtRecord.ModelExplanation,
+            Codec = rtRecord.Codec,
+            Precision = rtRecord.Precision,
+            DedupMode = rtRecord.DedupMode
+        });
+    }
+
+    private static PlayRequest BuildQueuePreservingPlayRequest(
+        SessionInfo session,
+        Guid itemId,
+        string? mediaSourceId,
+        long startPositionTicks,
+        int? audioStreamIndex,
+        int? subtitleStreamIndex,
+        Guid controllingUserId)
+    {
+        Guid[] itemIds = [itemId];
+        int? startIndex = null;
+
+        if (session.NowPlayingQueue is { Count: > 1 } queue)
+        {
+            List<Guid> queueIds = queue
+                .Select(q => q.Id)
+                .Where(id => id != Guid.Empty)
+                .ToList();
+            int idx = queueIds.IndexOf(itemId);
+            if (idx >= 0)
+            {
+                itemIds = [.. queueIds];
+                startIndex = idx;
+            }
+        }
+
+        return new PlayRequest
+        {
+            PlayCommand = PlayCommand.PlayNow,
+            ItemIds = itemIds,
+            StartIndex = startIndex,
+            MediaSourceId = mediaSourceId,
+            StartPositionTicks = Math.Max(0L, startPositionTicks),
+            AudioStreamIndex = audioStreamIndex,
+            SubtitleStreamIndex = subtitleStreamIndex,
+            ControllingUserId = controllingUserId
+        };
     }
 
     /// <summary>
@@ -2094,8 +2292,8 @@ public class AIUpscaleController : ControllerBase
             return Forbid();
         }
 
-        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId);
-        if (session is null)
+        SessionInfo? session = FindCallerPlaybackSession(userId, request.DeviceId, requireActivePlayback: true);
+        if (session is null || session.NowPlayingItem?.Id != rtRecord.ItemId)
         {
             return NotFound(new { error = "No active Jellyfin playback session found for fallback switch." });
         }
@@ -2126,27 +2324,30 @@ public class AIUpscaleController : ControllerBase
         }
 
         rtRecord.UsesInPlacePlayer = false;
+        rtRecord.Mode = RealtimeSessionMode.SessionSwitch;
+        rtRecord.State = RealtimeSessionState.AwaitingSwitchAttach;
+        rtRecord.AttachDeadlineUtc = DateTime.UtcNow.AddSeconds(15);
         rtRecord.SwitchGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
 
-        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, rtRecord.ItemId)
+        string? realMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, rtRecord.ItemId, request.DeviceId ?? session.DeviceId)
             ?? rtRecord.MediaSourceId;
 
         bool switchedViaSession = false;
         try
         {
+            PlayRequest playReq = BuildQueuePreservingPlayRequest(
+                session,
+                rtRecord.ItemId,
+                realMediaSourceId,
+                startPositionTicks: rtRecord.UsesVodTimeline ? rtRecord.StartPositionTicks : 0,
+                audioStreamIndex: session.PlayState?.AudioStreamIndex,
+                subtitleStreamIndex: session.PlayState?.SubtitleStreamIndex,
+                controllingUserId: userId);
+
             await _jellyfinSessions.SendPlayCommand(
                 session.Id,
                 session.Id,
-                new PlayRequest
-                {
-                    PlayCommand = PlayCommand.PlayNow,
-                    ItemIds = [rtRecord.ItemId],
-                    MediaSourceId = realMediaSourceId,
-                    StartPositionTicks = 0,
-                    AudioStreamIndex = session.PlayState?.AudioStreamIndex,
-                    SubtitleStreamIndex = session.PlayState?.SubtitleStreamIndex,
-                    ControllingUserId = userId
-                },
+                playReq,
                 cancellationToken).ConfigureAwait(false);
             switchedViaSession = true;
         }
@@ -2281,6 +2482,79 @@ public class AIUpscaleController : ControllerBase
     }
 
     /// <summary>
+    /// Idempotent beacon-friendly stop endpoint used on <c>pagehide</c>/<c>beforeunload</c>/close
+    /// (accepts either Jellyfin auth or the session's opaque <c>?st=</c> stream token).
+    /// </summary>
+    [HttpPost("Sessions/{sessionId}/Stop")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<IActionResult> BeaconStopRealtimeSession(
+        [FromRoute] string sessionId,
+        [FromQuery] string? st = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!_sessionManager.ValidateStreamToken(sessionId, st))
+        {
+            RealtimeSessionRecord? existing = _sessionManager.GetSession(sessionId);
+            if (existing is null)
+            {
+                return Ok(new { sessionId, stopped = true });
+            }
+
+            if (User.Identity?.IsAuthenticated != true)
+            {
+                return Unauthorized();
+            }
+
+            (Guid callerUserId, bool isAdmin) = GetCallerIdentity();
+            if (!isAdmin && (callerUserId == Guid.Empty || existing.UserId != callerUserId))
+            {
+                return Forbid();
+            }
+        }
+
+        await _sessionManager.StopSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return Ok(new { sessionId, stopped = true });
+    }
+
+    /// <summary>
+    /// Lightweight liveness heartbeat sent by active Web/JMP clients so paused sessions stay alive
+    /// while crashed or abruptly closed clients are reaped quickly.
+    /// </summary>
+    [HttpPost("Sessions/{sessionId}/Heartbeat")]
+    [AllowAnonymous]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status410Gone)]
+    public async Task<IActionResult> HeartbeatRealtimeSession(
+        [FromRoute] string sessionId,
+        [FromQuery] string? st = null,
+        [FromBody] HeartbeatRealtimeRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        IActionResult? authFailure = AuthorizeStreamAccess(sessionId, st, out RealtimeSessionRecord? record);
+        if (authFailure is not null)
+        {
+            return authFailure;
+        }
+
+        if (record is null || record.IsStopped)
+        {
+            return StatusCode(StatusCodes.Status410Gone, new { alive = false });
+        }
+
+        bool alive = await _sessionManager
+            .HeartbeatSessionAsync(sessionId, request?.IsPaused ?? false, cancellationToken)
+            .ConfigureAwait(false);
+        return alive
+            ? Ok(new { alive = true })
+            : StatusCode(StatusCodes.Status410Gone, new { alive = false });
+    }
+
+    /// <summary>
     /// Proxies HLS playlists (.m3u8) and fMP4 media segments (init.mp4 / .m4s) from the Docker worker
     /// so Jellyfin clients stay authenticated through Jellyfin and never connect directly to port 7865.
     /// Accepts either standard Jellyfin user authentication or the session's per-stream cryptographic token (<c>?st=...</c>)
@@ -2294,15 +2568,33 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] string? st = null,
         CancellationToken cancellationToken = default)
     {
-        IActionResult? authFailure = AuthorizeStreamAccess(sessionId, st, out _);
+        IActionResult? authFailure = AuthorizeStreamAccess(sessionId, st, out RealtimeSessionRecord? record);
         if (authFailure is not null)
         {
             return authFailure;
         }
 
-        WorkerStreamResponse? asset = await _sessionManager
-            .OpenStreamAssetAsync(sessionId, file, cancellationToken)
-            .ConfigureAwait(false);
+        if (record is null || record.IsStopped)
+        {
+            return StatusCode(StatusCodes.Status410Gone);
+        }
+
+        using CancellationTokenSource? linked = record is not null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, record.SessionCts.Token)
+            : null;
+        CancellationToken effectiveCt = linked?.Token ?? cancellationToken;
+
+        WorkerStreamResponse? asset;
+        try
+        {
+            asset = await _sessionManager
+                .OpenStreamAssetAsync(sessionId, file, effectiveCt)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (record?.IsStopped == true)
+        {
+            return StatusCode(StatusCodes.Status410Gone);
+        }
 
         if (asset is null)
         {
@@ -2375,9 +2667,8 @@ public class AIUpscaleController : ControllerBase
         string mediaSourceId = string.IsNullOrWhiteSpace(record.MediaSourceId)
             ? item.Id.ToString("N")
             : record.MediaSourceId;
-        // Subtract any client-known StartTimeTicks offset (set during mid-stream language switches)
-        // so the client's own transcodingOffset / sub-delay does not double-shift subtitles.
-        long startTimeTicks = record.ServerOnlyOffsetTicks;
+        // In VOD timeline mode, media PTS equals movie time so subtitles must NOT be shifted.
+        long startTimeTicks = record.UsesVodTimeline ? 0L : record.ServerOnlyOffsetTicks;
 
         try
         {
@@ -2494,7 +2785,10 @@ public class AIUpscaleController : ControllerBase
         };
     }
 
-    private SessionInfo? FindCallerPlaybackSession(Guid userId, string? deviceId)
+    private SessionInfo? FindCallerPlaybackSession(
+        Guid userId,
+        string? deviceId,
+        bool requireActivePlayback = false)
     {
         List<SessionInfo> userSessions = _jellyfinSessions.Sessions
             .Where(s => s.UserId == userId)
@@ -2508,6 +2802,11 @@ public class AIUpscaleController : ControllerBase
             if (exactDevice is not null)
             {
                 return exactDevice;
+            }
+
+            if (requireActivePlayback)
+            {
+                return null;
             }
 
             exactDevice = userSessions.FirstOrDefault(s =>
@@ -2868,6 +3167,14 @@ public sealed class SwitchRealtimePlaybackRequest
 
     public bool PreferInPlaceSwap { get; set; }
 
+    public bool OverlayOnly { get; set; }
+
+    public bool DeferPlayCommand { get; set; }
+
+    public string? PlaySessionId { get; set; }
+
+    public string? ClientInstanceId { get; set; }
+
     public int? TargetWidth { get; set; }
 
     public int? TargetHeight { get; set; }
@@ -2920,6 +3227,10 @@ public sealed class SwitchPlaybackResultDto
 
     public string PlaylistUrl { get; set; } = string.Empty;
 
+    public string? StopUrl { get; set; }
+
+    public string? HeartbeatUrl { get; set; }
+
     public string MediaSourceId { get; set; } = string.Empty;
 
     public long PositionTicks { get; set; }
@@ -2927,6 +3238,14 @@ public sealed class SwitchPlaybackResultDto
     public double StartSeconds { get; set; }
 
     public long RunTimeTicks { get; set; }
+
+    public double SegmentSeconds { get; set; } = 2.0;
+
+    public int TotalSegments { get; set; }
+
+    public bool VodTimeline { get; set; }
+
+    public bool Aborted { get; set; }
 
     public bool HasAudio { get; set; }
 
@@ -2951,6 +3270,28 @@ public sealed class SwitchPlaybackResultDto
     public string? Deinterlace { get; set; }
 
     public string? DedupMode { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Playback/CommitSwitch</c>.
+/// </summary>
+public sealed class CommitSwitchRequest
+{
+    public string? DeviceId { get; set; }
+
+    public Guid ItemId { get; set; }
+
+    public string? SessionId { get; set; }
+
+    public long? PositionTicks { get; set; }
+}
+
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Sessions/{sessionId}/Heartbeat</c>.
+/// </summary>
+public sealed class HeartbeatRealtimeRequest
+{
+    public bool IsPaused { get; set; }
 }
 
 /// <summary>

@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from aiupscale_worker.batch.job_runner import BatchJobManager
@@ -44,8 +45,9 @@ class RealtimeSessionManager:
         ffmpeg_path: str = "ffmpeg",
         ffprobe_path: str = "ffprobe",
         max_sessions: int = 4,
-        idle_timeout_seconds: float = 120.0,
-        max_lookahead_seconds: float = 60.0,
+        idle_timeout_seconds: float = 30.0,
+        paused_timeout_seconds: float = 120.0,
+        max_lookahead_seconds: float = 20.0,
         prune_behind_seconds: float = 180.0,
     ) -> None:
         self._sessions_root = cache_dir / "realtime"
@@ -58,6 +60,7 @@ class RealtimeSessionManager:
         self._ffprobe_path = ffprobe_path
         self._max_sessions = max(1, max_sessions)
         self._idle_timeout_seconds = max(5.0, idle_timeout_seconds)
+        self._paused_timeout_seconds = max(self._idle_timeout_seconds, paused_timeout_seconds)
         self._max_lookahead_seconds = max_lookahead_seconds
         self._prune_behind_seconds = prune_behind_seconds
 
@@ -227,6 +230,62 @@ class RealtimeSessionManager:
                 )
         return True
 
+    def heartbeat_session(self, session_id: str, *, paused: bool = False) -> bool:
+        """Renew a session's liveness lease and update its pause state."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            return False
+        session.set_paused(paused)
+        return True
+
+    def resolve_or_wait_asset(
+        self,
+        session_id: str,
+        filename: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+        segment_timeout: float = 20.0,
+    ) -> Path | bytes | None:
+        """Serve playlist text, init.mp4, or on-demand VOD segment (auto-seeking on miss)."""
+        if "/" in filename or "\\" in filename or ".." in filename:
+            return None
+
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            return None
+
+        lower = filename.lower()
+        if lower in ("index.m3u8", "main.m3u8"):
+            if session.vod_timeline:
+                return session.render_vod_playlist().encode("utf-8")
+            session.touch()
+            candidate = (session.session_dir / "index.m3u8").resolve()
+            root = session.session_dir.resolve()
+            if root not in candidate.parents or not candidate.is_file():
+                return None
+            return candidate
+
+        if lower == "init.mp4":
+            session.touch()
+            return session.await_init(timeout=15.0, is_cancelled=is_cancelled)
+
+        seg_match = _SEGMENT_FILE_RE.match(filename)
+        if seg_match is not None:
+            return session.await_segment(
+                int(seg_match.group(1)),
+                timeout=segment_timeout,
+                is_cancelled=is_cancelled,
+            )
+
+        session.touch()
+        candidate = (session.session_dir / filename).resolve()
+        root = session.session_dir.resolve()
+        if root not in candidate.parents:
+            return None
+        return candidate if candidate.is_file() else None
+
     def resolve_session_file(self, session_id: str, filename: str) -> Path | None:
         """Safely resolve a requested HLS playlist/segment inside the session directory."""
         if "/" in filename or "\\" in filename or ".." in filename:
@@ -240,7 +299,7 @@ class RealtimeSessionManager:
         seg_match = _SEGMENT_FILE_RE.match(filename)
         if seg_match is not None:
             session.record_segment_request(int(seg_match.group(1)))
-        else:
+        elif not session.vod_timeline:
             session.touch()
 
         candidate = (session.session_dir / filename).resolve()
@@ -250,12 +309,17 @@ class RealtimeSessionManager:
         return candidate if candidate.is_file() else None
 
     def reap_idle_sessions(self, *, now_monotonic: float | None = None) -> list[str]:
-        """Terminate sessions idle longer than idle_timeout_seconds."""
+        """Terminate sessions idle longer than active (or paused) lease timeout."""
         now = now_monotonic if now_monotonic is not None else time.monotonic()
         expired_ids: list[str] = []
         with self._lock:
             for sid, session in self._sessions.items():
-                if (now - session.last_access_monotonic) >= self._idle_timeout_seconds:
+                ttl = (
+                    self._paused_timeout_seconds
+                    if session.is_paused
+                    else self._idle_timeout_seconds
+                )
+                if (now - session.last_access_monotonic) >= ttl:
                     expired_ids.append(sid)
 
         for sid in expired_ids:
@@ -264,7 +328,7 @@ class RealtimeSessionManager:
         return expired_ids
 
     def _reaper_loop(self) -> None:
-        interval = min(10.0, max(1.0, self._idle_timeout_seconds / 4.0))
+        interval = min(2.0, max(0.5, self._idle_timeout_seconds / 4.0))
         while not self._shutdown_event.wait(timeout=interval):
             self.reap_idle_sessions()
 

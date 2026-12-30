@@ -192,6 +192,12 @@ public interface IWorkerClient
         string sessionId,
         CancellationToken cancellationToken = default);
 
+    Task<bool> HeartbeatRealtimeSessionAsync(
+        string sessionId,
+        bool isPaused,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(true);
+
     Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(
         string sessionId,
         string filename,

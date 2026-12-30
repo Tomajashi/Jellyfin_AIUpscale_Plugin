@@ -21,12 +21,17 @@ namespace Jellyfin.Plugin.AIUpscale.Sessions;
 public sealed class PlaybackLifecycleListener : IHostedService
 {
     private static readonly TimeSpan ProgressPersistInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ReaperInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan TrackSwitchConfirmDelay = TimeSpan.FromSeconds(2);
 
     private readonly ISessionManager _jellyfinSessions;
     private readonly RealtimeSessionManager _realtimeSessions;
     private readonly IUserManager? _userManager;
     private readonly IUserDataManager? _userDataManager;
     private readonly ILogger<PlaybackLifecycleListener> _logger;
+    private CancellationTokenSource? _reaperCts;
+    private Task? _reaperTask;
 
     public PlaybackLifecycleListener(
         ISessionManager jellyfinSessions,
@@ -45,17 +50,74 @@ public sealed class PlaybackLifecycleListener : IHostedService
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        _jellyfinSessions.PlaybackStart += OnPlaybackStart;
         _jellyfinSessions.PlaybackProgress += OnPlaybackProgress;
         _jellyfinSessions.PlaybackStopped += OnPlaybackStopped;
+        _jellyfinSessions.SessionEnded += OnSessionEnded;
+
+        _reaperCts = new CancellationTokenSource();
+        _reaperTask = RunReaperLoopAsync(_reaperCts.Token);
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _jellyfinSessions.PlaybackStart -= OnPlaybackStart;
         _jellyfinSessions.PlaybackProgress -= OnPlaybackProgress;
         _jellyfinSessions.PlaybackStopped -= OnPlaybackStopped;
-        return Task.CompletedTask;
+        _jellyfinSessions.SessionEnded -= OnSessionEnded;
+
+        if (_reaperCts is not null)
+        {
+            await _reaperCts.CancelAsync().ConfigureAwait(false);
+            if (_reaperTask is not null)
+            {
+                try
+                {
+                    await _reaperTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            _reaperCts.Dispose();
+            _reaperCts = null;
+            _reaperTask = null;
+        }
+    }
+
+    private async Task RunReaperLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(ReaperInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                try
+                {
+                    int reaped = await _realtimeSessions
+                        .ReapOrphanedSessionsAsync(_jellyfinSessions.Sessions.ToList(), cancellationToken)
+                        .ConfigureAwait(false);
+                    if (reaped > 0)
+                    {
+                        _logger.LogInformation("Reaped {Count} orphaned real-time AI upscale session(s).", reaped);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Error in real-time session reaper loop.");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     internal void HandlePlaybackProgress(PlaybackProgressEventArgs e)
@@ -67,10 +129,28 @@ public sealed class PlaybackLifecycleListener : IHostedService
             return;
         }
 
-        RealtimeSessionRecord? session = _realtimeSessions.GetActiveSessionForItem(itemId, userId);
+        string? deviceId = e.DeviceId ?? e.Session?.DeviceId;
+        if (!string.IsNullOrWhiteSpace(e.PlaySessionId))
+        {
+            _realtimeSessions.RecordLivePlaySession(userId, deviceId, itemId, e.PlaySessionId);
+        }
+
+        RealtimeSessionRecord? session = _realtimeSessions.GetActiveSessionForItem(itemId, userId, deviceId);
         if (session is null)
         {
             return;
+        }
+
+        DateTime utcNow = DateTime.UtcNow;
+        bool pauseChanged = session.IsPaused != e.IsPaused;
+        session.IsPaused = e.IsPaused;
+
+        if (pauseChanged || (utcNow - session.LastHeartbeatUtc) >= HeartbeatInterval)
+        {
+            session.LastHeartbeatUtc = utcNow;
+            string sid = session.SessionId;
+            bool paused = e.IsPaused;
+            _ = Task.Run(() => _realtimeSessions.HeartbeatSessionAsync(sid, paused));
         }
 
         SyncOffsetWatchProgress(
@@ -80,7 +160,7 @@ public sealed class PlaybackLifecycleListener : IHostedService
             e.PlaybackPositionTicks,
             e.Session?.PlayState,
             isFinalStop: false,
-            DateTime.UtcNow);
+            utcNow);
     }
 
     /// <summary>
@@ -97,9 +177,9 @@ public sealed class PlaybackLifecycleListener : IHostedService
     {
         long reportedTicks = Math.Max(0L, reportedPositionTicks ?? 0L);
 
-        // In-place MSE players already align video.currentTime with the original movie timeline
-        // via SourceBuffer.timestampOffset, so Jellyfin's native progress reporting is already accurate.
-        if (session.UsesInPlacePlayer)
+        // Full-VOD and in-place MSE players already align with the original movie timeline,
+        // so Jellyfin's native progress reporting is already accurate.
+        if (session.UsesVodTimeline || session.UsesInPlacePlayer)
         {
             if (reportedTicks > 0)
             {
@@ -189,6 +269,63 @@ public sealed class PlaybackLifecycleListener : IHostedService
         return reportedSec <= maxRelativeSec;
     }
 
+    private void OnPlaybackStart(object? sender, PlaybackProgressEventArgs e)
+    {
+        Guid itemId = e.Item?.Id ?? Guid.Empty;
+        Guid userId = e.Session?.UserId ?? Guid.Empty;
+        if (itemId == Guid.Empty || userId == Guid.Empty)
+        {
+            return;
+        }
+
+        string? deviceId = e.DeviceId ?? e.Session?.DeviceId;
+        string? playSessionId = e.PlaySessionId;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _realtimeSessions
+                    .OnPlaybackStartedAsync(userId, deviceId, itemId, playSessionId)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error handling PlaybackStart for item {ItemId}.", itemId);
+            }
+        });
+    }
+
+    private void OnSessionEnded(object? sender, SessionEventArgs e)
+    {
+        string? deviceId = e.SessionInfo?.DeviceId;
+        Guid? userId = e.SessionInfo?.UserId;
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                int stopped = await _realtimeSessions
+                    .StopSessionsForDeviceAsync(deviceId, userId)
+                    .ConfigureAwait(false);
+                if (stopped > 0)
+                {
+                    _logger.LogInformation(
+                        "Released {Count} real-time AI upscale session(s) after client session ended for device {DeviceId}.",
+                        stopped,
+                        deviceId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error cleaning up real-time sessions after SessionEnded for device {DeviceId}.", deviceId);
+            }
+        });
+    }
+
     private void OnPlaybackProgress(object? sender, PlaybackProgressEventArgs e)
     {
         try
@@ -215,9 +352,20 @@ public sealed class PlaybackLifecycleListener : IHostedService
             return;
         }
 
+        string? deviceId = e.DeviceId ?? e.Session?.DeviceId;
+        string? playSessionId = e.PlaySessionId;
+        bool playedToCompletion = e.PlayedToCompletion;
         DateTime utcNow = DateTime.UtcNow;
-        RealtimeSessionRecord? activeSession = _realtimeSessions.GetActiveSessionForItem(itemId, userId);
-        if (activeSession is not null && utcNow > activeSession.SwitchGraceUntilUtc)
+
+        _realtimeSessions.ClearLivePlaySession(userId, deviceId, itemId);
+        // Cancel any in-flight GPU warmup synchronously so SendPlayCommand never fires after close.
+        _realtimeSessions.CancelProvisioning(userId, deviceId, itemId);
+
+        RealtimeSessionRecord? activeSession = _realtimeSessions.GetActiveSessionForItem(itemId, userId, deviceId);
+        if (activeSession is not null &&
+            !activeSession.UsesVodTimeline &&
+            !activeSession.UsesInPlacePlayer &&
+            utcNow > activeSession.SwitchGraceUntilUtc)
         {
             long? finalRelativeTicks = e.PlaybackPositionTicks ?? activeSession.LastReportedRelativeTicks;
             SyncOffsetWatchProgress(
@@ -230,33 +378,56 @@ public sealed class PlaybackLifecycleListener : IHostedService
                 utcNow);
         }
 
-        // For in-place Web overlays, Jellyfin Web's changeStream() (e.g. changing audio language)
-        // emits a transient PlaybackStopped right before starting the new audio stream.
-        // Wait briefly and keep the overlay worker alive if the user is still playing or fetching segments.
-        if (activeSession is not null && activeSession.UsesInPlacePlayer)
+        // For WebOverlay sessions, keep alive across PlaybackStopped ONLY if an explicit same-item
+        // PlaybackInfo track-switch was observed right before this stop — never inspect LastAccessUtc!
+        if (activeSession is not null && activeSession.Mode == RealtimeSessionMode.WebOverlay)
         {
+            bool trackSwitchPending = !playedToCompletion &&
+                activeSession.TrackSwitchPendingUntilUtc.HasValue &&
+                utcNow <= activeSession.TrackSwitchPendingUntilUtc.Value;
+
             string overlaySessionId = activeSession.SessionId;
+            if (!trackSwitchPending)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (await _realtimeSessions.StopSessionAsync(overlaySessionId).ConfigureAwait(false))
+                        {
+                            _logger.LogInformation(
+                                "Released in-place AI upscale session {SessionId} immediately after playback stopped for item {ItemId}.",
+                                overlaySessionId,
+                                itemId);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Error stopping in-place overlay session {SessionId}.", overlaySessionId);
+                    }
+                });
+                return;
+            }
+
+            long confirmGen = Interlocked.Increment(ref activeSession.StopConfirmGeneration);
+            activeSession.State = RealtimeSessionState.StopConfirmPending;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+                    await Task.Delay(TrackSwitchConfirmDelay).ConfigureAwait(false);
                     RealtimeSessionRecord? current = _realtimeSessions.GetSession(overlaySessionId);
                     if (current is null)
                     {
                         return;
                     }
 
-                    bool stillPlayingSameItem = _jellyfinSessions.Sessions.Any(s =>
-                        s.UserId == userId &&
-                        s.NowPlayingItem is not null &&
-                        s.NowPlayingItem.Id == itemId);
-                    bool recentlyFetched = current.LastAccessUtc > utcNow.AddSeconds(1);
-
-                    if (stillPlayingSameItem || recentlyFetched)
+                    // Keep alive ONLY if PlaybackStart with a new PlaySessionId bumped StopConfirmGeneration.
+                    if (Interlocked.Read(ref current.StopConfirmGeneration) != confirmGen ||
+                        current.State != RealtimeSessionState.StopConfirmPending)
                     {
                         _logger.LogDebug(
-                            "Kept in-place overlay session {SessionId} alive across transient PlaybackStopped (track switch) for item {ItemId}.",
+                            "Kept in-place overlay session {SessionId} alive across confirmed track switch for item {ItemId}.",
                             overlaySessionId,
                             itemId);
                         return;
@@ -265,14 +436,14 @@ public sealed class PlaybackLifecycleListener : IHostedService
                     if (await _realtimeSessions.StopSessionAsync(overlaySessionId).ConfigureAwait(false))
                     {
                         _logger.LogInformation(
-                            "Released idle in-place AI upscale session {SessionId} after playback stopped for item {ItemId}.",
+                            "Released unconfirmed in-place AI upscale session {SessionId} after stop confirmation timeout for item {ItemId}.",
                             overlaySessionId,
                             itemId);
                     }
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogDebug(ex, "Error cleaning up in-place overlay session {SessionId} after playback stop.", overlaySessionId);
+                    _logger.LogDebug(ex, "Error cleaning up in-place overlay session {SessionId} after track-switch check.", overlaySessionId);
                 }
             });
             return;
@@ -283,7 +454,7 @@ public sealed class PlaybackLifecycleListener : IHostedService
             try
             {
                 int stopped = await _realtimeSessions
-                    .HandlePlaybackStoppedAsync(itemId, userId)
+                    .HandlePlaybackStoppedAsync(itemId, userId, deviceId, playSessionId, playedToCompletion)
                     .ConfigureAwait(false);
                 if (stopped > 0)
                 {

@@ -7,10 +7,12 @@ using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Sessions;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.AIUpscale.Injection;
@@ -52,6 +54,18 @@ public sealed class WebClientInjectionMiddleware
 {
     private static readonly Regex PlaybackInfoPathRegex = new(
         @"/Items/([0-9a-fA-F-]{32,36})/PlaybackInfo/?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex ActiveEncodingsPathRegex = new(
+        @"(?:^|/)Videos/ActiveEncodings/?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex PlayingStoppedPathRegex = new(
+        @"(?:^|/)Sessions/Playing/Stopped/?$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static readonly Regex AuthDeviceIdRegex = new(
+        @"DeviceId=""([^""]+)""",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private readonly RequestDelegate _next;
@@ -109,11 +123,53 @@ public sealed class WebClientInjectionMiddleware
     }
 
     /// <summary>
+    /// Returns <c>true</c> if the request targets <c>/Videos/ActiveEncodings</c>.
+    /// </summary>
+    public static bool IsActiveEncodingsPath(PathString path)
+        => ActiveEncodingsPathRegex.IsMatch(path.Value ?? string.Empty);
+
+    /// <summary>
+    /// Returns <c>true</c> if the request targets <c>/Sessions/Playing/Stopped</c>.
+    /// </summary>
+    public static bool IsPlayingStoppedPath(PathString path)
+        => PlayingStoppedPathRegex.IsMatch(path.Value ?? string.Empty);
+
+    /// <summary>
+    /// Extracts the calling client's <c>DeviceId</c> from Jellyfin's auth context, query string,
+    /// or <c>Authorization</c>/<c>X-Emby-Authorization</c> header.
+    /// </summary>
+    public static string? ExtractDeviceId(HttpContext context)
+    {
+        if (TryParseQueryString(context.Request.Query, "deviceId", out string? queryDev) &&
+            !string.IsNullOrWhiteSpace(queryDev))
+        {
+            return queryDev.Trim();
+        }
+
+        string? authHeader = context.Request.Headers.Authorization.FirstOrDefault()
+            ?? context.Request.Headers["X-Emby-Authorization"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(authHeader))
+        {
+            Match m = AuthDeviceIdRegex.Match(authHeader);
+            if (m.Success && !string.IsNullOrWhiteSpace(m.Groups[1].Value))
+            {
+                return m.Groups[1].Value.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Rewrites a Jellyfin <c>PlaybackInfoResponse</c> JSON payload so every MediaSource routes
     /// through the active real-time AI upscale HLS proxy (<see cref="RealtimeSessionRecord.PlaylistUrl"/>)
     /// while preserving the real item/source GUIDs, audio tracks, and external subtitles.
     /// </summary>
-    public static string RewritePlaybackInfoJson(string json, RealtimeSessionRecord session)
+    public static string RewritePlaybackInfoJson(
+        string json,
+        RealtimeSessionRecord session,
+        string? playSessionId = null,
+        string? deviceId = null)
     {
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -140,7 +196,7 @@ public sealed class WebClientInjectionMiddleware
             ms["SupportsDirectPlay"] = false;
             ms["SupportsDirectStream"] = false;
             ms["SupportsTranscoding"] = true;
-            ms["TranscodingUrl"] = session.GetTranscodingUrl();
+            ms["TranscodingUrl"] = session.GetTranscodingUrl(playSessionId, deviceId);
             ms["TranscodingSubProtocol"] = "hls";
             ms["TranscodingContainer"] = "mp4";
             ms["DirectStreamUrl"] = null;
@@ -239,6 +295,22 @@ public sealed class WebClientInjectionMiddleware
             return;
         }
 
+        if (_realtimeSessions is not null &&
+            HttpMethods.IsDelete(context.Request.Method) &&
+            IsActiveEncodingsPath(context.Request.Path))
+        {
+            await HandleActiveEncodingsDeleteAsync(context).ConfigureAwait(false);
+            return;
+        }
+
+        if (_realtimeSessions is not null &&
+            HttpMethods.IsPost(context.Request.Method) &&
+            IsPlayingStoppedPath(context.Request.Path))
+        {
+            await HandlePlayingStoppedAsync(context).ConfigureAwait(false);
+            return;
+        }
+
         await _next(context).ConfigureAwait(false);
     }
 
@@ -327,11 +399,38 @@ public sealed class WebClientInjectionMiddleware
             }
 
             Guid? callerUserId = ResolveAuthenticatedUserId(context);
-            RealtimeSessionRecord? activeSession = callerUserId.HasValue
-                ? _realtimeSessions.GetActiveSessionForItem(itemId, callerUserId.Value)
-                : null;
+            if (!callerUserId.HasValue || _realtimeSessions is null)
+            {
+                await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
+                return;
+            }
 
-            if (activeSession is null || activeSession.UsesInPlacePlayer)
+            string? deviceId = await ResolveDeviceIdAsync(context).ConfigureAwait(false);
+
+            // Track-switch signal for WebOverlay sessions (read-only; never rewrite PlaybackInfo).
+            IReadOnlyList<RealtimeSessionRecord> overlaySessions =
+                _realtimeSessions.GetActiveWebOverlaySessions(callerUserId.Value, deviceId);
+            foreach (RealtimeSessionRecord overlay in overlaySessions)
+            {
+                if (overlay.ItemId == itemId)
+                {
+                    _realtimeSessions.MarkTrackSwitchPending(
+                        callerUserId.Value,
+                        deviceId,
+                        itemId,
+                        TimeSpan.FromSeconds(3.5));
+                }
+                else
+                {
+                    // Same user+device started a different video -> tear down old overlay session.
+                    _ = _realtimeSessions.StopSessionAsync(overlay.SessionId, CancellationToken.None);
+                }
+            }
+
+            RealtimeSessionRecord? activeSession =
+                _realtimeSessions.GetSessionForPlaybackInfo(itemId, callerUserId.Value, deviceId);
+
+            if (activeSession is null)
             {
                 await buffer.CopyToAsync(originalBody, context.RequestAborted).ConfigureAwait(false);
                 return;
@@ -351,7 +450,13 @@ public sealed class WebClientInjectionMiddleware
                 .ReadToEndAsync(context.RequestAborted)
                 .ConfigureAwait(false);
 
-            string rewritten = RewritePlaybackInfoJson(rawJson, activeSession);
+            string? responsePlaySessionId = TryExtractPlaySessionId(rawJson);
+            if (!string.IsNullOrWhiteSpace(responsePlaySessionId))
+            {
+                _realtimeSessions.BindPlaySessionId(activeSession.SessionId, responsePlaySessionId);
+            }
+
+            string rewritten = RewritePlaybackInfoJson(rawJson, activeSession, responsePlaySessionId, deviceId);
             byte[] outBytes = Encoding.UTF8.GetBytes(rewritten);
 
             activeSession.LastAccessUtc = DateTime.UtcNow;
@@ -390,6 +495,160 @@ public sealed class WebClientInjectionMiddleware
         }
     }
 
+    private async Task HandleActiveEncodingsDeleteAsync(HttpContext context)
+    {
+        await _next(context).ConfigureAwait(false);
+        if (_realtimeSessions is null || context.Response.StatusCode >= 400)
+        {
+            return;
+        }
+
+        Guid? userId = ResolveAuthenticatedUserId(context);
+        string? deviceId = await ResolveDeviceIdAsync(context).ConfigureAwait(false);
+        TryParseQueryString(context.Request.Query, "playSessionId", out string? playSessionId);
+
+        int stopped = await _realtimeSessions
+            .HandleActiveEncodingsDeletedAsync(userId, deviceId, playSessionId, CancellationToken.None)
+            .ConfigureAwait(false);
+        if (stopped > 0)
+        {
+            _logger.LogInformation(
+                "Stopped {Count} real-time AI upscale session(s) on DELETE /Videos/ActiveEncodings (device={DeviceId}, playSessionId={PlaySessionId}).",
+                stopped,
+                deviceId,
+                playSessionId);
+        }
+    }
+
+    private async Task HandlePlayingStoppedAsync(HttpContext context)
+    {
+        (Guid itemId, string? playSessionId) = await TryReadPlayingStoppedBodyAsync(context).ConfigureAwait(false);
+
+        await _next(context).ConfigureAwait(false);
+        if (_realtimeSessions is null || context.Response.StatusCode >= 400)
+        {
+            return;
+        }
+
+        Guid? userId = ResolveAuthenticatedUserId(context);
+        if (!userId.HasValue)
+        {
+            return;
+        }
+
+        string? deviceId = await ResolveDeviceIdAsync(context).ConfigureAwait(false);
+        if (itemId != Guid.Empty)
+        {
+            _realtimeSessions.CancelProvisioning(userId.Value, deviceId, itemId);
+            await _realtimeSessions
+                .HandlePlaybackStoppedAsync(itemId, userId.Value, deviceId, playSessionId, playedToCompletion: false, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task<string?> ResolveDeviceIdAsync(HttpContext context)
+    {
+        string? extracted = ExtractDeviceId(context);
+        if (!string.IsNullOrWhiteSpace(extracted))
+        {
+            return extracted;
+        }
+
+        try
+        {
+            IAuthorizationContext? authCtx = context.RequestServices?.GetService<IAuthorizationContext>();
+            if (authCtx is not null)
+            {
+                AuthorizationInfo info = await authCtx.GetAuthorizationInfo(context).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(info.DeviceId))
+                {
+                    return info.DeviceId;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore auth context lookup errors in middleware/unit tests.
+        }
+
+        return null;
+    }
+
+    private static string? TryExtractPlaySessionId(string json)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "PlaySessionId", StringComparison.OrdinalIgnoreCase) &&
+                        prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        return prop.Value.GetString();
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static async Task<(Guid ItemId, string? PlaySessionId)> TryReadPlayingStoppedBodyAsync(HttpContext context)
+    {
+        Guid itemId = Guid.Empty;
+        string? playSessionId = null;
+
+        if (context.Request.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) != true ||
+            context.Request.Body is null)
+        {
+            return (itemId, playSessionId);
+        }
+
+        try
+        {
+            context.Request.EnableBuffering();
+            using var reader = new StreamReader(context.Request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            string bodyText = await reader.ReadToEndAsync(context.RequestAborted).ConfigureAwait(false);
+            context.Request.Body.Position = 0;
+
+            if (!string.IsNullOrWhiteSpace(bodyText))
+            {
+                using JsonDocument doc = JsonDocument.Parse(bodyText);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (string.Equals(prop.Name, "ItemId", StringComparison.OrdinalIgnoreCase) &&
+                            prop.Value.ValueKind == JsonValueKind.String &&
+                            Guid.TryParse(prop.Value.GetString(), out Guid parsedItem))
+                        {
+                            itemId = parsedItem;
+                        }
+                        else if (string.Equals(prop.Name, "PlaySessionId", StringComparison.OrdinalIgnoreCase) &&
+                                 prop.Value.ValueKind == JsonValueKind.String)
+                        {
+                            playSessionId = prop.Value.GetString();
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            if (context.Request.Body.CanSeek)
+            {
+                context.Request.Body.Position = 0;
+            }
+        }
+
+        return (itemId, playSessionId);
+    }
+
     private async Task<RealtimeSessionRecord> ReconcileTrackSelectionForSessionAsync(
         RealtimeSessionRecord activeSession,
         int? targetAudioIndex,
@@ -424,10 +683,23 @@ public sealed class WebClientInjectionMiddleware
         (int? audioOrdinal, int? burnSubOrdinal, int? burnedSubStreamIndex, _) =
             RealtimeSessionManager.ResolveStreamMappings(itemStreams, normalizedAudio, normalizedSub);
 
+        // Compare resolved embedded audio ordinals so null vs explicit default audio index
+        // never triggers a spurious double worker restart on initial PlaybackInfo attach.
+        int? currentAudioOrdinal = RealtimeSessionManager.ResolveEmbeddedStreamOrdinal(
+            itemStreams,
+            MediaStreamType.Audio,
+            activeSession.AudioStreamIndex);
+        bool audioOrdinalChanged = normalizedAudio.HasValue && audioOrdinal != currentAudioOrdinal &&
+            !(currentAudioOrdinal is null && audioOrdinal == 0);
         bool burnSubChanged = burnedSubStreamIndex != activeSession.BurnedSubtitleStreamIndex;
-        if (!audioChanged && !burnSubChanged)
+        if (!audioOrdinalChanged && !burnSubChanged)
         {
-            // Pure text/ASS subtitle switch: update index without restarting the GPU worker!
+            // Pure text/ASS subtitle switch or default audio normalization: no GPU worker restart!
+            if (normalizedAudio.HasValue && !activeSession.AudioStreamIndex.HasValue)
+            {
+                activeSession.AudioStreamIndex = normalizedAudio;
+            }
+
             activeSession.SubtitleStreamIndex = normalizedSub;
             return activeSession;
         }
@@ -563,6 +835,21 @@ public sealed class WebClientInjectionMiddleware
         }
 
         return (hasAudio, audioIdx, hasSub, subIdx, startTimeTicks);
+    }
+
+    private static bool TryParseQueryString(IQueryCollection query, string key, out string? value)
+    {
+        value = null;
+        foreach (KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues> kv in query)
+        {
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase))
+            {
+                value = kv.Value.FirstOrDefault();
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool TryParseQueryInt(IQueryCollection query, string key, out int value)
