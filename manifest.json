@@ -8,12 +8,12 @@
     "category": "General",
     "versions": [
       {
-        "version": "0.1.9.0",
-        "changelog": "v0.1.9: Full FFmpeg GPU offload (NV12 end-to-end + overlay_cuda PGS burn-in), native FP16 TensorRT I/O, ultra-fast 2x real-time models, animation partial-frame upscaling, 4x batch VRAM OOM fix, Clear Failed/Cancelled Queue button, and client overlay GPU-RAM hardening.",
+        "version": "0.2.0.0",
+        "changelog": "v0.2.0: Full-timeline virtual-VOD HLS worker, zero-hijack seamless Web MSE overlay, queue-preserving JMP handoff, instant multi-layer playback teardown, graceful language/subtitle switching, responsive settings page, and multi-worker cache recovery.",
         "targetAbi": "12.4.0.0",
-        "sourceUrl": "https://github.com/Tomajashi/Jellyfin_AIUpscale_Plugin/releases/download/v0.1.9/Jellyfin.Plugin.AIUpscale_0.1.9.0.zip",
+        "sourceUrl": "https://github.com/Tomajashi/Jellyfin_AIUpscale_Plugin/releases/download/v0.2.0/Jellyfin.Plugin.AIUpscale_0.2.0.0.zip",
         "checksum": "00000000000000000000000000000000",
-        "timestamp": "2026-12-26T00:00:00Z"
+        "timestamp": "2026-12-31T00:00:00Z"
       }
     ]
   }
