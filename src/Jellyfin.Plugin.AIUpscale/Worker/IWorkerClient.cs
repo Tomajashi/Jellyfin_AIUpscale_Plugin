@@ -183,6 +183,17 @@ public interface IWorkerClient
         WorkerStartSessionRequest request,
         CancellationToken cancellationToken = default);
 
+    Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
+        WorkerStartSessionRequest request,
+        string? preferredWorker,
+        CancellationToken cancellationToken = default)
+        => StartRealtimeSessionAsync(request, cancellationToken);
+
+    Task<WorkerRealtimeSessionInfo?> GetRealtimeSessionInfoAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<WorkerRealtimeSessionInfo?>(null);
+
     Task<WorkerRealtimeSessionInfo?> SeekRealtimeSessionAsync(
         string sessionId,
         double positionSeconds,
@@ -197,6 +208,21 @@ public interface IWorkerClient
         bool isPaused,
         CancellationToken cancellationToken = default)
         => Task.FromResult(true);
+
+    async Task<(bool Alive, WorkerRealtimeSessionInfo? Telemetry)> HeartbeatRealtimeSessionWithInfoAsync(
+        string sessionId,
+        bool isPaused,
+        CancellationToken cancellationToken = default)
+    {
+        bool alive = await HeartbeatRealtimeSessionAsync(sessionId, isPaused, cancellationToken).ConfigureAwait(false);
+        if (!alive)
+        {
+            return (false, null);
+        }
+
+        WorkerRealtimeSessionInfo? info = await GetRealtimeSessionInfoAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        return (true, info);
+    }
 
     Task<WorkerStreamAsset?> GetRealtimeStreamAssetAsync(
         string sessionId,

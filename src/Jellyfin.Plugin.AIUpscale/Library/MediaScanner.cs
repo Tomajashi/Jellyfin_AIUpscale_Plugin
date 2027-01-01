@@ -433,7 +433,6 @@ public sealed class MediaScanner
                 || HasSiblingAiOutput(c.Path, aiStemsByDir);
 
             latestJobByItem.TryGetValue(c.ItemId, out UpscaleJob? latestJob);
-            bool hasActiveJob = latestJob is not null && !latestJob.IsTerminal;
 
             bool needsUpscale = !isAiOutput
                 && !hasUpscaledVersion
@@ -575,10 +574,6 @@ public sealed class MediaScanner
     }
 
     /// <summary>
-    /// Computes an aspect-ratio-aware effective vertical resolution so ultrawide 2.39:1 encodes
-    /// (e.g. 1920x800 or 3840x1600) are categorized as 1080p / 4K rather than downgraded to 720p.
-    /// </summary>
-    /// <summary>
     /// Returns a configuration view applying an optional Scanner scale multiplier override (2x/3x/4x)
     /// without mutating the saved plugin configuration.
     /// </summary>
@@ -600,6 +595,10 @@ public sealed class MediaScanner
         };
     }
 
+    /// <summary>
+    /// Computes an aspect-ratio-aware effective vertical resolution so ultrawide 2.39:1 encodes
+    /// (e.g. 1920x800 or 3840x1600) are categorized as 1080p / 4K rather than downgraded to 720p.
+    /// </summary>
     public static int ComputeEffectiveHeight(int width, int height)
     {
         if (width <= 0 && height <= 0)
@@ -715,7 +714,7 @@ public sealed class MediaScanner
         return c.Name;
     }
 
-    private static List<(string LibraryName, string RootPath)> BuildVirtualFolderMap(ILibraryManager libraryManager)
+    internal static List<(string LibraryName, string RootPath)> BuildVirtualFolderMap(ILibraryManager libraryManager)
     {
         var map = new List<(string LibraryName, string RootPath)>();
         try
@@ -746,7 +745,7 @@ public sealed class MediaScanner
             .ToList();
     }
 
-    private static string ResolveLibraryName(string path, List<(string LibraryName, string RootPath)> folderMap)
+    internal static string ResolveLibraryName(string path, List<(string LibraryName, string RootPath)> folderMap)
     {
         string normalized = NormalizePath(path);
         foreach ((string libraryName, string rootPath) in folderMap)
@@ -811,6 +810,6 @@ public sealed class MediaScanner
         };
     }
 
-    private static string NormalizePath(string path) =>
+    internal static string NormalizePath(string path) =>
         path.Replace('\\', '/').TrimEnd('/');
 }

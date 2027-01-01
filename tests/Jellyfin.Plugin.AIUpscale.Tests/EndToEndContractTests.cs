@@ -12,7 +12,7 @@ public class EndToEndContractTests
     {
         Version? ver = typeof(Plugin).Assembly.GetName().Version;
         Assert.NotNull(ver);
-        Assert.Equal(new Version(0, 2, 0, 0), ver);
+        Assert.Equal(new Version(0, 2, 1, 0), ver);
     }
 
     [Fact]

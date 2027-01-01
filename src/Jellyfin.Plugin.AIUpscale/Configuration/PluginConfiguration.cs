@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.AIUpscale.Configuration;
@@ -41,6 +43,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Gets or sets the preferred video encoder for real-time HLS streams.
     /// </summary>
     public string RealtimeCodec { get; set; } = "h264_nvenc";
+
+    /// <summary>
+    /// Gets or sets an optional preferred worker host URL for real-time playback upscaling
+    /// (empty means automatic lowest-latency selection across RT-capable hosts).
+    /// </summary>
+    public string PreferredRealtimeWorkerUrl { get; set; } = string.Empty;
 
     /// <summary>
     /// Gets or sets the real-time frame-upscaling cadence for animation content
@@ -425,4 +433,47 @@ public sealed class WorkerNodeConfig
     /// Returns the normalized base URL without trailing slash.
     /// </summary>
     public string GetEffectiveUrl() => (Url ?? string.Empty).Trim().TrimEnd('/');
+
+    /// <summary>
+    /// Returns a deterministic opaque identifier derived from the normalized URL
+    /// so non-admin playback clients can select a worker without exposing internal host URLs.
+    /// </summary>
+    public string GetWorkerId() => ComputeWorkerId(GetEffectiveUrl());
+
+    /// <summary>
+    /// Computes the deterministic opaque worker identifier for a worker URL.
+    /// </summary>
+    public static string ComputeWorkerId(string? workerUrl)
+    {
+        string normalized = (workerUrl ?? string.Empty).Trim().TrimEnd('/').ToLowerInvariant();
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return string.Empty;
+        }
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return "w_" + Convert.ToHexString(hash)[..12].ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Builds a single legacy primary worker node from top-level <see cref="PluginConfiguration"/> fields.
+    /// </summary>
+    public static WorkerNodeConfig CreateLegacyPrimary(PluginConfiguration config)
+    {
+        string fallbackUrl = string.IsNullOrWhiteSpace(config.WorkerUrl)
+            ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
+            : config.WorkerUrl.Trim().TrimEnd('/');
+        return new WorkerNodeConfig
+        {
+            Name = "Primary Worker",
+            Url = fallbackUrl,
+            ApiKey = config.WorkerApiKey,
+            Priority = 0,
+            MaxConcurrentJobs = Math.Max(1, config.MaxConcurrentJobs),
+            MaxRealtimeSessions = config.MaxRealtimeSessions,
+            AllowRealtime = true,
+            AllowBatch = true,
+            Enabled = true
+        };
+    }
 }

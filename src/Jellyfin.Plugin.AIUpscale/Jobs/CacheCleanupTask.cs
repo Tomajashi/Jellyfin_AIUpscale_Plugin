@@ -9,7 +9,7 @@ namespace Jellyfin.Plugin.AIUpscale.Jobs;
 /// Jellyfin scheduled task pruning expired chunk cache directories on the worker once per job
 /// and pruning stale terminal job rows from SQLite.
 /// </summary>
-public sealed class CacheCleanupTask : IScheduledTask
+public sealed class CacheCleanupTask : AIUpscaleScheduledTaskBase
 {
     private readonly JobStore _store;
     private readonly IWorkerClient _worker;
@@ -41,20 +41,17 @@ public sealed class CacheCleanupTask : IScheduledTask
     }
 
     /// <inheritdoc />
-    public string Name => "Clean AI Upscale Cache";
+    public override string Name => "Clean AI Upscale Cache";
 
     /// <inheritdoc />
-    public string Key => "AIUpscaleCacheCleanup";
+    public override string Key => "AIUpscaleCacheCleanup";
 
     /// <inheritdoc />
-    public string Description =>
+    public override string Description =>
         "Removes expired chunk cache directories for completed or cancelled pre-upscaling jobs beyond the configured retention period.";
 
     /// <inheritdoc />
-    public string Category => "AI Upscale";
-
-    /// <inheritdoc />
-    public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
+    protected override async Task ExecuteTaskAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         PluginConfiguration config = _configProvider();
         int retentionDays = Math.Max(0, config.CacheRetentionDays);
@@ -94,12 +91,10 @@ public sealed class CacheCleanupTask : IScheduledTask
         {
             _logger.LogInformation("Pruned {Count} terminal AI upscale job record(s) older than {Days} days.", pruned, pruneDays);
         }
-
-        progress.Report(100);
     }
 
     /// <inheritdoc />
-    public IEnumerable<TaskTriggerInfo> GetDefaultTriggers() =>
+    public override IEnumerable<TaskTriggerInfo> GetDefaultTriggers() =>
     [
         new TaskTriggerInfo
         {

@@ -41,7 +41,6 @@ class ModelStatus(BaseModel):
     spec: ModelSpec
     installed: bool
     local_path: str | None = None
-    file_sha256: str | None = None
     engine_ready: bool = False
     engine_path: str | None = None
 

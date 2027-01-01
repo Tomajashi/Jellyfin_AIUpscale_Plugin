@@ -63,7 +63,7 @@ public sealed class WorkerPoolRouter
             }
         }
 
-        return [CreateLegacyPrimaryNode(config)];
+        return [WorkerNodeConfig.CreateLegacyPrimary(config)];
     }
 
     /// <summary>
@@ -84,7 +84,7 @@ public sealed class WorkerPoolRouter
             }
         }
 
-        return [CreateLegacyPrimaryNode(config)];
+        return [WorkerNodeConfig.CreateLegacyPrimary(config)];
     }
 
     /// <summary>
@@ -110,6 +110,39 @@ public sealed class WorkerPoolRouter
         return GetAllNodes().FirstOrDefault(n =>
             string.Equals(n.GetEffectiveUrl(), target, StringComparison.OrdinalIgnoreCase));
     }
+
+    /// <summary>
+    /// Finds a configured node by its opaque <see cref="WorkerNodeConfig.GetWorkerId"/> identifier.
+    /// </summary>
+    public WorkerNodeConfig? FindNodeById(string? workerId)
+    {
+        if (string.IsNullOrWhiteSpace(workerId))
+        {
+            return null;
+        }
+
+        string target = workerId.Trim();
+        return GetAllNodes().FirstOrDefault(n =>
+            string.Equals(n.GetWorkerId(), target, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Resolves a configured worker node by either its normalized URL or opaque worker ID.
+    /// </summary>
+    public WorkerNodeConfig? ResolveNode(string? workerUrlOrId)
+        => FindNodeByUrl(workerUrlOrId) ?? FindNodeById(workerUrlOrId);
+
+    /// <summary>
+    /// Returns the configured preferred real-time worker URL (normalized, or empty for Auto).
+    /// </summary>
+    public string GetPreferredRealtimeWorkerUrl()
+        => (_configProvider().PreferredRealtimeWorkerUrl ?? string.Empty).Trim().TrimEnd('/');
+
+    /// <summary>
+    /// Returns the configured global maximum concurrent real-time sessions.
+    /// </summary>
+    public int GetGlobalMaxRealtimeSessions()
+        => Math.Max(1, _configProvider().MaxRealtimeSessions);
 
     /// <summary>
     /// Resolves the effective API key for a node, falling back to <see cref="PluginConfiguration.WorkerApiKey"/>.
@@ -235,7 +268,22 @@ public sealed class WorkerPoolRouter
             .Select(n => n!)
             .ToList();
 
-        return online.Count > 0 ? online : rtCapable;
+        List<WorkerNodeConfig> ordered = online.Count > 0 ? online : rtCapable;
+        string preferredUrl = (_configProvider().PreferredRealtimeWorkerUrl ?? string.Empty).Trim().TrimEnd('/');
+        if (!string.IsNullOrEmpty(preferredUrl) && ordered.Count > 1)
+        {
+            int prefIdx = ordered.FindIndex(n =>
+                string.Equals(n.GetEffectiveUrl(), preferredUrl, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(n.GetWorkerId(), preferredUrl, StringComparison.OrdinalIgnoreCase));
+            if (prefIdx > 0)
+            {
+                WorkerNodeConfig preferredNode = ordered[prefIdx];
+                ordered.RemoveAt(prefIdx);
+                ordered.Insert(0, preferredNode);
+            }
+        }
+
+        return ordered;
     }
 
     /// <summary>
@@ -513,7 +561,6 @@ public sealed class WorkerPoolRouter
         CancellationToken cancellationToken = default)
     {
         string baseUrl = node.GetEffectiveUrl();
-        int pathMappingCount = node.PathMappings?.Count ?? 0;
 
         if (!node.Enabled && !includeDetails)
         {
@@ -641,6 +688,7 @@ public sealed class WorkerPoolRouter
         string? error = null)
         => new()
         {
+            WorkerId = WorkerNodeConfig.ComputeWorkerId(baseUrl),
             Name = node.Name,
             Url = baseUrl,
             Priority = node.Priority,
@@ -670,23 +718,4 @@ public sealed class WorkerPoolRouter
             PathMappingCount = node.PathMappings?.Count ?? 0,
             Error = error
         };
-
-    private static WorkerNodeConfig CreateLegacyPrimaryNode(PluginConfiguration config)
-    {
-        string fallbackUrl = string.IsNullOrWhiteSpace(config.WorkerUrl)
-            ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
-            : config.WorkerUrl.Trim().TrimEnd('/');
-        return new WorkerNodeConfig
-        {
-            Name = "Primary Worker",
-            Url = fallbackUrl,
-            ApiKey = config.WorkerApiKey,
-            Priority = 0,
-            MaxConcurrentJobs = Math.Max(1, config.MaxConcurrentJobs),
-            MaxRealtimeSessions = config.MaxRealtimeSessions,
-            AllowRealtime = true,
-            AllowBatch = true,
-            Enabled = true
-        };
-    }
 }

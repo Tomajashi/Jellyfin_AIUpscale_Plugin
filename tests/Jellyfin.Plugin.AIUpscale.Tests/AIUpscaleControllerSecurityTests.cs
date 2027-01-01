@@ -57,6 +57,11 @@ public class AIUpscaleControllerSecurityTests : IDisposable
     {
         private int _sessionSeq;
         public bool FailHealth { get; set; }
+        public double StubLiveFps { get; set; }
+        public double StubAvgFps { get; set; }
+        public string StubBackend { get; set; } = "tensorrt";
+        public string? StubWorkerName { get; set; }
+        public string? StubWorkerUrl { get; set; }
 
         public Task<WorkerHealthResponse> GetHealthAsync(CancellationToken ct = default)
         {
@@ -91,9 +96,30 @@ public class AIUpscaleControllerSecurityTests : IDisposable
             {
                 SessionId = $"rt-{++_sessionSeq}",
                 ModelId = request.ModelId,
+                Backend = StubBackend,
                 OutputWidth = request.TargetWidth ?? 1920,
                 OutputHeight = request.TargetHeight,
                 StartSeconds = request.StartSeconds,
+                Fps = 23.98,
+                AvgFps = StubAvgFps,
+                LiveFps = StubLiveFps,
+                FramesProcessed = StubLiveFps > 0 ? 48 : 0,
+                WorkerName = StubWorkerName,
+                WorkerUrl = StubWorkerUrl,
+                State = "streaming"
+            });
+
+        public Task<WorkerRealtimeSessionInfo?> GetRealtimeSessionInfoAsync(string sessionId, CancellationToken ct = default)
+            => Task.FromResult<WorkerRealtimeSessionInfo?>(new WorkerRealtimeSessionInfo
+            {
+                SessionId = sessionId,
+                Backend = StubBackend,
+                Fps = 23.98,
+                AvgFps = StubAvgFps,
+                LiveFps = StubLiveFps,
+                FramesProcessed = StubLiveFps > 0 ? 96 : 0,
+                WorkerName = StubWorkerName,
+                WorkerUrl = StubWorkerUrl,
                 State = "streaming"
             });
 
@@ -418,8 +444,9 @@ public class AIUpscaleControllerSecurityTests : IDisposable
 
         // Bob cannot list, seek, stop, or fetch stream/subtitles for Alice's session
         SetUser(controller, bob.Id, isAdmin: false);
+        ActionResult<IReadOnlyList<RealtimeSessionRecord>> bobSessionsRes = await controller.GetRealtimeSessions(CancellationToken.None);
         IReadOnlyList<RealtimeSessionRecord> bobSessions = Assert.IsAssignableFrom<IReadOnlyList<RealtimeSessionRecord>>(
-            Assert.IsType<OkObjectResult>(controller.GetRealtimeSessions().Result).Value);
+            Assert.IsType<OkObjectResult>(bobSessionsRes.Result).Value);
         Assert.Empty(bobSessions);
         Assert.IsType<ForbidResult>((await controller.SeekRealtimeSession(stored.SessionId, new SeekRealtimeRequest { PositionSeconds = 10 }, CancellationToken.None)).Result);
         Assert.IsType<ForbidResult>(await controller.StopRealtimeSession(stored.SessionId, CancellationToken.None));
@@ -710,6 +737,197 @@ public class AIUpscaleControllerSecurityTests : IDisposable
         Assert.Equal([movieId, nextEpId], capturedPlay!.ItemIds);
         Assert.Equal(0, capturedPlay.StartIndex);
         Assert.Equal(vodRec.UsesVodTimeline ? absTicks : 0L, capturedPlay.StartPositionTicks);
+    }
+
+    [Fact]
+    public async Task RealtimeWorkersAndPlaybackCurrent_ExposeLiveServiceFpsAndRedactInternalUrlsForNonAdmins()
+    {
+        Guid movieId = Guid.NewGuid();
+        var alice = new User("alice", "default", "default");
+        var admin = new User("admin", "default", "default");
+        var movie = new TestMovie(movieId, "Anime Show", "/media/anime.mkv", alice.Id, admin.Id)
+        {
+            RunTimeTicks = TimeSpan.FromMinutes(24).Ticks
+        };
+
+        var activeSession = new SessionInfo(null!, NullLogger.Instance)
+        {
+            Id = "jf-sess-fps",
+            UserId = alice.Id,
+            DeviceId = "dev-web",
+            Client = "Jellyfin Web",
+            LastPlaybackCheckIn = DateTime.UtcNow,
+            NowPlayingItem = new MediaBrowser.Model.Dto.BaseItemDto { Id = movieId, Name = "Anime Show" },
+            PlayState = new PlayerStateInfo { PositionTicks = TimeSpan.FromMinutes(5).Ticks }
+        };
+
+        ISessionManager fakeSessions = SimpleDispatchProxy.Create<ISessionManager>((method, _) =>
+        {
+            if (method.Name == $"get_{nameof(ISessionManager.Sessions)}")
+            {
+                return new[] { activeSession };
+            }
+
+            return Task.CompletedTask;
+        });
+
+        var worker = new StubWorker
+        {
+            StubLiveFps = 48.6,
+            StubAvgFps = 45.2,
+            StubBackend = "tensorrt",
+            StubWorkerName = "GPU Node 1",
+            StubWorkerUrl = "http://10.0.0.50:7865"
+        };
+        var config = new PluginConfiguration
+        {
+            RealtimeEnabled = true,
+            MaxRealtimeSessions = 4,
+            WorkerUrl = "http://10.0.0.50:7865",
+            PreferredRealtimeWorkerUrl = "http://10.0.0.50:7865",
+            Workers =
+            [
+                new WorkerNodeConfig { Name = "GPU Node 1", Url = "http://10.0.0.50:7865", AllowRealtime = true, AllowBatch = true, Enabled = true },
+                new WorkerNodeConfig { Name = "Batch Box", Url = "http://10.0.0.51:7865", AllowRealtime = false, AllowBatch = true, Enabled = true }
+            ]
+        };
+        var httpClientFactory = SimpleDispatchProxy.Create<IHttpClientFactory>((_, _) =>
+            new HttpClient(new StubStatusHttpHandler()));
+        var poolRouter = new WorkerPoolRouter(httpClientFactory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var sessionMgr = new RealtimeSessionManager(worker, new ContentClassifier(), new ModelRecommender(), () => config, NullLogger<RealtimeSessionManager>.Instance);
+        var ctrl = new AIUpscaleController(
+            worker,
+            new JobManager(new JobStore(Path.Combine(_tempDir, $"jobs_fps_{Guid.NewGuid():N}.db")), worker, () => config, (_, _) => Task.CompletedTask, NullLogger<JobManager>.Instance),
+            sessionMgr,
+            new ContentClassifier(),
+            new ModelRecommender(),
+            new MediaScanner(new ContentClassifier(), new ModelRecommender()),
+            SimpleDispatchProxy.Create<ILibraryManager>((m, a) => m.Name == nameof(ILibraryManager.GetItemById) && a?.Length == 1 && a[0] is Guid g && g == movieId ? movie : null),
+            SimpleDispatchProxy.Create<IUserManager>((m, a) =>
+            {
+                if (m.Name == nameof(IUserManager.GetUserById) && a?.Length == 1 && a[0] is Guid g)
+                {
+                    if (g == alice.Id) return alice;
+                    if (g == admin.Id) return admin;
+                }
+
+                return null;
+            }),
+            fakeSessions,
+            SimpleDispatchProxy.Create<ISubtitleEncoder>((_, _) => Task.FromResult<Stream>(new MemoryStream())),
+            SimpleDispatchProxy.Create<IServerApplicationHost>((_, _) => "http://localhost:8096"),
+            NullLogger<AIUpscaleController>.Instance,
+            poolRouter);
+
+        RealtimeSessionRecord started = await sessionMgr.StartSessionAsync(
+            movieId,
+            movie.Path,
+            alice.Id,
+            new ContentMetadataSnapshot(),
+            new SourceVideoMetrics { Width = 1280, Height = 720, Fps = 23.98 },
+            new StartRealtimeUpscaleRequest
+            {
+                ItemId = movieId,
+                ModelId = "lanczos_2x",
+                DeviceId = "dev-web",
+                TargetHeight = 1080,
+                UsesInPlacePlayer = true,
+                Mode = RealtimeSessionMode.WebOverlay
+            });
+
+        // Non-admin Playback/Current receives live ServiceFps and opaque WorkerId without leaking internal WorkerUrl
+        SetUser(ctrl, alice.Id, isAdmin: false);
+        ActionResult<CurrentPlaybackStateDto> pbRes = await ctrl.GetCurrentPlayback("dev-web", CancellationToken.None);
+        CurrentPlaybackStateDto pbDto = Assert.IsType<CurrentPlaybackStateDto>(Assert.IsType<OkObjectResult>(pbRes.Result).Value);
+        Assert.True(pbDto.IsAiUpscaleActive);
+        Assert.Equal(48.6, pbDto.ServiceFps);
+        Assert.Equal(45.2, pbDto.AvgFps);
+        Assert.Equal(23.98, pbDto.SourceFps);
+        Assert.Equal("tensorrt", pbDto.ActiveBackend);
+        Assert.Equal("GPU Node 1", pbDto.WorkerName);
+        Assert.False(string.IsNullOrWhiteSpace(pbDto.WorkerId));
+        Assert.NotNull(pbDto.ActiveRealtimeSession);
+        Assert.Null(pbDto.ActiveRealtimeSession!.WorkerUrl);
+
+        // Non-admin GET /AIUpscale/Realtime/Workers returns ONLY RT-capable worker with opaque WorkerId + empty Url
+        ActionResult<List<RealtimeWorkerOptionDto>> rtWorkersUserRes = await ctrl.GetRealtimeWorkers(movieId, "dev-web", refresh: true, CancellationToken.None);
+        List<RealtimeWorkerOptionDto> rtWorkersUser = Assert.IsType<List<RealtimeWorkerOptionDto>>(Assert.IsType<OkObjectResult>(rtWorkersUserRes.Result).Value);
+        Assert.Single(rtWorkersUser);
+        Assert.Equal("GPU Node 1", rtWorkersUser[0].Name);
+        Assert.True(rtWorkersUser[0].Available);
+        Assert.True(rtWorkersUser[0].IsDefault);
+        Assert.True(rtWorkersUser[0].IsActiveForCurrentItem);
+        Assert.Equal(string.Empty, rtWorkersUser[0].Url);
+        Assert.StartsWith("w_", rtWorkersUser[0].WorkerId, StringComparison.Ordinal);
+
+        // Admin GET /AIUpscale/Realtime/Workers includes Url
+        SetUser(ctrl, admin.Id, isAdmin: true);
+        ActionResult<List<RealtimeWorkerOptionDto>> rtWorkersAdminRes = await ctrl.GetRealtimeWorkers(movieId, "dev-web", refresh: false, CancellationToken.None);
+        List<RealtimeWorkerOptionDto> rtWorkersAdmin = Assert.IsType<List<RealtimeWorkerOptionDto>>(Assert.IsType<OkObjectResult>(rtWorkersAdminRes.Result).Value);
+        Assert.Single(rtWorkersAdmin);
+        Assert.Equal("http://10.0.0.50:7865", rtWorkersAdmin[0].Url);
+
+        // Heartbeat response includes live serviceFps
+        worker.StubLiveFps = 53.1;
+        OkObjectResult hbOk = Assert.IsType<OkObjectResult>(
+            await ctrl.HeartbeatRealtimeSession(started.SessionId, st: started.StreamToken, new HeartbeatRealtimeRequest { IsPaused = false }, CancellationToken.None));
+        string hbJson = JsonSerializer.Serialize(hbOk.Value);
+        Assert.Contains("53.1", hbJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CompletedJobsEndpoints_EnforceOwnershipAndRejectNonCompletedRemoval()
+    {
+        User alice = CreateTestUser("alice");
+        User bob = CreateTestUser("bob");
+        User admin = CreateTestUser("admin");
+        Guid movieId = Guid.NewGuid();
+        var movie = new TestMovie(movieId, "Shared Movie", "/media/movies/shared.mkv", alice.Id, bob.Id, admin.Id);
+
+        var (controller, _, jobManager, _) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = movie },
+            new Dictionary<Guid, User> { [alice.Id] = alice, [bob.Id] = bob, [admin.Id] = admin });
+
+        UpscaleJob aliceQueued = jobManager.EnqueueJob(movieId, "Alice Queued", "/media/movies/shared.mkv", alice.Id, new EnqueueJobRequest());
+        UpscaleJob aliceDone = jobManager.EnqueueJob(movieId, "Alice Done", "/media/movies/shared.mkv", alice.Id, new EnqueueJobRequest());
+        UpscaleJob bobDone = jobManager.EnqueueJob(movieId, "Bob Done", "/media/movies/shared.mkv", bob.Id, new EnqueueJobRequest());
+
+        await jobManager.ApplyWorkerEventAsync(new WorkerEventMessage { Event = "job_completed", JobId = aliceDone.Id, State = "completed" });
+        await jobManager.ApplyWorkerEventAsync(new WorkerEventMessage { Event = "job_completed", JobId = bobDone.Id, State = "completed" });
+
+        // Bob cannot remove Alice's completed job
+        SetUser(controller, bob.Id, isAdmin: false);
+        Assert.IsType<ForbidResult>(await controller.RemoveCompletedJob(aliceDone.Id, CancellationToken.None));
+
+        // Alice cannot remove her own non-completed job via Completed endpoint
+        SetUser(controller, alice.Id, isAdmin: false);
+        Assert.IsType<BadRequestObjectResult>(await controller.RemoveCompletedJob(aliceQueued.Id, CancellationToken.None));
+
+        // Alice can remove her own completed job
+        Assert.IsType<OkObjectResult>(await controller.RemoveCompletedJob(aliceDone.Id, CancellationToken.None));
+        Assert.Null(jobManager.GetJob(aliceDone.Id));
+        Assert.NotNull(jobManager.GetJob(bobDone.Id));
+
+        // Admin can clear remaining completed jobs across all users without touching queued jobs
+        SetUser(controller, admin.Id, isAdmin: true);
+        Assert.IsType<OkObjectResult>(await controller.ClearCompletedJobs(CancellationToken.None));
+        Assert.Null(jobManager.GetJob(bobDone.Id));
+        Assert.NotNull(jobManager.GetJob(aliceQueued.Id));
+    }
+
+    private sealed class StubStatusHttpHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            string json = path == "/gpu"
+                ? """{"runtime_tier":"modern","gpus":[{"index":0,"name":"NVIDIA RTX 4090","uuid":"gpu-0","compute_major":8,"compute_minor":9,"architecture":"Ada","required_runtime_tier":"modern","tier_compatible":true,"total_vram_mb":24576,"free_vram_mb":20000,"recommended_precision":"fp16","nvenc_codecs":["h264_nvenc","hevc_nvenc"]}],"warnings":[]}"""
+                : """{"status":"ok","version":"0.2.1","runtime_tier":"modern"}""";
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
     }
 
     public void Dispose()

@@ -493,7 +493,10 @@ public sealed class WorkerVisualClassificationResult
     public string Reason { get; set; } = string.Empty;
 }
 
-public sealed class WorkerStartSessionRequest
+/// <summary>
+/// Shared abstract base contract for worker media-processing requests (real-time sessions and frame previews).
+/// </summary>
+public abstract class WorkerMediaRequestBase
 {
     [JsonPropertyName("source_path")]
     public string SourcePath { get; set; } = string.Empty;
@@ -513,6 +516,15 @@ public sealed class WorkerStartSessionRequest
     [JsonPropertyName("target_width")]
     public int? TargetWidth { get; set; }
 
+    [JsonPropertyName("deinterlace")]
+    public string Deinterlace { get; set; } = "auto";
+
+    [JsonPropertyName("gpu_index")]
+    public int GpuIndex { get; set; }
+}
+
+public sealed class WorkerStartSessionRequest : WorkerMediaRequestBase
+{
     [JsonPropertyName("start_seconds")]
     public double StartSeconds { get; set; }
 
@@ -534,14 +546,8 @@ public sealed class WorkerStartSessionRequest
     [JsonPropertyName("burn_subtitle_index")]
     public int? BurnSubtitleIndex { get; set; }
 
-    [JsonPropertyName("gpu_index")]
-    public int GpuIndex { get; set; }
-
     [JsonPropertyName("allow_cpu_fallback")]
     public bool AllowCpuFallback { get; set; } = true;
-
-    [JsonPropertyName("deinterlace")]
-    public string Deinterlace { get; set; } = "auto";
 
     [JsonPropertyName("dedup_mode")]
     public string DedupMode { get; set; } = "auto";
@@ -600,6 +606,9 @@ public sealed class WorkerRealtimeSessionInfo
     [JsonPropertyName("avg_fps")]
     public double AvgFps { get; set; }
 
+    [JsonPropertyName("live_fps")]
+    public double LiveFps { get; set; }
+
     [JsonPropertyName("output_pix_fmt")]
     public string OutputPixFmt { get; set; } = "rgb24";
 
@@ -631,37 +640,46 @@ public sealed class WorkerRealtimeSessionInfo
     public string? WorkerUrl { get; set; }
 }
 
-public sealed class WorkerPreviewRequest
+public sealed class WorkerPreviewRequest : WorkerMediaRequestBase
 {
-    [JsonPropertyName("source_path")]
-    public string SourcePath { get; set; } = string.Empty;
-
-    [JsonPropertyName("model_id")]
-    public string ModelId { get; set; } = "lanczos_2x";
-
-    [JsonPropertyName("backend")]
-    public string Backend { get; set; } = "auto";
-
-    [JsonPropertyName("precision")]
-    public string Precision { get; set; } = "auto";
-
-    [JsonPropertyName("target_height")]
-    public int TargetHeight { get; set; } = 1080;
-
-    [JsonPropertyName("target_width")]
-    public int? TargetWidth { get; set; }
-
     [JsonPropertyName("timestamp_seconds")]
     public double? TimestampSeconds { get; set; }
 
-    [JsonPropertyName("deinterlace")]
-    public string Deinterlace { get; set; } = "auto";
-
-    [JsonPropertyName("gpu_index")]
-    public int GpuIndex { get; set; }
-
     [JsonPropertyName("image_format")]
     public string ImageFormat { get; set; } = "png";
+}
+
+public sealed class WorkerHeartbeatResponse
+{
+    [JsonPropertyName("session_id")]
+    public string SessionId { get; set; } = string.Empty;
+
+    [JsonPropertyName("alive")]
+    public bool Alive { get; set; }
+
+    [JsonPropertyName("paused")]
+    public bool Paused { get; set; }
+
+    [JsonPropertyName("state")]
+    public string? State { get; set; }
+
+    [JsonPropertyName("backend")]
+    public string? Backend { get; set; }
+
+    [JsonPropertyName("fps")]
+    public double Fps { get; set; }
+
+    [JsonPropertyName("avg_fps")]
+    public double AvgFps { get; set; }
+
+    [JsonPropertyName("live_fps")]
+    public double LiveFps { get; set; }
+
+    [JsonPropertyName("frames_processed")]
+    public int FramesProcessed { get; set; }
+
+    [JsonPropertyName("frames_reused")]
+    public int FramesReused { get; set; }
 }
 
 public sealed class WorkerPreviewResult
@@ -702,6 +720,8 @@ public sealed class WorkerPreviewResult
 
 public sealed class WorkerPoolNodeStatus
 {
+    public string WorkerId { get; init; } = string.Empty;
+
     public string Name { get; init; } = string.Empty;
 
     public string Url { get; init; } = string.Empty;
@@ -761,6 +781,37 @@ public sealed class WorkerPoolNodeStatus
     public int PathMappingCount { get; init; }
 
     public string? Error { get; init; }
+}
+
+/// <summary>
+/// Safe playback-facing summary of an available real-time AI upscale worker host
+/// (omitting internal host URLs for non-admin callers).
+/// </summary>
+public sealed class RealtimeWorkerOptionDto
+{
+    public string WorkerId { get; init; } = string.Empty;
+
+    public string Name { get; init; } = string.Empty;
+
+    public string Url { get; init; } = string.Empty;
+
+    public bool Online { get; init; }
+
+    public bool AllowRealtime { get; init; }
+
+    public bool Available { get; init; }
+
+    public List<string> GpuNames { get; init; } = [];
+
+    public double? LatencyMs { get; init; }
+
+    public int ActiveRealtimeSessions { get; init; }
+
+    public int MaxRealtimeSessions { get; init; }
+
+    public bool IsDefault { get; init; }
+
+    public bool IsActiveForCurrentItem { get; init; }
 }
 
 public sealed class WorkerStreamAsset

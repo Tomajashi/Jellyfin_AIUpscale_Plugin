@@ -13,6 +13,8 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from aiupscale_worker.pipeline.ffmpeg_base import FfmpegProcessBase
+
 logger = logging.getLogger(__name__)
 
 DeinterlaceMode = Literal["auto", "off", "bwdif", "ivtc"]
@@ -403,7 +405,7 @@ def build_decoder_command(
     return cmd
 
 
-class FrameDecoder:
+class FrameDecoder(FfmpegProcessBase):
     """Context-managed FFmpeg subprocess yielding RGB24, NV12, or RGB48LE frames."""
 
     def __init__(
@@ -430,7 +432,7 @@ class FrameDecoder:
     ) -> None:
         self._use_nv12 = output_pix_fmt == "nv12" and not high_bit_depth
         self._on_process_started = on_process_started
-        self._cmd = build_decoder_command(
+        cmd = build_decoder_command(
             video_path,
             ffmpeg_path=ffmpeg_path,
             use_hwaccel_cuda=use_hwaccel_cuda,
@@ -447,6 +449,7 @@ class FrameDecoder:
             output_pix_fmt="nv12" if self._use_nv12 else "rgb24",
             force_cfr=force_cfr,
         )
+        super().__init__(cmd)
         self._width = width
         self._height = height
         self._high_bit_depth = high_bit_depth
@@ -454,18 +457,21 @@ class FrameDecoder:
             self._frame_bytes = (width * height * 3) // 2
         else:
             self._frame_bytes = width * height * (6 if high_bit_depth else 3)
-        self._proc: subprocess.Popen[bytes] | None = None
 
-    def __enter__(self) -> FrameDecoder:
-        self._proc = subprocess.Popen(
+    @property
+    def _role_label(self) -> str:
+        return "decoder"
+
+    def _spawn_process(self) -> subprocess.Popen[bytes]:
+        proc = subprocess.Popen(
             self._cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=self._frame_bytes * 2,
         )
         if self._on_process_started is not None:
-            self._on_process_started(self._proc)
-        return self
+            self._on_process_started(proc)
+        return proc
 
     def frames(self) -> Iterator[np.ndarray]:
         if self._proc is None or self._proc.stdout is None:
@@ -492,29 +498,6 @@ class FrameDecoder:
                 )
             else:
                 yield np.frombuffer(buf, dtype=np.uint8).reshape((self._height, self._width, 3))
-
-    def terminate(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if self._proc is None:
-            return
-        if exc_type is not None:
-            self.terminate()
-        else:
-            if self._proc.stdout is not None:
-                self._proc.stdout.close()
-            stderr_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
-            rc = self._proc.wait()
-            if rc != 0:
-                msg = stderr_bytes.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"FFmpeg decoder exited with code {rc}: {msg}")
 
 
 def iter_decoded_frames_with_nvdec_fallback(

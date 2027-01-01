@@ -140,18 +140,7 @@ public sealed class WorkerEventListener : BackgroundService
         PluginConfiguration config = _configProvider();
         List<WorkerNodeConfig> nodes = _poolRouter is not null
             ? _poolRouter.GetConfiguredNodes()
-            :
-            [
-                new WorkerNodeConfig
-                {
-                    Name = "Primary Worker",
-                    Url = string.IsNullOrWhiteSpace(config.WorkerUrl)
-                        ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
-                        : config.WorkerUrl.Trim().TrimEnd('/'),
-                    ApiKey = config.WorkerApiKey,
-                    Enabled = true
-                }
-            ];
+            : [WorkerNodeConfig.CreateLegacyPrimary(config)];
 
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var targets = new List<(string Key, string Name, string Url, string ApiKey)>();

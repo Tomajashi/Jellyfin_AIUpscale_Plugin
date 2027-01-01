@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -12,6 +11,7 @@ import numpy as np
 from aiupscale_worker.backends.base import OutputPixelFormat
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.pipeline.decoder import Hdr10Metadata, swscale_matrix_name
+from aiupscale_worker.pipeline.ffmpeg_base import FfmpegProcessBase
 
 BitDepthMode = Literal["auto", "8", "10"]
 _TEN_BIT_CODECS: frozenset[str] = frozenset({"hevc_nvenc", "libx265", "av1_nvenc", "libsvtav1"})
@@ -79,6 +79,33 @@ NVENC_TO_CPU_PRESET: dict[str, str] = {
 }
 
 
+def validate_encoder_preset(preset: str) -> str:
+    """Normalize and validate an FFmpeg/NVENC encoder preset name."""
+    normalized = preset.strip().lower()
+    if normalized not in ALLOWED_PRESETS:
+        raise ValueError(
+            f"Unsupported encoder preset '{preset}'. "
+            f"Allowed presets: {', '.join(sorted(ALLOWED_PRESETS))}."
+        )
+    return normalized
+
+
+def append_color_metadata_args(
+    cmd: list[str],
+    *,
+    color_space: str | None = None,
+    color_primaries: str | None = None,
+    color_transfer: str | None = None,
+) -> None:
+    """Append FFmpeg output color metadata flags when specified."""
+    if color_space:
+        cmd.extend(["-colorspace", color_space])
+    if color_primaries:
+        cmd.extend(["-color_primaries", color_primaries])
+    if color_transfer:
+        cmd.extend(["-color_trc", color_transfer])
+
+
 def resolve_encoder_codec(
     requested_codec: str,
     gpu: GpuCapabilities | None,
@@ -135,13 +162,7 @@ def build_encoder_command(
         gpu,
         allow_cpu_fallback=allow_cpu_fallback,
     )
-    normalized_preset = preset.strip().lower()
-    if normalized_preset not in ALLOWED_PRESETS:
-        raise ValueError(
-            f"Unsupported encoder preset '{preset}'. "
-            f"Allowed presets: {', '.join(sorted(ALLOWED_PRESETS))}."
-        )
-    preset = normalized_preset
+    preset = validate_encoder_preset(preset)
 
     want_10bit = bit_depth == "10" or (
         bit_depth == "auto" and (source_bit_depth >= 10 or hdr10 is not None)
@@ -187,12 +208,12 @@ def build_encoder_command(
     cmd.extend(["-c:v", resolved_codec, "-pix_fmt", out_pix_fmt])
     if use_10bit and resolved_codec in ("hevc_nvenc", "libx265"):
         cmd.extend(["-profile:v", "main10"])
-    if color_space:
-        cmd.extend(["-colorspace", color_space])
-    if color_primaries:
-        cmd.extend(["-color_primaries", color_primaries])
-    if color_transfer:
-        cmd.extend(["-color_trc", color_transfer])
+    append_color_metadata_args(
+        cmd,
+        color_space=color_space,
+        color_primaries=color_primaries,
+        color_transfer=color_transfer,
+    )
 
     if is_nvenc:
         if gpu is not None:
@@ -236,56 +257,30 @@ def build_encoder_command(
     return cmd
 
 
-class FrameEncoder:
-    """Context-managed FFmpeg subprocess consuming RGB24 frames via stdin."""
+class FrameEncoder(FfmpegProcessBase):
+    """Context-managed FFmpeg subprocess consuming RGB24/NV12 frames via stdin."""
 
     def __init__(self, command: list[str]) -> None:
-        self._cmd = command
-        self._proc: subprocess.Popen[bytes] | None = None
+        super().__init__(command)
         self._frames_written = 0
-
-    @property
-    def command(self) -> list[str]:
-        return list(self._cmd)
 
     @property
     def frames_written(self) -> int:
         return self._frames_written
 
-    def __enter__(self) -> FrameEncoder:
-        self._proc = subprocess.Popen(
+    @property
+    def _role_label(self) -> str:
+        return "encoder"
+
+    def _spawn_process(self) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
             self._cmd,
             stdin=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        return self
 
     def write_frame(self, frame_rgb: np.ndarray) -> None:
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("FrameEncoder must be opened via context manager.")
         self._proc.stdin.write(memoryview(np.ascontiguousarray(frame_rgb)))
         self._frames_written += 1
-
-    def terminate(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if self._proc is None:
-            return
-        if self._proc.stdin is not None:
-            with contextlib.suppress(OSError):
-                self._proc.stdin.close()
-        if exc_type is not None:
-            self.terminate()
-            return
-        stderr_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
-        rc = self._proc.wait()
-        if rc != 0:
-            msg = stderr_bytes.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"FFmpeg encoder exited with code {rc}: {msg}")

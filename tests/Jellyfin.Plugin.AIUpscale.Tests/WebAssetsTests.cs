@@ -51,6 +51,13 @@ public class WebAssetsTests
         Assert.Contains("getBrowserSupportedVideoCodecs", jsText);
         Assert.Contains("installPlaybackNetworkObserver", jsText);
         Assert.Contains("rebindOriginalVideo", jsText);
+        Assert.Contains("AIUpscale/Realtime/Workers", jsText);
+        Assert.Contains("aiu-rt-worker", jsText);
+        Assert.Contains("PreferredWorker", jsText);
+        Assert.Contains("aiupscale-player-stats-section", jsText);
+        Assert.Contains("syncPlaybackInfoStatsOverlay", jsText);
+        Assert.Contains("aiu-rt-fps-pill", jsText);
+        Assert.Contains("AI Upscale FPS:", jsText);
 
         (byte[] Content, string ContentType)? css = WebAssetProvider.ReadEmbeddedAsset("aiupscale.css");
         Assert.NotNull(css);
@@ -58,6 +65,11 @@ public class WebAssetsTests
         string cssText = Encoding.UTF8.GetString(css.Value.Content);
         Assert.Contains(".aiu-osd-btn", cssText);
         Assert.Contains(".aiu-rt-popover", cssText);
+        Assert.Contains(".aiu-rt-grid-2", cssText);
+        Assert.Contains("overflow-x: hidden;", cssText);
+        Assert.Contains("box-sizing: border-box;", cssText);
+        Assert.Contains("minmax(0, 1fr)", cssText);
+        Assert.Contains(".aiu-pstats-section", cssText);
         Assert.Contains(".aiu-rt-timeline", cssText);
         Assert.Contains(".aiu-modal", cssText);
         Assert.Contains(".aiu-queue-restore-btn", cssText);
@@ -126,6 +138,19 @@ public class WebAssetsTests
         Assert.Contains("id=\"CacheFilterWorker\"", html);
         Assert.Contains("id=\"ScanTargetWorker\"", html);
         Assert.Contains("id=\"ScanModelScale\"", html);
+        Assert.Contains("id=\"PreferredRealtimeWorkerUrl\"", html);
+        Assert.Contains("PreferredRealtimeWorkerUrl", js);
+        Assert.Contains("id=\"QueueSubTabActiveBtn\"", html);
+        Assert.Contains("id=\"QueueSubTabCompletedBtn\"", html);
+        Assert.Contains("id=\"QueueSubPanelActive\"", html);
+        Assert.Contains("id=\"QueueSubPanelCompleted\"", html);
+        Assert.Contains("id=\"CompletedJobsTableBody\"", html);
+        Assert.Contains("id=\"ClearCompletedJobsBtn\"", html);
+        Assert.Contains("id=\"CompletedSearchInput\"", html);
+        Assert.Contains("id=\"CompletedFilterWorker\"", html);
+        Assert.Contains("activateQueueSubTab(", js);
+        Assert.Contains("renderCompletedJobsTable(", js);
+        Assert.Contains("AIUpscale/Jobs/Completed", js);
         Assert.Contains("<th>FPS</th>", html);
         Assert.Contains("formatJobFpsBadge(", js);
 

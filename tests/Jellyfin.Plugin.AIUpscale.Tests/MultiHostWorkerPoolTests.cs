@@ -1090,6 +1090,91 @@ public class MultiHostWorkerPoolTests : IDisposable
         Assert.Equal("RequiresElevation", bulkReassignMethod!.GetCustomAttribute<AuthorizeAttribute>()?.Policy);
     }
 
+    [Fact]
+    public async Task WorkerPoolRouter_AndWorkerClient_HonorPreferredRealtimeWorkerAndFetchLiveFps()
+    {
+        var startedOnHosts = new List<string>();
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            string path = req.RequestUri.AbsolutePath;
+            if (path == "/health")
+            {
+                return JsonResponse("""{"status":"ok","version":"0.2.1","runtime_tier":"modern"}""");
+            }
+
+            if (path == "/sessions" && req.Method == HttpMethod.Post)
+            {
+                startedOnHosts.Add(host);
+                return JsonResponse(
+                    """{"session_id":"rt-live-1","model_id":"2x_liveaction_span","backend":"tensorrt","precision":"fp16","state":"streaming","start_seconds":0.0,"source_width":1280,"source_height":720,"output_width":1920,"output_height":1080,"fps":23.98,"frames_processed":30,"frames_reused":2,"avg_fps":42.5,"live_fps":47.3}""",
+                    HttpStatusCode.Created);
+            }
+
+            if (path == "/sessions/rt-live-1" && req.Method == HttpMethod.Get)
+            {
+                return JsonResponse(
+                    """{"session_id":"rt-live-1","model_id":"2x_liveaction_span","backend":"tensorrt","precision":"fp16","state":"streaming","start_seconds":0.0,"source_width":1280,"source_height":720,"output_width":1920,"output_height":1080,"fps":23.98,"frames_processed":120,"frames_reused":8,"avg_fps":44.1,"live_fps":51.4}""");
+            }
+
+            if (path == "/sessions/rt-live-1/heartbeat" && req.Method == HttpMethod.Post)
+            {
+                return JsonResponse(
+                    """{"session_id":"rt-live-1","alive":true,"paused":false,"state":"streaming","backend":"tensorrt","fps":23.98,"avg_fps":45.0,"live_fps":52.8,"frames_processed":180,"frames_reused":12}""");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var workerA = new WorkerNodeConfig { Name = "Worker A", Url = "http://worker-a:7865", Priority = 0, AllowRealtime = true, AllowBatch = true };
+        var workerB = new WorkerNodeConfig { Name = "Worker B", Url = "http://worker-b:7865", Priority = 1, AllowRealtime = true, AllowBatch = false };
+        var workerC = new WorkerNodeConfig { Name = "Batch Box", Url = "http://worker-c:7865", Priority = 2, AllowRealtime = false, AllowBatch = true };
+
+        var config = new PluginConfiguration
+        {
+            PreferredRealtimeWorkerUrl = workerB.Url,
+            Workers = [workerA, workerB, workerC]
+        };
+
+        var factory = new HandlerClientFactory(handler);
+        var router = new WorkerPoolRouter(factory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var client = new WorkerClient(factory, () => config, NullLogger<WorkerClient>.Instance, router);
+
+        // PreferredRealtimeWorkerUrl puts Worker B first while excluding Batch-Only Worker C
+        List<WorkerNodeConfig> candidates = await router.SelectRealtimeWorkerCandidatesAsync();
+        Assert.Equal(2, candidates.Count);
+        Assert.Equal("Worker B", candidates[0].Name);
+        Assert.Equal("Worker A", candidates[1].Name);
+
+        // Explicit opaque worker ID routes directly to Worker A
+        WorkerRealtimeSessionInfo started = await client.StartRealtimeSessionAsync(
+            new WorkerStartSessionRequest { SourcePath = "/media/test.mkv", ModelId = "2x_liveaction_span", TargetHeight = 1080 },
+            preferredWorker: workerA.GetWorkerId());
+        Assert.Equal("Worker A", started.WorkerName);
+        Assert.Equal("http://worker-a:7865", started.WorkerUrl);
+        Assert.Equal(47.3, started.LiveFps);
+        Assert.Equal(["worker-a"], startedOnHosts);
+
+        // Selecting a Batch-Only worker explicitly for real-time must fail cleanly
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.StartRealtimeSessionAsync(
+                new WorkerStartSessionRequest { SourcePath = "/media/test.mkv", ModelId = "2x_liveaction_span", TargetHeight = 1080 },
+                preferredWorker: workerC.GetWorkerId()));
+
+        // Sticky GET /sessions/{id} and POST /sessions/{id}/heartbeat return live FPS telemetry
+        WorkerRealtimeSessionInfo? polled = await client.GetRealtimeSessionInfoAsync("rt-live-1");
+        Assert.NotNull(polled);
+        Assert.Equal(51.4, polled!.LiveFps);
+        Assert.Equal(120, polled.FramesProcessed);
+
+        (bool alive, WorkerRealtimeSessionInfo? hbInfo) = await client.HeartbeatRealtimeSessionWithInfoAsync("rt-live-1", isPaused: false);
+        Assert.True(alive);
+        Assert.NotNull(hbInfo);
+        Assert.Equal(52.8, hbInfo!.LiveFps);
+        Assert.Equal(45.0, hbInfo.AvgFps);
+        Assert.Equal(180, hbInfo.FramesProcessed);
+    }
+
     private static HttpResponseMessage JsonResponse(string json, HttpStatusCode status = HttpStatusCode.OK)
         => new(status)
         {

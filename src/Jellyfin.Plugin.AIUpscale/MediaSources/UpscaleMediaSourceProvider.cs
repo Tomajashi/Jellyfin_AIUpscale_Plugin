@@ -1,4 +1,3 @@
-using System.Security.Claims;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
 using Jellyfin.Plugin.AIUpscale.Sessions;
@@ -106,9 +105,7 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
             ? pendingOptions.Codec!
             : config.RealtimeCodec;
 
-        string videoCodec = effectiveCodec.Contains("av1", StringComparison.OrdinalIgnoreCase)
-            ? "av1"
-            : (effectiveCodec.Contains("hevc", StringComparison.OrdinalIgnoreCase) ? "hevc" : "h264");
+        string videoCodec = RealtimeSessionManager.ResolveVideoCodecShortName(effectiveCodec);
 
         var streams = new List<MediaStream>
         {
@@ -200,7 +197,7 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         }
 
         PluginConfiguration config = _configProvider();
-        Guid authenticatedUserId = ResolveAuthenticatedUserId(_httpContextAccessor?.HttpContext?.User);
+        Guid authenticatedUserId = ClaimsIdentityHelper.ResolveAuthenticatedUserId(_httpContextAccessor?.HttpContext?.User);
         PendingRealtimePlaybackOptions? pending = _sessionManager.ConsumePendingPlaybackOptions(itemId);
         if (pending is not null &&
             authenticatedUserId != Guid.Empty &&
@@ -226,14 +223,7 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
             .ConfigureAwait(false);
 
         IReadOnlyList<MediaStream> origStreams = item.GetMediaStreams();
-        MediaStream? origVideo = origStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
-        var metrics = new SourceVideoMetrics
-        {
-            Width = origVideo?.Width ?? item.Width,
-            Height = origVideo?.Height ?? item.Height,
-            Fps = origVideo?.RealFrameRate ?? origVideo?.AverageFrameRate ?? 24.0,
-            BitrateBps = origVideo?.BitRate ?? item.TotalBitrate ?? 0
-        };
+        SourceVideoMetrics metrics = SourceVideoMetrics.FromBaseItem(item, origStreams);
 
         RealtimeSessionRecord record = await _sessionManager.StartSessionAsync(
             item.Id,
@@ -250,6 +240,7 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
                 ModelId = pending?.ModelId,
                 Codec = pending?.Codec,
                 Precision = pending?.Precision,
+                PreferredWorker = pending?.PreferredWorker,
                 RunTimeTicks = item.RunTimeTicks ?? 0,
                 Mode = RealtimeSessionMode.LiveStream
             },
@@ -287,17 +278,5 @@ public sealed class UpscaleMediaSourceProvider : IMediaSourceProvider
         }
 
         return null;
-    }
-
-    private static Guid ResolveAuthenticatedUserId(ClaimsPrincipal? principal)
-    {
-        if (principal?.Identity?.IsAuthenticated != true)
-        {
-            return Guid.Empty;
-        }
-
-        string? claimId = principal.FindFirstValue("Jellyfin-UserId")
-            ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
-        return Guid.TryParse(claimId, out Guid userId) ? userId : Guid.Empty;
     }
 }

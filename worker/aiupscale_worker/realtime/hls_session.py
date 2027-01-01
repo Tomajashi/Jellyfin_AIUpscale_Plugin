@@ -13,6 +13,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -40,10 +41,11 @@ from aiupscale_worker.pipeline.decoder import (
     swscale_matrix_name,
 )
 from aiupscale_worker.pipeline.encoder import (
-    ALLOWED_PRESETS,
     AllowedCodec,
     AllowedPreset,
+    append_color_metadata_args,
     resolve_encoder_codec,
+    validate_encoder_preset,
 )
 from aiupscale_worker.pipeline.resize import compute_target_dimensions, resize_frame
 from aiupscale_worker.realtime.frame_dedup import FrameDeduplicator, FrameDedupMode
@@ -95,6 +97,7 @@ class RealtimeSessionInfo(BaseModel):
     frames_processed: int
     frames_reused: int = 0
     avg_fps: float
+    live_fps: float = 0.0
     output_pix_fmt: str = "rgb24"
     effective_batch_size: int = 1
     playlist_file: str = "index.m3u8"
@@ -187,13 +190,7 @@ def build_hls_encoder_command(
         gpu,
         allow_cpu_fallback=allow_cpu_fallback,
     )
-    normalized_preset = preset.strip().lower()
-    if normalized_preset not in ALLOWED_PRESETS:
-        raise ValueError(
-            f"Unsupported encoder preset '{preset}'. "
-            f"Allowed presets: {', '.join(sorted(ALLOWED_PRESETS))}."
-        )
-    preset = normalized_preset
+    preset = validate_encoder_preset(preset)
 
     has_audio = audio_policy != "none" and len(source_audio_codecs) > 0
     burn_subs = burn_subtitle_index is not None and burn_subtitle_index >= 0
@@ -236,13 +233,12 @@ def build_hls_encoder_command(
         cmd.extend(["-i", source_path])
 
     matrix = swscale_matrix_name(color_space)
-    sub_pts_reset = ""
     if use_cuda_overlay:
         # Keep video frames on GPU (hwupload_cuda -> scale_cuda -> overlay_cuda -> NVENC)
         # to eliminate CPU swscale + CPU overlay bottlenecks on PGS/VobSub subtitle burn-in.
         filter_expr = (
             "[0:v:0]hwupload_cuda,scale_cuda=format=yuv420p[base];"
-            f"[1:s:{burn_subtitle_index}]{sub_pts_reset}scale={width}:{height}:flags=fast_bilinear,"
+            f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=fast_bilinear,"
             "format=yuva420p,hwupload_cuda[sub];"
             "[base][sub]overlay_cuda=shortest=1:eof_action=pass[vout]"
         )
@@ -255,7 +251,7 @@ def build_hls_encoder_command(
             else ""
         )
         filter_expr = (
-            f"[1:s:{burn_subtitle_index}]{sub_pts_reset}scale={width}:{height}:flags=lanczos[sub];"
+            f"[1:s:{burn_subtitle_index}]scale={width}:{height}:flags=lanczos[sub];"
             f"[0:v:0][sub]overlay=shortest=1:eof_action=pass{post_matrix}[vout]"
         )
         cmd.extend(["-filter_complex", filter_expr, "-map", "[vout]"])
@@ -285,12 +281,12 @@ def build_hls_encoder_command(
     else:
         enc_pix_fmt = "nv12" if (input_pix_fmt == "nv12" and is_nvenc) else "yuv420p"
         cmd.extend(["-c:v", resolved_codec, "-pix_fmt", enc_pix_fmt])
-    if color_space:
-        cmd.extend(["-colorspace", color_space])
-    if color_primaries:
-        cmd.extend(["-color_primaries", color_primaries])
-    if color_transfer:
-        cmd.extend(["-color_trc", color_transfer])
+    append_color_metadata_args(
+        cmd,
+        color_space=color_space,
+        color_primaries=color_primaries,
+        color_transfer=color_transfer,
+    )
     fps_val = max(1.0, _parse_fps_rational(fps_rational))
     gop_frames = (
         gop_frames_override
@@ -516,6 +512,7 @@ class HlsSession:
         self._frames_processed = 0
         self._frames_reused = 0
         self._avg_fps = 0.0
+        self._live_fps = 0.0
         self._last_access = time.monotonic()
         self._last_requested_segment_index = -1
         self._pruned_up_to = -1
@@ -693,6 +690,7 @@ class HlsSession:
                 frames_processed=self._frames_processed,
                 frames_reused=self._frames_reused,
                 avg_fps=self._avg_fps,
+                live_fps=self._live_fps,
                 output_pix_fmt=self._pipe_pix_fmt,
                 effective_batch_size=self._effective_batch_size,
                 duration_seconds=self._duration_seconds,
@@ -997,6 +995,7 @@ class HlsSession:
             self._frames_processed = 0
             self._frames_reused = 0
             self._avg_fps = 0.0
+            self._live_fps = 0.0
             self._start_segment_index = start_seg_idx
             self._latest_encoded_segment = start_seg_idx - 1
             if not self._vod_timeline:
@@ -1215,6 +1214,8 @@ class HlsSession:
 
         enc_thread: threading.Thread | None = None
         started = time.perf_counter()
+        throttled_seconds = 0.0
+        fps_window: deque[tuple[float, int]] = deque(maxlen=25)
         last_upscaled: np.ndarray | None = None
         try:
             with self._lock:
@@ -1237,12 +1238,15 @@ class HlsSession:
 
             eof = False
             while not stop_flag.is_set() and not encode_abort.is_set() and not eof:
-                while (
-                    not stop_flag.is_set()
-                    and not encode_abort.is_set()
-                    and self._should_throttle_lookahead()
-                ):
-                    time.sleep(0.2)
+                if self._should_throttle_lookahead():
+                    throttle_t0 = time.perf_counter()
+                    while (
+                        not stop_flag.is_set()
+                        and not encode_abort.is_set()
+                        and self._should_throttle_lookahead()
+                    ):
+                        time.sleep(0.2)
+                    throttled_seconds += time.perf_counter() - throttle_t0
                 if stop_flag.is_set() or encode_abort.is_set():
                     break
                 with self._lock:
@@ -1358,8 +1362,22 @@ class HlsSession:
                     with self._lock:
                         self._frames_processed += 1
                         self._frames_reused = dedup.reused_frames
-                        elapsed = max(time.perf_counter() - started, 1e-6)
-                        self._avg_fps = round(self._frames_processed / elapsed, 2)
+                        active_elapsed = max(
+                            (time.perf_counter() - started) - throttled_seconds,
+                            1e-6,
+                        )
+                        self._avg_fps = round(self._frames_processed / active_elapsed, 2)
+                        fps_window.append((active_elapsed, self._frames_processed))
+                        if len(fps_window) >= 2:
+                            win_dt = fps_window[-1][0] - fps_window[0][0]
+                            win_df = fps_window[-1][1] - fps_window[0][1]
+                            self._live_fps = (
+                                round(win_df / win_dt, 2)
+                                if (win_dt > 1e-4 and win_df > 0)
+                                else self._avg_fps
+                            )
+                        else:
+                            self._live_fps = self._avg_fps
                         if self._state == "starting":
                             self._state = "streaming"
                             self._stage = "streaming"

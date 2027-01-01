@@ -1228,3 +1228,112 @@ def test_hls_encoder_command_supports_video_only_overlay_mode(tmp_path: Path) ->
     assert "-filter_complex" in cmd_pgs
     assert "-c:a" not in cmd_pgs
     assert "-shortest" not in cmd_pgs
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for live FPS and heartbeat telemetry test",
+)
+def test_realtime_session_reports_live_fps_and_heartbeat_telemetry(tmp_path: Path) -> None:
+    src = tmp_path / "fps_sample.mkv"
+    _generate_hls_sample(src, duration=3, fps=24)
+
+    settings = WorkerSettings(
+        api_key="realtime-fps-telemetry-key-1234",
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        allowed_media_roots=[tmp_path],
+        runtime_tier="cpu-dev",
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"X-API-Key": "realtime-fps-telemetry-key-1234"}
+
+    try:
+        create_resp = client.post(
+            "/sessions",
+            headers=headers,
+            json={
+                "source_path": str(src),
+                "model_id": "lanczos_2x",
+                "backend": "lanczos",
+                "target_height": 360,
+                "codec": "libx264",
+                "segment_seconds": 1.0,
+                "lookahead_segments": 1,
+            },
+        )
+        assert create_resp.status_code == 201
+        sid = create_resp.json()["session_id"]
+
+        info_resp = client.get(f"/sessions/{sid}", headers=headers)
+        assert info_resp.status_code == 200
+        info = info_resp.json()
+        assert info["frames_processed"] > 0
+        assert info["avg_fps"] > 0
+        assert info["live_fps"] > 0
+
+        hb_resp = client.post(
+            f"/sessions/{sid}/heartbeat",
+            headers=headers,
+            json={"paused": False},
+        )
+        assert hb_resp.status_code == 200
+        hb = hb_resp.json()
+        assert hb["alive"] is True
+        assert hb["live_fps"] > 0
+        assert hb["avg_fps"] > 0
+        assert hb["frames_processed"] > 0
+        assert hb["backend"] == "lanczos"
+    finally:
+        app.state.session_manager.shutdown()
+
+
+def test_abstract_base_classes_enforce_shared_contracts() -> None:
+    import abc
+
+    from aiupscale_worker.backends.base import CudaTorchUpscaleBackend, UpscaleBackend
+    from aiupscale_worker.backends.pytorch_backend import PyTorchBackend
+    from aiupscale_worker.backends.tensorrt_backend import TensorRTBackend
+    from aiupscale_worker.gpu.capabilities import GpuCapabilities
+    from aiupscale_worker.gpu.scheduler import select_gpu_by_index
+    from aiupscale_worker.pipeline.decoder import FrameDecoder
+    from aiupscale_worker.pipeline.encoder import FrameEncoder, validate_encoder_preset
+    from aiupscale_worker.pipeline.ffmpeg_base import FfmpegProcessBase
+
+    assert issubclass(CudaTorchUpscaleBackend, UpscaleBackend)
+    assert issubclass(PyTorchBackend, CudaTorchUpscaleBackend)
+    assert issubclass(TensorRTBackend, CudaTorchUpscaleBackend)
+    assert issubclass(FfmpegProcessBase, abc.ABC)
+    assert issubclass(FrameDecoder, FfmpegProcessBase)
+    assert issubclass(FrameEncoder, FfmpegProcessBase)
+
+    with pytest.raises(TypeError):
+        CudaTorchUpscaleBackend()  # type: ignore[abstract]
+    with pytest.raises(TypeError):
+        FfmpegProcessBase(["ffmpeg"])  # type: ignore[abstract]
+
+    assert validate_encoder_preset(" P4 ") == "p4"
+    with pytest.raises(ValueError, match="Unsupported encoder preset"):
+        validate_encoder_preset("bogus")
+
+    g0 = GpuCapabilities(
+        index=0,
+        name="GPU 0",
+        uuid="u0",
+        compute_major=8,
+        compute_minor=6,
+        architecture="Ampere",
+        required_runtime_tier="modern",
+        tier_compatible=True,
+        total_vram_mb=12288,
+        free_vram_mb=10000,
+        recommended_precision="fp16",
+        supports_fp16_fast=True,
+        supports_bf16=True,
+        supports_hevc_bframes=True,
+    )
+    g1 = g0.model_copy(update={"index": 1, "name": "GPU 1", "uuid": "u1"})
+    assert select_gpu_by_index([g0, g1], 1) == g1
+    assert select_gpu_by_index([g0, g1], 9) == g0
+    assert select_gpu_by_index([], 0) is None

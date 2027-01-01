@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import logging
-import math
-import threading
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from aiupscale_worker.backends.base import (
+    CudaTorchUpscaleBackend,
     OutputPixelFormat,
     TileConfig,
-    UpscaleBackend,
     nv12_to_rgb_np,
     rgb_to_nv12_np,
     run_tiled_inference,
@@ -184,7 +182,7 @@ def _resize_tensor_nchw_on_device(
         )
 
 
-class PyTorchBackend(UpscaleBackend):
+class PyTorchBackend(CudaTorchUpscaleBackend):
     """Runs Spandrel-loaded PyTorch super-resolution architectures on CUDA or CPU."""
 
     def __init__(
@@ -194,16 +192,13 @@ class PyTorchBackend(UpscaleBackend):
         precision: str = "fp16",
         tile_config: TileConfig | None = None,
     ) -> None:
+        super().__init__(tile_config=tile_config, scale=2)
         self._device_index = device_index
         self._requested_precision = precision
         self._active_precision = precision
-        self._tile_config = tile_config or TileConfig()
-        self._scale = 2
         self._model: Any = None
         self._device: Any = None
         self._dtype: Any = None
-        self._fallback_warning: str | None = None
-        self._infer_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -214,27 +209,10 @@ class PyTorchBackend(UpscaleBackend):
         return self._active_precision
 
     @property
-    def scale(self) -> int:
-        return self._scale
-
-    @property
     def device_label(self) -> str:
         if self._device is None:
             return "cpu"
         return str(self._device)
-
-    @property
-    def fallback_warning(self) -> str | None:
-        return self._fallback_warning
-
-    def set_fallback_warning(self, reason: str | None) -> None:
-        if not reason:
-            return
-        if self._fallback_warning:
-            if reason not in self._fallback_warning:
-                self._fallback_warning = f"{self._fallback_warning}; {reason}"
-        else:
-            self._fallback_warning = reason
 
     @property
     def supports_nv12_output(self) -> bool:
@@ -429,82 +407,22 @@ class PyTorchBackend(UpscaleBackend):
                         .contiguous()
                     )
 
-                tile_size = tile_cfg.tile_size
-                overlap = min(max(tile_cfg.overlap, 0), tile_size // 4)
-                tiles_y = math.ceil(height / tile_size)
-                tiles_x = math.ceil(width / tile_size)
-
-                raw_tiles: list[tuple[Any, int, int, int, int, int, int, int, int]] = []
-                max_th = 0
-                max_tw = 0
-                for ty in range(tiles_y):
-                    for tx in range(tiles_x):
-                        ofs_y = ty * tile_size
-                        ofs_x = tx * tile_size
-                        end_y = min(ofs_y + tile_size, height)
-                        end_x = min(ofs_x + tile_size, width)
-
-                        in_sy = max(ofs_y - overlap, 0)
-                        in_sx = max(ofs_x - overlap, 0)
-                        in_ey = min(end_y + overlap, height)
-                        in_ex = min(end_x + overlap, width)
-
-                        tile_t = full_in[:, :, in_sy:in_ey, in_sx:in_ex]
-                        th = in_ey - in_sy
-                        tw = in_ex - in_sx
-                        max_th = max(max_th, th)
-                        max_tw = max(max_tw, tw)
-                        raw_tiles.append(
-                            (tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw)
-                        )
-
-                # Pad all tiles to a single uniform (H, W) aligned to 8 so cuDNN benchmark
-                # reuses the fastest kernels across every tile and runs tiles in micro-batches.
-                uniform_h = ((max_th + 7) // 8) * 8
-                uniform_w = ((max_tw + 7) // 8) * 8
-                padded_items: list[tuple[Any, int, int, int, int, int, int]] = []
-                for tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw in raw_tiles:
-                    pad_h = uniform_h - th
-                    pad_w = uniform_w - tw
-                    if pad_h > 0 or pad_w > 0:
-                        tile_t = functional.pad(
-                            tile_t, (0, pad_w, 0, pad_h), mode="replicate"
-                        )
-                    padded_items.append((tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx))
-
-                canvas: Any = None
                 tile_batch = 2 if self._scale <= 2 else 1
                 with torch.inference_mode():
-                    for idx in range(0, len(padded_items), tile_batch):
-                        chunk = padded_items[idx : idx + tile_batch]
-                        batch_t = (
-                            chunk[0][0].contiguous()
-                            if len(chunk) == 1
-                            else torch.cat([c[0] for c in chunk], dim=0).contiguous()
-                        )
-                        out_chunk = self._model(batch_t)
-                        actual_scale = max(1, int(out_chunk.shape[2]) // uniform_h)
-                        if actual_scale != self._scale:
-                            self._scale = actual_scale
-                        s = self._scale
-                        if canvas is None:
-                            canvas = torch.empty(
-                                (1, 3, height * s, width * s),
-                                device=self._device,
-                                dtype=out_chunk.dtype,
-                            )
-                        for b_i, (_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx) in enumerate(
-                            chunk
-                        ):
-                            cy0 = (ofs_y - in_sy) * s
-                            cx0 = (ofs_x - in_sx) * s
-                            cy1 = cy0 + (end_y - ofs_y) * s
-                            cx1 = cx0 + (end_x - ofs_x) * s
-                            canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = (
-                                out_chunk[b_i, :, cy0:cy1, cx0:cx1]
-                            )
-
-                    assert canvas is not None
+                    canvas = self._stitch_tiled_nchw_on_device(
+                        full_in,
+                        height=height,
+                        width=width,
+                        tile_cfg=tile_cfg,
+                        min_h=0,
+                        min_w=0,
+                        max_h=0,
+                        max_w=0,
+                        max_batch=tile_batch,
+                        infer_chunk_fn=self._model,
+                        torch_mod=torch,
+                        device=self._device,
+                    )
                     out = _resize_tensor_nchw_on_device(canvas, target_size, torch)
                     if output_format == "nv12":
                         nv12_out = _rgb_nchw_to_nv12_on_device(out, color_space, torch)
@@ -548,11 +466,7 @@ class PyTorchBackend(UpscaleBackend):
     ) -> np.ndarray:
         import torch  # type: ignore[import-untyped]
 
-        if input_format == "nv12":
-            in_h = (frame_rgb.shape[0] * 2) // 3
-            in_w = frame_rgb.shape[1]
-        else:
-            in_h, in_w = frame_rgb.shape[:2]
+        in_h, in_w = self._frame_dimensions(frame_rgb, input_format)
         needs_tiling = (
             self._tile_config.tile_size > 0
             and (in_h > self._tile_config.tile_size or in_w > self._tile_config.tile_size)
@@ -619,13 +533,12 @@ class PyTorchBackend(UpscaleBackend):
                 fallback_tile,
             )
 
-        if target_size is not None and (
-            out.shape[1] != target_size[0] or out.shape[0] != target_size[1]
-        ):
-            out = resize_frame(out, target_size[0], target_size[1])
-        if output_format == "nv12":
-            return rgb_to_nv12_np(out, color_space=color_space)
-        return out
+        return self._finalize_cpu_frame(
+            out,
+            target_size=target_size,
+            output_format=output_format,
+            color_space=color_space,
+        )
 
     def upscale_batch(
         self,
@@ -730,22 +643,9 @@ class PyTorchBackend(UpscaleBackend):
             return [rgb_to_nv12_np(r, color_space=color_space) for r in results]
         return results
 
-    def unload(self) -> None:
-        acquired = self._infer_lock.acquire(timeout=5.0)
-        if not acquired:
-            logger.warning(
-                "Timed out waiting for PyTorch inference lock during unload; "
-                "inference thread may be stuck in CUDA."
-            )
-            return
-        try:
-            self._model = None
-            try:
-                import torch  # type: ignore[import-untyped]
+    @property
+    def _unload_label(self) -> str:
+        return "PyTorch"
 
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except ImportError:
-                pass
-        finally:
-            self._infer_lock.release()
+    def _release_device_resources(self) -> None:
+        self._model = None

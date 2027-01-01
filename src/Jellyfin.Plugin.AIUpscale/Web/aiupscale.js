@@ -74,11 +74,23 @@
     wasInPlayback: false,
     queuePollTimer: null,
     playbackPollTimer: null,
+    statsPollTimer: null,
+    lastPlayerStatsFingerprint: '',
+    realtimeTelemetry: {
+      serviceFps: 0,
+      avgFps: 0,
+      sourceFps: 0,
+      framesProcessed: 0,
+      backend: '',
+      workerName: '',
+      workerId: '',
+    },
     lastOptions: {
       res: 'auto',
       modelId: 'auto',
       codec: '',
       precision: 'auto',
+      preferredWorker: '',
       deinterlace: 'auto',
       dedupMode: 'auto',
     },
@@ -670,7 +682,6 @@
       this.abortController = new AbortController();
       this.opChain = Promise.resolve();
 
-      this._boundOnSeeking = this._onSeeking.bind(this);
       this._boundOnTimeUpdate = this._onTimeUpdate.bind(this);
       this._boundOrigPlay = this._onOrigPlay.bind(this);
       this._boundOrigPause = this._onOrigPause.bind(this);
@@ -1366,10 +1377,6 @@
       this._startSyncLoop();
     }
 
-    async attach(videoEl) {
-      return this.attachOverlay(videoEl);
-    }
-
     _onOrigPlay() {
       if (this.destroyed || !this.overlayVideo) return;
       this.isOrigBuffering = false;
@@ -1735,15 +1742,6 @@
       }
     }
 
-    _onSeeking() {
-      if (this.isOverlay || this.destroyed || this.isInternalSeek || !this.videoEl) return;
-      const targetSec = Math.max(0, this.videoEl.currentTime || 0);
-      if (this._isTimeBuffered(targetSec)) {
-        return;
-      }
-      this._scheduleWorkerSeek(targetSec);
-    }
-
     async seekTo(targetSeconds) {
       if (this.destroyed || !this.videoEl || !this.mediaSource || !this.sourceBuffer) return;
       const clampedTarget = Math.max(
@@ -1917,7 +1915,6 @@
       } catch (_) {}
       this._unbindOriginalVideoEvents(this.origVideo);
       if (this.videoEl) {
-        this.videoEl.removeEventListener('seeking', this._boundOnSeeking);
         this.videoEl.removeEventListener('timeupdate', this._boundOnTimeUpdate);
       }
       if (this.mediaSource && this.mediaSource.readyState === 'open') {
@@ -2198,6 +2195,186 @@
     return (playback && (playback.AbsolutePositionTicks || playback.PositionTicks)) || getOsdPositionTicks() || 0;
   }
 
+  function updateRealtimeTelemetry(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    const t = state.realtimeTelemetry;
+    const svc = Number(patch.serviceFps ?? patch.ServiceFps ?? 0);
+    const avg = Number(patch.avgFps ?? patch.AvgFps ?? 0);
+    const src = Number(patch.sourceFps ?? patch.SourceFps ?? 0);
+    const frames = Number(patch.framesProcessed ?? patch.FramesProcessed ?? 0);
+    const be = patch.backend || patch.ActiveBackend || '';
+    const wName = patch.workerName || patch.WorkerName || '';
+    const wId = patch.workerId || patch.WorkerId || '';
+
+    if (Number.isFinite(svc) && svc > 0) t.serviceFps = svc;
+    if (Number.isFinite(avg) && avg > 0) t.avgFps = avg;
+    if (Number.isFinite(src) && src > 0) t.sourceFps = src;
+    if (Number.isFinite(frames) && frames > 0) t.framesProcessed = frames;
+    if (be) t.backend = String(be);
+    if (wName) t.workerName = String(wName);
+    if (wId) t.workerId = String(wId);
+
+    updatePopoverLiveFps();
+    syncPlaybackInfoStatsOverlay();
+  }
+
+  function resetRealtimeTelemetry() {
+    state.realtimeTelemetry = {
+      serviceFps: 0,
+      avgFps: 0,
+      sourceFps: 0,
+      framesProcessed: 0,
+      backend: '',
+      workerName: '',
+      workerId: '',
+    };
+    state.lastPlayerStatsFingerprint = '';
+    removePlaybackInfoStatsOverlay();
+  }
+
+  function getRealtimeTelemetrySnapshot() {
+    const pb = state.playbackState || {};
+    const rt = pb.ActiveRealtimeSession || {};
+    const ip = state.inPlaceSession || {};
+    const t = state.realtimeTelemetry || {};
+
+    const serviceFps = Number(t.serviceFps || pb.ServiceFps || rt.ServiceFps || 0);
+    const avgFps = Number(t.avgFps || pb.AvgFps || rt.AvgFps || 0);
+    const sourceFps = Number(t.sourceFps || pb.SourceFps || rt.SourceFps || 0);
+    const effectiveFps = serviceFps > 0 ? serviceFps : avgFps;
+    return {
+      serviceFps: effectiveFps,
+      avgFps,
+      sourceFps,
+      framesProcessed: Number(t.framesProcessed || pb.FramesProcessed || rt.FramesProcessed || 0),
+      modelId: ip.modelId || rt.ModelId || '',
+      outputWidth: ip.outputWidth || rt.OutputWidth || 0,
+      outputHeight: ip.outputHeight || rt.OutputHeight || 0,
+      codec: ip.codec || rt.Codec || '',
+      backend: t.backend || pb.ActiveBackend || rt.ActiveBackend || '',
+      workerName: t.workerName || ip.workerName || pb.WorkerName || rt.WorkerName || '',
+      workerId: t.workerId || ip.workerId || pb.WorkerId || rt.WorkerId || '',
+    };
+  }
+
+  function formatRealtimeFpsText(snap) {
+    if (!snap || !(snap.serviceFps > 0)) {
+      return { text: 'Warming up…', tone: '' };
+    }
+    const fpsStr = `${snap.serviceFps.toFixed(1)} fps`;
+    let suffix = '';
+    let tone = 'is-fast';
+    if (snap.sourceFps > 0) {
+      const ratio = snap.serviceFps / snap.sourceFps;
+      suffix = ` (${ratio.toFixed(2)}×)`;
+      if (snap.serviceFps < snap.sourceFps * 0.95) {
+        tone = 'is-slow';
+      }
+    }
+    return { text: `${fpsStr}${suffix}`, tone };
+  }
+
+  function findVisiblePlayerStatsContainer() {
+    const panels = document.querySelectorAll('.playerStats');
+    for (const panel of panels) {
+      if (!isElementVisible(panel)) continue;
+      return panel.querySelector('.playerStats-stats') || panel;
+    }
+    return null;
+  }
+
+  function removePlaybackInfoStatsOverlay() {
+    const existing = document.querySelector('#aiupscale-player-stats-section');
+    if (existing) existing.remove();
+    state.lastPlayerStatsFingerprint = '';
+  }
+
+  function syncPlaybackInfoStatsOverlay() {
+    const active = isRealtimeActiveNow();
+    const container = active ? findVisiblePlayerStatsContainer() : null;
+    if (!active || !container) {
+      removePlaybackInfoStatsOverlay();
+      return;
+    }
+
+    const snap = getRealtimeTelemetrySnapshot();
+    const fpsInfo = formatRealtimeFpsText(snap);
+    const outLabel = snap.outputWidth > 0 && snap.outputHeight > 0
+      ? `${snap.outputWidth}×${snap.outputHeight}`
+      : '';
+    const modelLine = [snap.modelId, outLabel ? `→ ${outLabel}` : ''].filter(Boolean).join(' ');
+    const workerBits = [
+      snap.workerName,
+      snap.backend ? snap.backend.toUpperCase() : '',
+      snap.codec,
+    ].filter(Boolean);
+    const workerLine = workerBits.join(' · ');
+
+    const fingerprint = `${fpsInfo.text}|${fpsInfo.tone}|${modelLine}|${workerLine}`;
+    let section = container.querySelector('#aiupscale-player-stats-section');
+    if (section && state.lastPlayerStatsFingerprint === fingerprint) {
+      return;
+    }
+
+    if (!section) {
+      section = document.createElement('div');
+      section.id = 'aiupscale-player-stats-section';
+      section.className = 'aiu-pstats-section';
+      container.appendChild(section);
+    }
+
+    const rows = [
+      `<div class="playerStats-stat"><div class="playerStats-stat-label">AI Upscale FPS:</div><div class="playerStats-stat-value aiu-pstats-fps-val ${fpsInfo.tone}">${escapeHtml(fpsInfo.text)}</div></div>`,
+    ];
+    if (modelLine) {
+      rows.push(`<div class="playerStats-stat"><div class="playerStats-stat-label">AI Model:</div><div class="playerStats-stat-value">${escapeHtml(modelLine)}</div></div>`);
+    }
+    if (workerLine) {
+      rows.push(`<div class="playerStats-stat"><div class="playerStats-stat-label">AI Service:</div><div class="playerStats-stat-value">${escapeHtml(workerLine)}</div></div>`);
+    }
+
+    section.innerHTML = `<div class="aiu-pstats-heading">AI Real-Time Upscale</div>${rows.join('')}`;
+    state.lastPlayerStatsFingerprint = fingerprint;
+  }
+
+  function updatePopoverLiveFps() {
+    const pop = document.querySelector('#aiupscale-rt-popover');
+    if (!pop) return;
+    const fpsPill = pop.querySelector('#aiu-rt-fps-pill');
+    if (!fpsPill) return;
+    if (!isRealtimeActiveNow()) {
+      fpsPill.style.display = 'none';
+      return;
+    }
+    const snap = getRealtimeTelemetrySnapshot();
+    const fpsInfo = formatRealtimeFpsText(snap);
+    fpsPill.textContent = snap.serviceFps > 0 ? `${snap.serviceFps.toFixed(1)} FPS` : 'FPS …';
+    fpsPill.classList.remove('is-fast', 'is-slow');
+    if (fpsInfo.tone) fpsPill.classList.add(fpsInfo.tone);
+    fpsPill.style.display = 'inline-flex';
+  }
+
+  function ensureFastStatsPolling() {
+    const shouldFastPoll =
+      !document.hidden &&
+      isRealtimeActiveNow() &&
+      (state.popoverOpen || Boolean(findVisiblePlayerStatsContainer()));
+
+    if (shouldFastPoll && !state.statsPollTimer) {
+      state.statsPollTimer = window.setInterval(() => {
+        if (document.hidden || !isRealtimeActiveNow() || (!state.popoverOpen && !findVisiblePlayerStatsContainer())) {
+          window.clearInterval(state.statsPollTimer);
+          state.statsPollTimer = null;
+          return;
+        }
+        fetchCurrentPlaybackState();
+      }, 2500);
+    } else if (!shouldFastPoll && state.statsPollTimer) {
+      window.clearInterval(state.statsPollTimer);
+      state.statsPollTimer = null;
+    }
+  }
+
   async function fetchCurrentPlaybackState() {
     if (!getApiClient()) return null;
     try {
@@ -2205,6 +2382,21 @@
       const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
       const info = await apiJson(`AIUpscale/Playback/Current${qs}`);
       state.playbackState = info;
+
+      if (info && info.IsAiUpscaleActive) {
+        const rt = info.ActiveRealtimeSession || {};
+        updateRealtimeTelemetry({
+          serviceFps: info.ServiceFps || rt.ServiceFps || 0,
+          avgFps: info.AvgFps || rt.AvgFps || 0,
+          sourceFps: info.SourceFps || rt.SourceFps || 0,
+          framesProcessed: info.FramesProcessed || rt.FramesProcessed || 0,
+          backend: info.ActiveBackend || rt.ActiveBackend || '',
+          workerName: info.WorkerName || rt.WorkerName || '',
+          workerId: info.WorkerId || rt.WorkerId || '',
+        });
+      } else if (!state.inPlaceSession) {
+        resetRealtimeTelemetry();
+      }
 
       // Sync bitmap subtitle metadata and detect any out-of-band bitmap subtitle switch.
       if (info && info.HasActivePlayback && state.inPlaceSession && state.inPlaceSession.isOverlay) {
@@ -2220,6 +2412,8 @@
       }
 
       updateOsdButtonState();
+      syncPlaybackInfoStatsOverlay();
+      ensureFastStatsPolling();
       return info;
     } catch (_) {
       return state.playbackState;
@@ -2257,8 +2451,11 @@
     if (active) {
       const height = (ip && ip.outputHeight) || (rt && rt.OutputHeight) || null;
       const model = (ip && ip.modelId) || (rt && rt.ModelId) || 'AI';
-      const modeTag = ip ? (ip.isOverlay ? ' · Seamless Overlay' : ' · In-Place') : '';
-      nextTitle = `Real-Time AI Upscale Active (${model}${height ? ` → ${height}p` : ''}${modeTag}) — click for options`;
+      const snap = getRealtimeTelemetrySnapshot();
+      const fpsPart = snap.serviceFps > 0 ? ` · ${snap.serviceFps.toFixed(1)} FPS` : '';
+      const workerPart = snap.workerName ? ` · ${snap.workerName}` : '';
+      const modeTag = ip ? ' · Seamless Overlay' : '';
+      nextTitle = `Real-Time AI Upscale Active (${model}${height ? ` → ${height}p` : ''}${fpsPart}${workerPart}${modeTag}) — click for options`;
       nextLabel = height ? `AI ${height}p` : 'AI On';
     } else {
       nextTitle = 'Real-Time NVIDIA AI Upscaling Options';
@@ -2281,6 +2478,7 @@
     const existing = document.querySelector('#aiupscale-rt-popover');
     if (existing) existing.remove();
     state.popoverOpen = false;
+    ensureFastStatsPolling();
   }
 
   function stopHeartbeat() {
@@ -2308,7 +2506,15 @@
         headers: buildAuthHeaders(),
         body: JSON.stringify({ IsPaused: isPaused }),
         keepalive: true,
-      }).catch(() => {});
+      })
+        .then((resp) => (resp && resp.ok ? resp.json() : null))
+        .then((hb) => {
+          if (hb && hb.alive) {
+            updateRealtimeTelemetry(hb);
+            updateOsdButtonState();
+          }
+        })
+        .catch(() => {});
     }, 8000);
   }
 
@@ -2397,6 +2603,8 @@
     }
 
     closeRealtimePopover();
+    resetRealtimeTelemetry();
+    ensureFastStatsPolling();
     updateOsdButtonState();
 
     // 150ms failsafe: guarantee playback does not keep running in background when user closes.
@@ -2451,35 +2659,6 @@
       } catch (_) {}
     }
 
-    // Legacy non-overlay fallback only:
-    if (!active.isOverlay && restoreVideo && active.originalSrc) {
-      const videoEl = active.videoEl && active.videoEl.isConnected
-        ? active.videoEl
-        : getOriginalVideoElement();
-      if (videoEl) {
-        const resumeSeconds =
-          Number.isFinite(videoEl.currentTime) && videoEl.currentTime > 0
-            ? videoEl.currentTime
-            : (active.startSeconds || 0);
-        const wasPaused = videoEl.paused;
-        const savedRate = videoEl.playbackRate || 1;
-        videoEl.src = active.originalSrc;
-        videoEl.addEventListener(
-          'loadedmetadata',
-          () => {
-            try {
-              videoEl.currentTime = resumeSeconds;
-              videoEl.playbackRate = savedRate;
-            } catch (_) {}
-            if (!wasPaused) {
-              videoEl.play().catch(() => {});
-            }
-          },
-          { once: true }
-        );
-      }
-    }
-
     if (keepalive && stopUrl) {
       sendStopBeacon(stopUrl, sessionId);
     } else {
@@ -2498,6 +2677,8 @@
       state.playbackState.ActiveRealtimeSession = null;
       state.playbackState.UsesInPlacePlayer = false;
     }
+    resetRealtimeTelemetry();
+    ensureFastStatsPolling();
     updateOsdButtonState();
   }
 
@@ -2517,6 +2698,9 @@
       ? extraOpts.subtitleStreamIndex
       : undefined;
     const isOverlayOnly = Boolean(extraOpts && extraOpts.overlayOnly);
+    const preferredWorker = extraOpts && extraOpts.preferredWorker !== undefined
+      ? String(extraOpts.preferredWorker || '')
+      : (state.lastOptions.preferredWorker || '');
 
     const epoch = ++state.playbackEpoch;
     state.mediaTiming.isStopping = false;
@@ -2550,6 +2734,7 @@
       modelId,
       codec,
       precision,
+      preferredWorker,
       deinterlace: deinterlace || 'auto',
       dedupMode: dedupMode || 'auto',
     };
@@ -2611,6 +2796,7 @@
         ModelId: modelId || 'auto',
         Codec: codec || undefined,
         Precision: precision || 'auto',
+        PreferredWorker: preferredWorker || undefined,
         Deinterlace: deinterlace || 'auto',
         DedupMode: dedupMode || 'auto',
       };
@@ -2729,6 +2915,8 @@
             modelId: res.ModelId,
             codec: res.Codec,
             precision: res.Precision,
+            workerId: res.WorkerId || '',
+            workerName: res.WorkerName || '',
             outputWidth: res.TargetWidth,
             outputHeight: res.TargetHeight,
             burnedSubtitleStreamIndex: res.BurnedSubtitleStreamIndex ?? null,
@@ -2743,7 +2931,9 @@
             heartbeatUrl: res.HeartbeatUrl || null,
             vodTimeline: Boolean(res.VodTimeline),
           };
+          updateRealtimeTelemetry(res);
           startHeartbeat();
+          ensureFastStatsPolling();
           closeRealtimePopover();
           if (!silent) {
             showToast(
@@ -2821,7 +3011,9 @@
             heartbeatUrl: commitRes.HeartbeatUrl || res.HeartbeatUrl || null,
             vodTimeline: Boolean(commitRes.VodTimeline || res.VodTimeline),
           };
+          updateRealtimeTelemetry(res);
           startHeartbeat();
+          ensureFastStatsPolling();
           closeRealtimePopover();
           const atSuffix = res.PositionTicks > 0 ? ` (from ${formatTicksClock(res.PositionTicks)})` : '';
           showToast(
@@ -2844,7 +3036,9 @@
           heartbeatUrl: res.HeartbeatUrl || null,
           vodTimeline: Boolean(res.VodTimeline),
         };
+        updateRealtimeTelemetry(res);
         startHeartbeat();
+        ensureFastStatsPolling();
         closeRealtimePopover();
         const atSuffix = res.PositionTicks > 0 ? ` (from ${formatTicksClock(res.PositionTicks)})` : '';
         showToast(
@@ -2901,6 +3095,8 @@
         setTimeout(() => fetchCurrentPlaybackState(), 1200);
       }
       state.overlayRecoveryAttempts = 0;
+      resetRealtimeTelemetry();
+      ensureFastStatsPolling();
       closeRealtimePopover();
       showToast('AI Upscale disabled — restored original stream.', 4000);
     } catch (err) {
@@ -2909,6 +3105,55 @@
       if (btn) btn.classList.remove('aiu-busy');
       updateOsdButtonState();
     }
+  }
+
+  function populateRealtimeModelSelect(modelSelect, models, rec, preferredModelId) {
+    if (!modelSelect) return;
+    const prevValue = preferredModelId || modelSelect.value || 'auto';
+    modelSelect.innerHTML = '<option value="auto">Auto (Recommended)</option>';
+
+    const sortedModels = (models || []).slice().sort((a, b) => {
+      const score = (x) =>
+        (x.engine_ready ? 40 : 0) +
+        (x.installed || (x.spec && x.spec.builtin) ? 20 : 0) +
+        (x.spec && x.spec.speed_tier === 'realtime' ? 10 : 0);
+      return score(b) - score(a);
+    });
+
+    sortedModels.forEach((m) => {
+      if (!m.spec) return;
+      const opt = document.createElement('option');
+      opt.value = m.spec.id;
+      const tags = [];
+      if (m.spec.speed_tier === 'realtime') tags.push('RT');
+      if (m.engine_ready) tags.push('TRT');
+      else if (!m.installed && !m.spec.builtin) tags.push('Not Installed');
+      if (rec && m.spec.id === rec.RecommendedModelId) tags.push('★');
+      const suffix = tags.length ? ` [${tags.join('·')}]` : '';
+      opt.textContent = `${m.spec.name} (${m.spec.scale}x)${suffix}`;
+      if (!m.installed && !m.spec.builtin) {
+        opt.disabled = true;
+      }
+      modelSelect.appendChild(opt);
+    });
+
+    if (Array.from(modelSelect.options).some((o) => o.value === prevValue && !o.disabled)) {
+      modelSelect.value = prevValue;
+    } else {
+      modelSelect.value = 'auto';
+    }
+  }
+
+  function collectRealtimePopoverOptions(pop) {
+    return {
+      res: pop.querySelector('#aiu-rt-res').value,
+      modelId: pop.querySelector('#aiu-rt-model').value,
+      codec: pop.querySelector('#aiu-rt-codec').value,
+      precision: pop.querySelector('#aiu-rt-precision').value,
+      preferredWorker: pop.querySelector('#aiu-rt-worker').value,
+      deinterlace: pop.querySelector('#aiu-rt-deinterlace').value,
+      dedupMode: pop.querySelector('#aiu-rt-dedup').value,
+    };
   }
 
   async function openRealtimeOptionsPopover() {
@@ -2928,88 +3173,96 @@
     pop.innerHTML = `
       <div class="aiu-rt-header">
         <div class="aiu-rt-title-wrap">
-          <h4 class="aiu-rt-title">Real-Time AI Upscale</h4>
+          <h4 class="aiu-rt-title">AI Real-Time</h4>
           <span class="aiu-rt-pill" id="aiu-rt-state-pill">Checking…</span>
+          <span class="aiu-rt-pill is-fps" id="aiu-rt-fps-pill" style="display:none;"></span>
           <span class="aiu-rt-pill is-client" id="aiu-rt-client-pill" style="display:none;"></span>
         </div>
-        <button type="button" class="aiu-btn" id="aiu-rt-close" style="padding:4px 9px;">✕</button>
+        <button type="button" class="aiu-btn aiu-rt-close-btn" id="aiu-rt-close" aria-label="Close">✕</button>
       </div>
       <div class="aiu-rt-body">
         <div class="aiu-rt-meta">
-          <span id="aiu-rt-item-name">Detecting playing media…</span>
-          <span id="aiu-rt-source-res"></span>
+          <span class="aiu-rt-item-name" id="aiu-rt-item-name">Detecting playing media…</span>
+          <span class="aiu-rt-source-res" id="aiu-rt-source-res"></span>
         </div>
         <div class="aiu-rt-status-box" id="aiu-rt-rec-box">Analyzing metadata &amp; GPU real-time benchmarks…</div>
         <div class="aiu-rt-timeline" id="aiu-rt-timeline" style="display:none;">
           <div class="aiu-rt-timeline-header">
-            <span>Movie Timeline</span>
+            <span>Timeline</span>
             <span id="aiu-rt-timeline-clock">0:00 / 0:00</span>
           </div>
           <div class="aiu-rt-timeline-controls">
             <input id="aiu-rt-timeline-slider" type="range" min="0" max="100" value="0" aria-label="Seek real movie timestamp" />
-            <button type="button" class="aiu-btn" id="aiu-rt-timeline-jump" style="padding:5px 10px;">Jump</button>
+            <button type="button" class="aiu-btn" id="aiu-rt-timeline-jump" style="padding:4px 9px;font-size:11.5px;">Jump</button>
           </div>
         </div>
-        <div class="aiu-grid-2">
+        <div class="aiu-rt-grid-2">
           <div class="aiu-field">
-            <label for="aiu-rt-res">Target Resolution</label>
+            <label for="aiu-rt-res">Resolution</label>
             <select id="aiu-rt-res">
-              <option value="auto">Auto (Display: ${screenRes.width}×${screenRes.height})</option>
+              <option value="auto">Auto (${screenRes.width}×${screenRes.height})</option>
               <option value="720">720p (HD)</option>
-              <option value="1080">1080p (Full HD)</option>
+              <option value="1080">1080p (FHD)</option>
               <option value="1440">1440p (QHD)</option>
-              <option value="2160">4K UHD (2160p)</option>
+              <option value="2160">2160p (4K)</option>
             </select>
           </div>
           <div class="aiu-field">
             <label for="aiu-rt-precision">Precision</label>
             <select id="aiu-rt-precision">
-              <option value="auto">Auto (Recommended)</option>
-              <option value="fp16">FP16 (Tensor Cores)</option>
-              <option value="fp32">FP32 (Pascal / Exact)</option>
+              <option value="auto">Auto</option>
+              <option value="fp16">FP16</option>
+              <option value="fp32">FP32</option>
             </select>
           </div>
         </div>
         <div class="aiu-field">
-          <label for="aiu-rt-model">Real-Time AI Model</label>
+          <label for="aiu-rt-worker">AI Worker</label>
+          <select id="aiu-rt-worker">
+            <option value="">Auto (Best Available)</option>
+          </select>
+          <div class="aiu-rt-worker-hint" id="aiu-rt-worker-hint" style="display:none;"></div>
+        </div>
+        <div class="aiu-field">
+          <label for="aiu-rt-model">AI Model</label>
           <select id="aiu-rt-model">
             <option value="auto">Auto (Recommended)</option>
           </select>
         </div>
-        <div class="aiu-grid-2">
+        <div class="aiu-rt-grid-2">
           <div class="aiu-field">
-            <label for="aiu-rt-codec">Stream Encoder</label>
+            <label for="aiu-rt-codec">Encoder</label>
             <select id="aiu-rt-codec">
               <option value="">Server Default</option>
-              <option value="h264_nvenc">H.264 NVENC (broadest support)</option>
-              <option value="hevc_nvenc">HEVC NVENC (high quality · ideal for JMP)</option>
-              <option value="av1_nvenc">AV1 NVENC (RTX 40/50 · Ada+)</option>
+              <option value="h264_nvenc">H.264 NVENC</option>
+              <option value="hevc_nvenc">HEVC NVENC</option>
+              <option value="av1_nvenc">AV1 NVENC</option>
             </select>
           </div>
           <div class="aiu-field">
             <label for="aiu-rt-deinterlace">Deinterlace</label>
             <select id="aiu-rt-deinterlace">
-              <option value="auto">Auto (DVD / Broadcast)</option>
+              <option value="auto">Auto</option>
               <option value="off">Off</option>
-              <option value="bwdif">BWDIF / YADIF CUDA</option>
-              <option value="ivtc">IVTC (29.97 → 23.976)</option>
+              <option value="bwdif">BWDIF / CUDA</option>
+              <option value="ivtc">IVTC 24p</option>
             </select>
           </div>
         </div>
         <div class="aiu-field">
-          <label for="aiu-rt-dedup">Frame Upscaling (Cut Animation Buffering)</label>
+          <label for="aiu-rt-dedup">Frame Cadence</label>
           <select id="aiu-rt-dedup">
-            <option value="auto">Auto (Server Default / Smart Dedup)</option>
-            <option value="anime_aggressive">Anime Aggressive Dedup (Skip near-duplicates)</option>
-            <option value="every_2nd">Partial: Every 2nd Frame (12 fps AI · ~2× faster)</option>
-            <option value="every_3rd">Partial: Every 3rd Frame (8 fps AI · ~3× faster)</option>
-            <option value="off">All Frames (No skipping)</option>
+            <option value="auto">Auto (Smart Dedup)</option>
+            <option value="anime_aggressive">Anime Aggressive Dedup</option>
+            <option value="every_2nd">Every 2nd Frame (~2× faster)</option>
+            <option value="every_3rd">Every 3rd Frame (~3× faster)</option>
+            <option value="off">All Frames (No skip)</option>
           </select>
         </div>
       </div>
       <div class="aiu-rt-footer">
-        <button type="button" class="aiu-btn aiu-btn-danger" id="aiu-rt-disable" style="display:none;">Disable (Original)</button>
-        <button type="button" class="aiu-btn aiu-btn-primary" id="aiu-rt-apply" disabled>Enable Real-Time Upscale</button>
+        <button type="button" class="aiu-btn aiu-btn-danger" id="aiu-rt-disable" style="display:none;">Disable</button>
+        <button type="button" class="aiu-btn aiu-btn-primary" id="aiu-rt-apply" disabled>Enable AI Upscale</button>
       </div>`;
 
     // Prevent clicks/keys inside the popover from toggling Jellyfin playback or closing the OSD.
@@ -3031,7 +3284,7 @@
     pop.querySelector('#aiu-rt-deinterlace').value = state.lastOptions.deinterlace || 'auto';
     pop.querySelector('#aiu-rt-dedup').value = state.lastOptions.dedupMode || 'auto';
 
-    // Load live playback session + models + real-time recommendation.
+    // Load live playback session + available RT workers + models + recommendation.
     const playback = await fetchCurrentPlaybackState();
     const itemId =
       (playback && playback.HasActivePlayback && playback.ItemId) ||
@@ -3043,6 +3296,8 @@
     const itemNameEl = pop.querySelector('#aiu-rt-item-name');
     const sourceResEl = pop.querySelector('#aiu-rt-source-res');
     const recBox = pop.querySelector('#aiu-rt-rec-box');
+    const workerSelect = pop.querySelector('#aiu-rt-worker');
+    const workerHint = pop.querySelector('#aiu-rt-worker-hint');
     const modelSelect = pop.querySelector('#aiu-rt-model');
     const applyBtn = pop.querySelector('#aiu-rt-apply');
     const disableBtn = pop.querySelector('#aiu-rt-disable');
@@ -3052,27 +3307,31 @@
       statePill.textContent = active ? 'Active' : 'Off';
       statePill.classList.toggle('is-active', active);
     }
+    updatePopoverLiveFps();
+    ensureFastStatsPolling();
 
-    const clientName = (playback && playback.Client) || (isJellyfinMediaPlayer() ? 'Jellyfin Media Player' : 'Jellyfin Web');
+    const clientName = (playback && playback.Client) || (isJellyfinMediaPlayer() ? 'JMP' : 'Web');
     if (clientPill && clientName) {
       clientPill.textContent = clientName;
       clientPill.style.display = 'inline-flex';
     }
 
     if (!itemId) {
-      itemNameEl.textContent = 'No active playback detected';
+      itemNameEl.textContent = 'No active playback';
       recBox.textContent = 'Start playing a video to enable real-time NVIDIA AI upscaling.';
       return;
     }
 
-    itemNameEl.textContent = (playback && playback.ItemName) || 'Active Video';
+    const displayName = (playback && playback.ItemName) || 'Active Video';
+    itemNameEl.textContent = displayName;
+    itemNameEl.title = displayName;
     if (playback && playback.SourceWidth > 0 && playback.SourceHeight > 0) {
-      sourceResEl.textContent = `Source: ${playback.SourceWidth}×${playback.SourceHeight}`;
+      sourceResEl.textContent = `${playback.SourceWidth}×${playback.SourceHeight}`;
     }
 
     if (active) {
       const rt = state.inPlaceSession || (playback && playback.ActiveRealtimeSession);
-      applyBtn.textContent = 'Apply Options';
+      applyBtn.textContent = 'Apply';
       disableBtn.style.display = 'inline-block';
       recBox.classList.add('is-active');
       if (rt) {
@@ -3080,18 +3339,19 @@
         const h = rt.OutputHeight || rt.outputHeight;
         const m = rt.ModelId || rt.modelId;
         const c = (rt.Codec || rt.codec) ? ` · ${rt.Codec || rt.codec}` : '';
-        const modeLabel = state.inPlaceSession
-          ? (state.inPlaceSession.isOverlay ? 'Seamless Overlay (No New Stream)' : 'In-Place (No Reload)')
-          : 'Session Stream';
+        const snap = getRealtimeTelemetrySnapshot();
+        const fpsInfo = formatRealtimeFpsText(snap);
+        const workerTxt = snap.workerName ? ` · ${snap.workerName}` : '';
+        const modeLabel = state.inPlaceSession ? 'Overlay' : 'Stream';
         const absTicks = getResolvedAbsoluteMovieTicks(playback);
         const totalTicks = (playback && playback.RunTimeTicks) ||
           (state.inPlaceSession && state.inPlaceSession.totalDurationSeconds > 0
             ? Math.round(state.inPlaceSession.totalDurationSeconds * 10000000)
             : 0);
         const timeInfo = absTicks > 0
-          ? `<br><span style="opacity:0.85;">Movie position: ${escapeHtml(formatTicksClock(absTicks))}${totalTicks > 0 ? ` / ${escapeHtml(formatTicksClock(totalTicks))}` : ''}</span>`
-          : '';
-        recBox.innerHTML = `<strong>Active (${escapeHtml(modeLabel)}):</strong> ${escapeHtml(m)} → ${escapeHtml(w)}×${escapeHtml(h)}${escapeHtml(c)}${timeInfo}`;
+          ? `<br><span style="opacity:0.85;">Pos: ${escapeHtml(formatTicksClock(absTicks))}${totalTicks > 0 ? ` / ${escapeHtml(formatTicksClock(totalTicks))}` : ''} · Service: ${escapeHtml(fpsInfo.text)}</span>`
+          : `<br><span style="opacity:0.85;">Service: ${escapeHtml(fpsInfo.text)}</span>`;
+        recBox.innerHTML = `<strong>Active (${escapeHtml(modeLabel)}):</strong> ${escapeHtml(m)} → ${escapeHtml(w)}×${escapeHtml(h)}${escapeHtml(c)}${escapeHtml(workerTxt)}${timeInfo}`;
         if (h && ['720', '1080', '1440', '2160'].includes(String(h))) {
           pop.querySelector('#aiu-rt-res').value = String(h);
         }
@@ -3109,8 +3369,6 @@
           }
         }
 
-        // For session-switched streams (e.g. JMP / mpv) where the player's own scrubber starts at 0:00,
-        // expose a direct Movie Timeline scrubber in the popover that preserves the full movie timeline.
         const timelineBox = pop.querySelector('#aiu-rt-timeline');
         const timelineSlider = pop.querySelector('#aiu-rt-timeline-slider');
         const timelineClock = pop.querySelector('#aiu-rt-timeline-clock');
@@ -3134,15 +3392,17 @@
           });
           timelineJump.addEventListener('click', () => {
             const targetSec = parseInt(timelineSlider.value, 10) || 0;
+            const opts = collectRealtimePopoverOptions(pop);
             applyRealtimeOptions(
               itemId,
-              pop.querySelector('#aiu-rt-res').value,
-              modelSelect.value,
-              pop.querySelector('#aiu-rt-codec').value,
-              pop.querySelector('#aiu-rt-precision').value,
-              pop.querySelector('#aiu-rt-deinterlace').value,
-              pop.querySelector('#aiu-rt-dedup').value,
-              targetSec * 10000000
+              opts.res,
+              opts.modelId,
+              opts.codec,
+              opts.precision,
+              opts.deinterlace,
+              opts.dedupMode,
+              targetSec * 10000000,
+              { preferredWorker: opts.preferredWorker }
             );
           });
         }
@@ -3151,48 +3411,95 @@
 
     applyBtn.disabled = false;
 
+    let lastRec = null;
+    const activeWorkerId =
+      (state.inPlaceSession && state.inPlaceSession.workerId) ||
+      (playback && (playback.WorkerId || (playback.ActiveRealtimeSession && playback.ActiveRealtimeSession.WorkerId))) ||
+      '';
+    const preferredWorkerInit = activeWorkerId || state.lastOptions.preferredWorker || '';
+
     try {
-      const [rec, models] = await Promise.all([
+      const deviceId = getDeviceId();
+      const workerParams = new URLSearchParams();
+      if (itemId) workerParams.set('itemId', itemId);
+      if (deviceId) workerParams.set('deviceId', deviceId);
+      const workersQuery = workerParams.toString() ? `?${workerParams.toString()}` : '';
+      const initialModelsQuery = preferredWorkerInit ? `?workerId=${encodeURIComponent(preferredWorkerInit)}` : '';
+
+      const [rec, models, rtWorkers] = await Promise.all([
         apiJson(`AIUpscale/Recommend/${encodeURIComponent(itemId)}?mode=realtime`).catch(() => null),
-        apiJson('AIUpscale/Models').catch(() => []),
+        apiJson(`AIUpscale/Models${initialModelsQuery}`).catch(() => []),
+        apiJson(`AIUpscale/Realtime/Workers${workersQuery}`).catch(() => []),
       ]);
+      lastRec = rec;
+
+      // Populate available real-time workers selector
+      if (workerSelect) {
+        const workersList = Array.isArray(rtWorkers) ? rtWorkers : [];
+        const defaultNode = workersList.find((w) => w.IsDefault);
+        workerSelect.innerHTML = '';
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '';
+        autoOpt.textContent = defaultNode
+          ? `Auto (Default: ${defaultNode.Name})`
+          : 'Auto (Best Available)';
+        workerSelect.appendChild(autoOpt);
+
+        let availableCount = 0;
+        workersList.forEach((w) => {
+          if (!w || !w.WorkerId) return;
+          if (w.Available) availableCount++;
+          const opt = document.createElement('option');
+          opt.value = w.WorkerId;
+          const gpuShort = Array.isArray(w.GpuNames) && w.GpuNames.length > 0
+            ? String(w.GpuNames[0]).replace(/^NVIDIA\s+(GeForce\s+)?/i, '')
+            : '';
+          const latTxt = w.Online && w.LatencyMs !== null && w.LatencyMs !== undefined
+            ? ` · ${Math.round(w.LatencyMs)}ms`
+            : '';
+          const prefix = w.IsActiveForCurrentItem ? '● ' : '';
+          if (!w.Online) {
+            opt.textContent = `${w.Name} (Offline)`;
+            opt.disabled = true;
+          } else if (!w.Available && !w.IsActiveForCurrentItem) {
+            opt.textContent = `${w.Name} (Busy ${w.ActiveRealtimeSessions}/${w.MaxRealtimeSessions})`;
+            opt.disabled = true;
+          } else {
+            opt.textContent = `${prefix}${w.Name}${gpuShort ? ` · ${gpuShort}` : ''}${latTxt}`;
+          }
+          workerSelect.appendChild(opt);
+        });
+
+        if (preferredWorkerInit && Array.from(workerSelect.options).some((o) => o.value === preferredWorkerInit && !o.disabled)) {
+          workerSelect.value = preferredWorkerInit;
+        } else {
+          workerSelect.value = '';
+        }
+
+        if (workerHint && workersList.length > 0) {
+          workerHint.textContent = `${availableCount}/${workersList.length} RT worker${workersList.length === 1 ? '' : 's'} available`;
+          workerHint.style.display = 'block';
+        }
+
+        workerSelect.addEventListener('change', async () => {
+          const chosenId = workerSelect.value || '';
+          const q = chosenId ? `?workerId=${encodeURIComponent(chosenId)}` : '';
+          try {
+            const refreshedModels = await apiJson(`AIUpscale/Models${q}`);
+            populateRealtimeModelSelect(modelSelect, refreshedModels, lastRec, modelSelect.value);
+          } catch (_) {}
+        });
+      }
 
       if (rec && !active) {
         recBox.innerHTML = `<strong>Recommended:</strong> ${escapeHtml(rec.Explanation || rec.RecommendedModelName)}`;
       }
 
-      const sortedModels = (models || []).slice().sort((a, b) => {
-        const score = (x) =>
-          (x.engine_ready ? 40 : 0) +
-          (x.installed || (x.spec && x.spec.builtin) ? 20 : 0) +
-          (x.spec && x.spec.speed_tier === 'realtime' ? 10 : 0);
-        return score(b) - score(a);
-      });
-
-      sortedModels.forEach((m) => {
-        if (!m.spec) return;
-        const opt = document.createElement('option');
-        opt.value = m.spec.id;
-        const tags = [];
-        if (m.spec.speed_tier === 'realtime') tags.push('Real-time');
-        if (m.engine_ready) tags.push('TRT Ready');
-        else if (!m.installed && !m.spec.builtin) tags.push('Not Installed');
-        if (rec && m.spec.id === rec.RecommendedModelId) tags.push('★ Recommended');
-        const suffix = tags.length ? ` [${tags.join(' · ')}]` : '';
-        opt.textContent = `${m.spec.name} (${m.spec.scale}x)${suffix}`;
-        if (!m.installed && !m.spec.builtin) {
-          opt.disabled = true;
-        }
-        modelSelect.appendChild(opt);
-      });
-
       const activeModel =
         (playback && playback.ActiveRealtimeSession && playback.ActiveRealtimeSession.ModelId) ||
         state.lastOptions.modelId ||
         'auto';
-      if (Array.from(modelSelect.options).some((o) => o.value === activeModel && !o.disabled)) {
-        modelSelect.value = activeModel;
-      }
+      populateRealtimeModelSelect(modelSelect, models, rec, activeModel);
     } catch (err) {
       if (!active) {
         recBox.textContent = `Could not fetch model catalog: ${err.message}`;
@@ -3200,14 +3507,17 @@
     }
 
     applyBtn.addEventListener('click', () => {
+      const opts = collectRealtimePopoverOptions(pop);
       applyRealtimeOptions(
         itemId,
-        pop.querySelector('#aiu-rt-res').value,
-        modelSelect.value,
-        pop.querySelector('#aiu-rt-codec').value,
-        pop.querySelector('#aiu-rt-precision').value,
-        pop.querySelector('#aiu-rt-deinterlace').value,
-        pop.querySelector('#aiu-rt-dedup').value
+        opts.res,
+        opts.modelId,
+        opts.codec,
+        opts.precision,
+        opts.deinterlace,
+        opts.dedupMode,
+        null,
+        { preferredWorker: opts.preferredWorker }
       );
     });
 
@@ -3531,9 +3841,8 @@
     return false;
   }
 
-  function isJellyfinPlayerViewActive() {
-    const onVideoRoute = isVideoRouteActive();
-    if (onVideoRoute) return true;
+  function isMediaPlaybackActive() {
+    if (isVideoRouteActive()) return true;
 
     const playbackSelectors = [
       '#videoOsdPage',
@@ -3558,10 +3867,6 @@
     }
 
     return false;
-  }
-
-  function isMediaPlaybackActive() {
-    return isJellyfinPlayerViewActive();
   }
 
   function removeQueueWidgets() {
@@ -3769,11 +4074,11 @@
   function scanDom() {
     if (state.inPlaceSession) {
       const active = state.inPlaceSession;
-      if (!isVideoRouteActive() && !isJellyfinPlayerViewActive()) {
+      if (!isVideoRouteActive() && !isMediaPlaybackActive()) {
         beginPlaybackExit('route-left', { keepalive: true });
       } else if (active.videoEl && !active.videoEl.isConnected) {
         const replacementVideo = getOriginalVideoElement();
-        if (active.isOverlay && active.player && replacementVideo && isJellyfinPlayerViewActive()) {
+        if (active.isOverlay && active.player && replacementVideo && isMediaPlaybackActive()) {
           // Jellyfin recreated the <video> node (e.g. during an audio track switch): rebind seamlessly!
           active.videoMissingSince = 0;
           active.videoEl = replacementVideo;
@@ -3800,14 +4105,16 @@
         if (active.videoMissingSince) {
           active.videoMissingSince = 0;
         }
-        if (active.isOverlay && !isJellyfinPlayerViewActive()) {
+        if (active.isOverlay && !isMediaPlaybackActive()) {
           beginPlaybackExit('player-hidden', { keepalive: true });
         }
       }
-    } else if (state.activeRealtime && !isVideoRouteActive() && !isJellyfinPlayerViewActive()) {
+    } else if (state.activeRealtime && !isVideoRouteActive() && !isMediaPlaybackActive()) {
       beginPlaybackExit('route-left', { keepalive: true });
     }
     injectOsdToggleButton();
+    syncPlaybackInfoStatsOverlay();
+    ensureFastStatsPolling();
     syncQueueWidgetVisibility();
     if (!document.querySelector('#aiupscale-osd-toggle')) {
       injectItemUpscaleButton();
@@ -3846,7 +4153,7 @@
   });
 
   function handleRouteChange() {
-    if ((state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort) && !isVideoRouteActive() && !isJellyfinPlayerViewActive()) {
+    if ((state.inPlaceSession || state.activeRealtime || state.pendingSwitchAbort) && !isVideoRouteActive() && !isMediaPlaybackActive()) {
       beginPlaybackExit('route-change', { keepalive: true, forceMpvStop: true });
     }
     syncQueueWidgetVisibility();
@@ -3877,6 +4184,13 @@
       const inSwitch = Date.now() < (state.mediaTiming.trackSwitchDeadlineMs || 0) && isVideoRouteActive();
       if (!inSwitch && !getOriginalVideoElement()) {
         beginPlaybackExit('mutation-detach', { keepalive: true, forceMpvStop: true });
+      }
+    }
+    // Keep AI RT FPS visible immediately if Jellyfin refreshes .playerStats-stats.innerHTML.
+    if (isRealtimeActiveNow()) {
+      const statsEl = findVisiblePlayerStatsContainer();
+      if (statsEl && !statsEl.querySelector('#aiupscale-player-stats-section')) {
+        syncPlaybackInfoStatsOverlay();
       }
     }
     scheduleScanDom();

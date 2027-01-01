@@ -67,7 +67,7 @@ public sealed class WorkerClient : IWorkerClient
             return null;
         }
 
-        WorkerNodeConfig? configured = _poolRouter?.FindNodeByUrl(workerUrl);
+        WorkerNodeConfig? configured = _poolRouter?.ResolveNode(workerUrl);
         if (configured is not null)
         {
             return configured;
@@ -336,7 +336,7 @@ public sealed class WorkerClient : IWorkerClient
     {
         List<WorkerNodeConfig> nodes = _poolRouter is not null
             ? _poolRouter.GetConfiguredNodes()
-            : [new WorkerNodeConfig { Name = "Primary Worker", Url = _configProvider().WorkerUrl, ApiKey = _configProvider().WorkerApiKey }];
+            : [WorkerNodeConfig.CreateLegacyPrimary(_configProvider())];
 
         string path = probeEncoders ? "gpu?probe_encoders=true" : "gpu";
         Task<WorkerNodeGpuStatus>[] tasks = nodes.Select(async node =>
@@ -711,45 +711,17 @@ public sealed class WorkerClient : IWorkerClient
         => GetBatchJobAsync(jobId, workerUrl: null, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<WorkerJobManifest?> GetBatchJobAsync(
+    public Task<WorkerJobManifest?> GetBatchJobAsync(
         string jobId,
         string? workerUrl,
         CancellationToken cancellationToken = default)
-    {
-        List<WorkerNodeConfig?> targets = BuildJobTargetList(jobId, workerUrl);
-        foreach (WorkerNodeConfig? target in targets)
-        {
-            try
-            {
-                using HttpClient client = CreateClient();
-                using HttpRequestMessage req = CreateRequest(HttpMethod.Get, $"jobs/{Uri.EscapeDataString(jobId)}", targetNode: target);
-                using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
-                if (res.StatusCode == HttpStatusCode.NotFound)
-                {
-                    continue;
-                }
-
-                await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
-                WorkerJobManifest? manifest = await res.Content
-                    .ReadFromJsonAsync<WorkerJobManifest>(JsonOptions, cancellationToken)
-                    .ConfigureAwait(false);
-                if (manifest is not null && target is not null)
-                {
-                    _jobWorkerMap[jobId] = target;
-                    manifest.WorkerName = target.Name;
-                    manifest.WorkerUrl = target.GetEffectiveUrl();
-                }
-
-                return manifest;
-            }
-            catch (Exception ex) when (targets.Count > 1)
-            {
-                _logger.LogDebug(ex, "Lookup for job {JobId} failed on worker {Url}; trying next node.", jobId, target?.GetEffectiveUrl());
-            }
-        }
-
-        return null;
-    }
+        => SendJobRequestAcrossTargetsAsync(
+            HttpMethod.Get,
+            jobId,
+            $"jobs/{Uri.EscapeDataString(jobId)}",
+            workerUrl,
+            "Lookup",
+            cancellationToken);
 
     /// <inheritdoc />
     public Task<WorkerJobManifest?> PauseBatchJobAsync(
@@ -758,48 +730,17 @@ public sealed class WorkerClient : IWorkerClient
         => PauseBatchJobAsync(jobId, workerUrl: null, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<WorkerJobManifest?> PauseBatchJobAsync(
+    public Task<WorkerJobManifest?> PauseBatchJobAsync(
         string jobId,
         string? workerUrl,
         CancellationToken cancellationToken = default)
-    {
-        List<WorkerNodeConfig?> targets = BuildJobTargetList(jobId, workerUrl);
-        foreach (WorkerNodeConfig? target in targets)
-        {
-            try
-            {
-                using HttpClient client = CreateClient();
-                using HttpRequestMessage req = CreateRequest(
-                    HttpMethod.Post,
-                    $"jobs/{Uri.EscapeDataString(jobId)}/pause",
-                    targetNode: target);
-                using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
-                if (res.StatusCode == HttpStatusCode.NotFound)
-                {
-                    continue;
-                }
-
-                await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
-                WorkerJobManifest? manifest = await res.Content
-                    .ReadFromJsonAsync<WorkerJobManifest>(JsonOptions, cancellationToken)
-                    .ConfigureAwait(false);
-                if (manifest is not null && target is not null)
-                {
-                    _jobWorkerMap[jobId] = target;
-                    manifest.WorkerName = target.Name;
-                    manifest.WorkerUrl = target.GetEffectiveUrl();
-                }
-
-                return manifest;
-            }
-            catch (Exception ex) when (targets.Count > 1)
-            {
-                _logger.LogDebug(ex, "Pause for job {JobId} failed on worker {Url}; trying next node.", jobId, target?.GetEffectiveUrl());
-            }
-        }
-
-        return null;
-    }
+        => SendJobRequestAcrossTargetsAsync(
+            HttpMethod.Post,
+            jobId,
+            $"jobs/{Uri.EscapeDataString(jobId)}/pause",
+            workerUrl,
+            "Pause",
+            cancellationToken);
 
     /// <inheritdoc />
     public Task<WorkerJobManifest?> ResumeBatchJobAsync(
@@ -808,10 +749,25 @@ public sealed class WorkerClient : IWorkerClient
         => ResumeBatchJobAsync(jobId, workerUrl: null, cancellationToken);
 
     /// <inheritdoc />
-    public async Task<WorkerJobManifest?> ResumeBatchJobAsync(
+    public Task<WorkerJobManifest?> ResumeBatchJobAsync(
         string jobId,
         string? workerUrl,
         CancellationToken cancellationToken = default)
+        => SendJobRequestAcrossTargetsAsync(
+            HttpMethod.Post,
+            jobId,
+            $"jobs/{Uri.EscapeDataString(jobId)}/resume",
+            workerUrl,
+            "Resume",
+            cancellationToken);
+
+    private async Task<WorkerJobManifest?> SendJobRequestAcrossTargetsAsync(
+        HttpMethod method,
+        string jobId,
+        string relativePath,
+        string? workerUrl,
+        string actionName,
+        CancellationToken cancellationToken)
     {
         List<WorkerNodeConfig?> targets = BuildJobTargetList(jobId, workerUrl);
         foreach (WorkerNodeConfig? target in targets)
@@ -819,10 +775,7 @@ public sealed class WorkerClient : IWorkerClient
             try
             {
                 using HttpClient client = CreateClient();
-                using HttpRequestMessage req = CreateRequest(
-                    HttpMethod.Post,
-                    $"jobs/{Uri.EscapeDataString(jobId)}/resume",
-                    targetNode: target);
+                using HttpRequestMessage req = CreateRequest(method, relativePath, targetNode: target);
                 using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
                 if (res.StatusCode == HttpStatusCode.NotFound)
                 {
@@ -844,7 +797,12 @@ public sealed class WorkerClient : IWorkerClient
             }
             catch (Exception ex) when (targets.Count > 1)
             {
-                _logger.LogDebug(ex, "Resume for job {JobId} failed on worker {Url}; trying next node.", jobId, target?.GetEffectiveUrl());
+                _logger.LogDebug(
+                    ex,
+                    "{Action} for job {JobId} failed on worker {Url}; trying next node.",
+                    actionName,
+                    jobId,
+                    target?.GetEffectiveUrl());
             }
         }
 
@@ -907,17 +865,7 @@ public sealed class WorkerClient : IWorkerClient
     {
         List<WorkerNodeConfig> nodes = _poolRouter is not null
             ? _poolRouter.GetConfiguredNodes()
-            :
-            [
-                new WorkerNodeConfig
-                {
-                    Name = "Primary Worker",
-                    Url = string.IsNullOrWhiteSpace(_configProvider().WorkerUrl)
-                        ? $"http://aiupscale-worker:{PluginConfiguration.DefaultWorkerPort}"
-                        : _configProvider().WorkerUrl,
-                    ApiKey = _configProvider().WorkerApiKey
-                }
-            ];
+            : [WorkerNodeConfig.CreateLegacyPrimary(_configProvider())];
 
         if (nodes.Count == 0)
         {
@@ -1047,12 +995,58 @@ public sealed class WorkerClient : IWorkerClient
     }
 
     /// <inheritdoc />
+    public Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
+        WorkerStartSessionRequest request,
+        CancellationToken cancellationToken = default)
+        => StartRealtimeSessionAsync(request, preferredWorker: null, cancellationToken);
+
+    /// <inheritdoc />
     public async Task<WorkerRealtimeSessionInfo> StartRealtimeSessionAsync(
         WorkerStartSessionRequest request,
+        string? preferredWorker,
         CancellationToken cancellationToken = default)
     {
         List<WorkerNodeConfig?> candidates;
-        if (_poolRouter is not null)
+        if (!string.IsNullOrWhiteSpace(preferredWorker))
+        {
+            if (_poolRouter is not null)
+            {
+                WorkerNodeConfig? explicitNode = _poolRouter.ResolveNode(preferredWorker);
+                if (explicitNode is null)
+                {
+                    throw new InvalidOperationException("Selected real-time worker was not found in the configured worker pool.");
+                }
+
+                if (!explicitNode.Enabled)
+                {
+                    throw new InvalidOperationException($"Worker '{explicitNode.Name}' is disabled and cannot run real-time upscaling.");
+                }
+
+                if (!explicitNode.AllowRealtime)
+                {
+                    throw new InvalidOperationException($"Worker '{explicitNode.Name}' is set to Batch Only and does not allow real-time playback.");
+                }
+
+                if (explicitNode.MaxRealtimeSessions > 0)
+                {
+                    string explicitUrl = explicitNode.GetEffectiveUrl();
+                    int activeOnExplicit = _sessionWorkerMap.Values.Count(n =>
+                        string.Equals(n.GetEffectiveUrl(), explicitUrl, StringComparison.OrdinalIgnoreCase));
+                    if (activeOnExplicit >= explicitNode.MaxRealtimeSessions)
+                    {
+                        throw new InvalidOperationException(
+                            $"Worker '{explicitNode.Name}' has reached its real-time session limit ({explicitNode.MaxRealtimeSessions}).");
+                    }
+                }
+
+                candidates = [explicitNode];
+            }
+            else
+            {
+                candidates = [ResolveNodeByUrl(preferredWorker)];
+            }
+        }
+        else if (_poolRouter is not null)
         {
             List<WorkerNodeConfig> rtNodes = await _poolRouter
                 .SelectRealtimeWorkerCandidatesAsync(cancellationToken)
@@ -1170,7 +1164,48 @@ public sealed class WorkerClient : IWorkerClient
     }
 
     /// <inheritdoc />
+    public async Task<WorkerRealtimeSessionInfo?> GetRealtimeSessionInfoAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        WorkerNodeConfig? targetNode = ResolveSessionNode(sessionId);
+        using HttpClient client = CreateClient(TimeSpan.FromSeconds(5));
+        using HttpRequestMessage req = CreateRequest(
+            HttpMethod.Get,
+            $"sessions/{Uri.EscapeDataString(sessionId)}",
+            targetNode: targetNode);
+        using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (res.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
+        WorkerRealtimeSessionInfo? info = await res.Content
+            .ReadFromJsonAsync<WorkerRealtimeSessionInfo>(JsonOptions, cancellationToken)
+            .ConfigureAwait(false);
+        if (info is not null && targetNode is not null)
+        {
+            info.WorkerName = targetNode.Name;
+            info.WorkerUrl = targetNode.GetEffectiveUrl();
+        }
+
+        return info;
+    }
+
+    /// <inheritdoc />
     public async Task<bool> HeartbeatRealtimeSessionAsync(
+        string sessionId,
+        bool isPaused,
+        CancellationToken cancellationToken = default)
+    {
+        (bool alive, _) = await HeartbeatRealtimeSessionWithInfoAsync(sessionId, isPaused, cancellationToken)
+            .ConfigureAwait(false);
+        return alive;
+    }
+
+    /// <inheritdoc />
+    public async Task<(bool Alive, WorkerRealtimeSessionInfo? Telemetry)> HeartbeatRealtimeSessionWithInfoAsync(
         string sessionId,
         bool isPaused,
         CancellationToken cancellationToken = default)
@@ -1185,11 +1220,39 @@ public sealed class WorkerClient : IWorkerClient
         using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
         if (res.StatusCode == HttpStatusCode.NotFound)
         {
-            return false;
+            return (false, null);
         }
 
         await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
-        return true;
+        WorkerRealtimeSessionInfo? telemetry = null;
+        try
+        {
+            WorkerHeartbeatResponse? hb = await res.Content
+                .ReadFromJsonAsync<WorkerHeartbeatResponse>(JsonOptions, cancellationToken)
+                .ConfigureAwait(false);
+            if (hb is not null && (hb.LiveFps > 0 || hb.AvgFps > 0 || hb.FramesProcessed > 0 || !string.IsNullOrWhiteSpace(hb.State)))
+            {
+                telemetry = new WorkerRealtimeSessionInfo
+                {
+                    SessionId = string.IsNullOrWhiteSpace(hb.SessionId) ? sessionId : hb.SessionId,
+                    State = hb.State ?? string.Empty,
+                    Backend = hb.Backend ?? string.Empty,
+                    Fps = hb.Fps,
+                    AvgFps = hb.AvgFps,
+                    LiveFps = hb.LiveFps,
+                    FramesProcessed = hb.FramesProcessed,
+                    FramesReused = hb.FramesReused,
+                    WorkerName = targetNode?.Name,
+                    WorkerUrl = targetNode?.GetEffectiveUrl()
+                };
+            }
+        }
+        catch (JsonException)
+        {
+            // Older workers returning minimal heartbeat payloads are still valid.
+        }
+
+        return (true, telemetry);
     }
 
     /// <inheritdoc />
