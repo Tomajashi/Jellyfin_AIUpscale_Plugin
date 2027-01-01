@@ -644,6 +644,133 @@ public class JobManagerTests : IDisposable
         Assert.Equal(2160, worker.SubmittedRequests[0].Settings.TargetHeight);
     }
 
+    [Fact]
+    public async Task ClearCompletedJobsAsync_RemovesOnlyCompletedWithUserScoping()
+    {
+        string dbPath = Path.Combine(_tempDir, "clear_completed.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 4 };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        Guid userA = Guid.NewGuid();
+        Guid userB = Guid.NewGuid();
+
+        UpscaleJob doneA = manager.EnqueueJob(Guid.NewGuid(), "Done A", "/media/da.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob queuedA = manager.EnqueueJob(Guid.NewGuid(), "Queued A", "/media/qa.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob failedA = manager.EnqueueJob(Guid.NewGuid(), "Failed A", "/media/fa.mkv", userA, new EnqueueJobRequest());
+        UpscaleJob doneB = manager.EnqueueJob(Guid.NewGuid(), "Done B", "/media/db.mkv", userB, new EnqueueJobRequest());
+
+        doneA.State = UpscaleJobState.Completed;
+        doneA.CompletedAtUtc = DateTime.UtcNow;
+        failedA.State = UpscaleJobState.Failed;
+        doneB.State = UpscaleJobState.Completed;
+        doneB.CompletedAtUtc = DateTime.UtcNow;
+        store.Upsert(doneA);
+        store.Upsert(failedA);
+        store.Upsert(doneB);
+
+        // Non-admin userA clears only their own Completed jobs
+        int removedA = await manager.ClearCompletedJobsAsync(onlyForUserId: userA);
+        Assert.Equal(1, removedA);
+        Assert.Null(manager.GetJob(doneA.Id));
+        Assert.NotNull(manager.GetJob(queuedA.Id));
+        Assert.NotNull(manager.GetJob(failedA.Id));
+        Assert.NotNull(manager.GetJob(doneB.Id));
+
+        // Admin clears remaining Completed jobs without touching Queued/Failed
+        int removedAll = await manager.ClearCompletedJobsAsync();
+        Assert.Equal(1, removedAll);
+        Assert.Null(manager.GetJob(doneB.Id));
+        Assert.Equal(2, manager.GetJobs().Count);
+    }
+
+    [Fact]
+    public async Task RemoveCompletedJobAsync_DeletesCompletedAndRejectsNonCompleted()
+    {
+        string dbPath = Path.Combine(_tempDir, "remove_completed.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 4 };
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        UpscaleJob queued = manager.EnqueueJob(Guid.NewGuid(), "Still Queued", "/media/q.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+        UpscaleJob done = manager.EnqueueJob(Guid.NewGuid(), "Finished", "/media/d.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+        done.State = UpscaleJobState.Completed;
+        done.CompletedAtUtc = DateTime.UtcNow;
+        store.Upsert(done);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.RemoveCompletedJobAsync(queued.Id));
+        Assert.NotNull(manager.GetJob(queued.Id));
+
+        bool removed = await manager.RemoveCompletedJobAsync(done.Id);
+        Assert.True(removed);
+        Assert.Null(manager.GetJob(done.Id));
+        Assert.False(await manager.RemoveCompletedJobAsync("nonexistent-job"));
+    }
+
+    [Fact]
+    public async Task Reconcile_TransfersQueuedJobToCompletedWhenWorkerAlreadyCompleted()
+    {
+        string dbPath = Path.Combine(_tempDir, "already_completed_worker.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration { MaxConcurrentJobs = 2 };
+        List<Guid> refreshed = [];
+
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (itemId, _) =>
+            {
+                refreshed.Add(itemId);
+                return Task.CompletedTask;
+            },
+            NullLogger<JobManager>.Instance);
+
+        Guid itemId = Guid.NewGuid();
+        UpscaleJob job = manager.EnqueueJob(
+            itemId,
+            "Already Done Episode",
+            "/media/done_ep.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest { TargetHeight = 1080, PreferredWorkerUrl = "http://worker-b:7865" });
+
+        // Worker A already finished this job ID earlier
+        worker.Jobs[job.Id] = new WorkerJobManifest
+        {
+            JobId = job.Id,
+            OutputPath = job.OutputPath,
+            State = "completed",
+            ProgressPercent = 99.5,
+            AvgFps = 42.3,
+            WorkerName = "Worker A",
+            WorkerUrl = "http://worker-a:7865"
+        };
+
+        await manager.ReconcileAndDispatchAsync();
+
+        UpscaleJob synced = manager.GetJob(job.Id)!;
+        Assert.Equal(UpscaleJobState.Completed, synced.State);
+        Assert.Equal(100.0, synced.ProgressPercent);
+        Assert.Equal(0.0, synced.EtaSeconds);
+        Assert.NotNull(synced.CompletedAtUtc);
+        Assert.True(synced.LibraryRefreshed);
+        Assert.Contains(itemId, refreshed);
+        Assert.Empty(worker.SubmittedRequests);
+    }
+
     public void Dispose()
     {
         try

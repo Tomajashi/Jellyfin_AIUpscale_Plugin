@@ -1071,6 +1071,19 @@ public class AIUpscaleController : ControllerBase
         return null;
     }
 
+    private ActionResult? TryAuthorizeBulkJobAction(out Guid? scopedUserId)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        if (!_jobManager.CanUserPreUpscale(userId, isAdmin) || (!isAdmin && userId == Guid.Empty))
+        {
+            scopedUserId = null;
+            return Forbid();
+        }
+
+        scopedUserId = isAdmin ? null : userId;
+        return null;
+    }
+
     /// <summary>
     /// Removes all failed and cancelled pre-upscaling jobs from the queue (and cleans their worker caches).
     /// Administrators clear all failed/cancelled jobs; non-admin permitted users clear only their own.
@@ -1081,21 +1094,68 @@ public class AIUpscaleController : ControllerBase
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> ClearFailedAndCancelledJobs(CancellationToken cancellationToken = default)
     {
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
-        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        ActionResult? authFailure = TryAuthorizeBulkJobAction(out Guid? scopedUserId);
+        if (authFailure is not null)
         {
-            return Forbid();
-        }
-
-        if (!isAdmin && userId == Guid.Empty)
-        {
-            return Forbid();
+            return authFailure;
         }
 
         int removed = await _jobManager
-            .ClearFailedAndCancelledJobsAsync(isAdmin ? null : userId, cancellationToken)
+            .ClearFailedAndCancelledJobsAsync(scopedUserId, cancellationToken)
             .ConfigureAwait(false);
         return Ok(new { removed });
+    }
+
+    /// <summary>
+    /// Removes all completed pre-upscaling jobs from history (cleaning temp worker caches while preserving upscaled video files).
+    /// Administrators clear all completed entries; non-admin permitted users clear only their own.
+    /// </summary>
+    [HttpDelete("Jobs/Completed")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<IActionResult> ClearCompletedJobs(CancellationToken cancellationToken = default)
+    {
+        ActionResult? authFailure = TryAuthorizeBulkJobAction(out Guid? scopedUserId);
+        if (authFailure is not null)
+        {
+            return authFailure;
+        }
+
+        int removed = await _jobManager
+            .ClearCompletedJobsAsync(scopedUserId, cancellationToken)
+            .ConfigureAwait(false);
+        return Ok(new { removed });
+    }
+
+    /// <summary>
+    /// Removes a single completed pre-upscaling job entry from history (preserving upscaled video files).
+    /// </summary>
+    [HttpDelete("Jobs/Completed/{jobId}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> RemoveCompletedJob(
+        [FromRoute] string jobId,
+        CancellationToken cancellationToken = default)
+    {
+        ActionResult? authFailure = TryAuthorizeJobMutation(jobId, out _, out _);
+        if (authFailure is not null)
+        {
+            return authFailure;
+        }
+
+        try
+        {
+            bool removed = await _jobManager.RemoveCompletedJobAsync(jobId, cancellationToken).ConfigureAwait(false);
+            return removed ? Ok(new { jobId, removed = true }) : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
     }
 
     /// <summary>
@@ -1110,19 +1170,14 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] bool deleteCache = false,
         CancellationToken cancellationToken = default)
     {
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
-        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        ActionResult? authFailure = TryAuthorizeBulkJobAction(out Guid? scopedUserId);
+        if (authFailure is not null)
         {
-            return Forbid();
-        }
-
-        if (!isAdmin && userId == Guid.Empty)
-        {
-            return Forbid();
+            return authFailure;
         }
 
         int stopped = await _jobManager
-            .CancelAllActiveJobsAsync(deleteCache, isAdmin ? null : userId, cancellationToken)
+            .CancelAllActiveJobsAsync(deleteCache, scopedUserId, cancellationToken)
             .ConfigureAwait(false);
         return Ok(new { stopped, deleteCache });
     }
@@ -1139,15 +1194,10 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] bool applyCurrentOptions = false,
         CancellationToken cancellationToken = default)
     {
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
-        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
+        ActionResult? authFailure = TryAuthorizeBulkJobAction(out Guid? scopedUserId);
+        if (authFailure is not null)
         {
-            return Forbid();
-        }
-
-        if (!isAdmin && userId == Guid.Empty)
-        {
-            return Forbid();
+            return authFailure;
         }
 
         Func<UpscaleJob, CancellationToken, Task<string?>>? modelResolver = null;
@@ -1187,7 +1237,7 @@ public class AIUpscaleController : ControllerBase
         }
 
         int resumed = await _jobManager
-            .ResumeAllJobsAsync(applyCurrentOptions, modelResolver, isAdmin ? null : userId, cancellationToken)
+            .ResumeAllJobsAsync(applyCurrentOptions, modelResolver, scopedUserId, cancellationToken)
             .ConfigureAwait(false);
         return Ok(new { resumed, applyCurrentOptions });
     }

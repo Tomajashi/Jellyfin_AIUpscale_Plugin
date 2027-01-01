@@ -875,6 +875,46 @@ public class AIUpscaleControllerSecurityTests : IDisposable
         Assert.Contains("53.1", hbJson, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task CompletedJobsEndpoints_EnforceOwnershipAndRejectNonCompletedRemoval()
+    {
+        User alice = CreateTestUser("alice");
+        User bob = CreateTestUser("bob");
+        User admin = CreateTestUser("admin");
+        Guid movieId = Guid.NewGuid();
+        var movie = new TestMovie(movieId, "Shared Movie", "/media/movies/shared.mkv", alice.Id, bob.Id, admin.Id);
+
+        var (controller, _, jobManager, _) = CreateHarness(
+            new Dictionary<Guid, BaseItem> { [movieId] = movie },
+            new Dictionary<Guid, User> { [alice.Id] = alice, [bob.Id] = bob, [admin.Id] = admin });
+
+        UpscaleJob aliceQueued = jobManager.EnqueueJob(movieId, "Alice Queued", "/media/movies/shared.mkv", alice.Id, new EnqueueJobRequest());
+        UpscaleJob aliceDone = jobManager.EnqueueJob(movieId, "Alice Done", "/media/movies/shared.mkv", alice.Id, new EnqueueJobRequest());
+        UpscaleJob bobDone = jobManager.EnqueueJob(movieId, "Bob Done", "/media/movies/shared.mkv", bob.Id, new EnqueueJobRequest());
+
+        await jobManager.ApplyWorkerEventAsync(new WorkerEventMessage { Event = "job_completed", JobId = aliceDone.Id, State = "completed" });
+        await jobManager.ApplyWorkerEventAsync(new WorkerEventMessage { Event = "job_completed", JobId = bobDone.Id, State = "completed" });
+
+        // Bob cannot remove Alice's completed job
+        SetUser(controller, bob.Id, isAdmin: false);
+        Assert.IsType<ForbidResult>(await controller.RemoveCompletedJob(aliceDone.Id, CancellationToken.None));
+
+        // Alice cannot remove her own non-completed job via Completed endpoint
+        SetUser(controller, alice.Id, isAdmin: false);
+        Assert.IsType<BadRequestObjectResult>(await controller.RemoveCompletedJob(aliceQueued.Id, CancellationToken.None));
+
+        // Alice can remove her own completed job
+        Assert.IsType<OkObjectResult>(await controller.RemoveCompletedJob(aliceDone.Id, CancellationToken.None));
+        Assert.Null(jobManager.GetJob(aliceDone.Id));
+        Assert.NotNull(jobManager.GetJob(bobDone.Id));
+
+        // Admin can clear remaining completed jobs across all users without touching queued jobs
+        SetUser(controller, admin.Id, isAdmin: true);
+        Assert.IsType<OkObjectResult>(await controller.ClearCompletedJobs(CancellationToken.None));
+        Assert.Null(jobManager.GetJob(bobDone.Id));
+        Assert.NotNull(jobManager.GetJob(aliceQueued.Id));
+    }
+
     private sealed class StubStatusHttpHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

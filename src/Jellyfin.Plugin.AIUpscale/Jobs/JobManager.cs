@@ -721,6 +721,76 @@ public sealed class JobManager
     }
 
     /// <summary>
+    /// Removes all completed pre-upscaling jobs from history (and cleans their temporary worker chunk caches
+    /// without touching the finalized upscaled output files).
+    /// When <paramref name="onlyForUserId"/> is provided, only completed jobs owned by that user are removed.
+    /// </summary>
+    public async Task<int> ClearCompletedJobsAsync(
+        Guid? onlyForUserId = null,
+        CancellationToken cancellationToken = default)
+    {
+        List<UpscaleJob> targets = _store.GetAll()
+            .Where(j =>
+                j.State == UpscaleJobState.Completed &&
+                (!onlyForUserId.HasValue || j.RequestedByUserId == onlyForUserId.Value))
+            .ToList();
+
+        int removed = 0;
+        foreach (UpscaleJob job in targets)
+        {
+            if (await DeleteCompletedJobRecordAsync(job, cancellationToken).ConfigureAwait(false))
+            {
+                removed++;
+            }
+        }
+
+        if (removed > 0)
+        {
+            _logger.LogInformation("Cleared {Count} completed pre-upscale job(s) from history.", removed);
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// Removes a single completed pre-upscaling job from history (and cleans its temporary worker chunk cache
+    /// without touching the finalized upscaled output file).
+    /// </summary>
+    public async Task<bool> RemoveCompletedJobAsync(
+        string jobId,
+        CancellationToken cancellationToken = default)
+    {
+        UpscaleJob? job = _store.GetById(jobId);
+        if (job is null)
+        {
+            return false;
+        }
+
+        if (job.State != UpscaleJobState.Completed)
+        {
+            throw new InvalidOperationException("Only completed jobs can be removed from completed history.");
+        }
+
+        return await DeleteCompletedJobRecordAsync(job, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> DeleteCompletedJobRecordAsync(
+        UpscaleJob job,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _worker.DeleteWorkerCacheAsync(job.Id, job.WorkerUrl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Worker cache cleanup skipped while removing completed job {JobId}.", job.Id);
+        }
+
+        return _store.Delete(job.Id);
+    }
+
+    /// <summary>
     /// Stops and cancels all non-terminal jobs (queued, processing, paused, interrupted, muxing).
     /// Queued jobs are marked cancelled first so stopping active jobs never dispatches another queued item.
     /// </summary>
@@ -1370,8 +1440,10 @@ public sealed class JobManager
                 {
                     // Do not let a stale terminal/paused worker record or old-worker record overwrite a job
                     // that was just resumed, retried, or reassigned locally; Step 2 will dispatch it.
+                    // Always accept a remote Completed state so already-completed jobs immediately transfer.
                     UpscaleJobState remoteState = UpscaleJob.ParseWorkerState(remote.State);
                     if (job.State == UpscaleJobState.Queued &&
+                        remoteState != UpscaleJobState.Completed &&
                         (remoteState is UpscaleJobState.Cancelled or UpscaleJobState.Failed or UpscaleJobState.Paused ||
                          (!string.IsNullOrWhiteSpace(job.PreferredWorkerUrl) &&
                           !string.IsNullOrWhiteSpace(remote.WorkerUrl) &&
@@ -1753,9 +1825,14 @@ public sealed class JobManager
                 string.Equals(c.Status, "done", StringComparison.OrdinalIgnoreCase));
         }
 
-        if (job.State == UpscaleJobState.Completed && !job.CompletedAtUtc.HasValue)
+        if (job.State == UpscaleJobState.Completed)
         {
-            job.CompletedAtUtc = DateTime.UtcNow;
+            job.ProgressPercent = 100.0;
+            job.EtaSeconds = 0.0;
+            if (!job.CompletedAtUtc.HasValue)
+            {
+                job.CompletedAtUtc = DateTime.UtcNow;
+            }
         }
     }
 

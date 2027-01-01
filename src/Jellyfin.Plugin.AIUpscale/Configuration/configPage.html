@@ -1176,6 +1176,84 @@
         color: rgba(255, 255, 255, 0.45);
       }
 
+      /* Queue inner sub-tabs (Active Queue / Completed) */
+      #AIUpscaleConfigPage .aiu-subtabs {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: var(--aiu-gap);
+      }
+      #AIUpscaleConfigPage .aiu-subtab-btn {
+        appearance: none;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 8px;
+        color: rgba(255, 255, 255, 0.74);
+        font-family: inherit;
+        font-size: clamp(0.84em, 0.8em + 0.14vw, 0.94em);
+        font-weight: 500;
+        padding: clamp(7px, 0.75vw, 10px) clamp(12px, 1.2vw, 16px);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        transition: color 0.18s, border-color 0.18s, background 0.18s;
+      }
+      #AIUpscaleConfigPage .aiu-subtab-btn:hover {
+        color: #fff;
+        background: rgba(255, 255, 255, 0.07);
+        border-color: rgba(255, 255, 255, 0.2);
+      }
+      #AIUpscaleConfigPage .aiu-subtab-btn.is-active {
+        color: #66d2f7;
+        background: rgba(0, 164, 220, 0.16);
+        border-color: rgba(0, 164, 220, 0.5);
+        font-weight: 600;
+      }
+      #AIUpscaleConfigPage .aiu-subtab-btn.is-completed-tab.is-active {
+        color: #6ee787;
+        background: rgba(76, 175, 80, 0.16);
+        border-color: rgba(76, 175, 80, 0.5);
+      }
+      #AIUpscaleConfigPage .aiu-tab-count.is-ok {
+        background: rgba(76, 175, 80, 0.2);
+        color: #6ee787;
+      }
+      #AIUpscaleConfigPage .aiu-subtab-panel {
+        display: none;
+      }
+      #AIUpscaleConfigPage .aiu-subtab-panel.is-active {
+        display: block;
+      }
+      #AIUpscaleConfigPage .aiu-completed-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      #AIUpscaleConfigPage .aiu-completed-search {
+        min-width: min(100%, 220px);
+        flex: 1 1 240px;
+        max-width: 380px;
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(0, 0, 0, 0.35);
+        color: #f1f5f9;
+        font-family: inherit;
+        font-size: 0.88em;
+        box-sizing: border-box;
+      }
+      #AIUpscaleConfigPage .aiu-completed-summary {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
       /* Container-query responsive scaling (adapts to available content width even with Jellyfin's sidebar open) */
       @container aiu-main (min-width: 1450px) {
         #AIUpscaleConfigPage .aiu-filter-grid {
@@ -2040,129 +2118,194 @@
 
           <!-- TAB 7: QUEUE -->
           <div class="aiu-tab-panel" id="TabPanelQueue" role="tabpanel" aria-labelledby="TabBtnQueue" data-panel="queue">
-            <div class="aiu-section">
-              <div class="aiu-section-header">
-                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-                  <h3 class="aiu-section-title">Active &amp; Recent Pre-Upscale Jobs</h3>
-                  <span id="QueueWorkerFilterBadge" class="aiu-worker-filter-pill" style="display:none;">
-                    <span id="QueueWorkerFilterText"></span>
-                    <button id="QueueWorkerFilterClearBtn" type="button" style="background:none; border:none; color:inherit; font-weight:700; cursor:pointer; padding:0 2px;" title="Show all workers">×</button>
-                  </span>
+            <div class="aiu-subtabs" role="tablist" aria-label="Queue Sections">
+              <button type="button" role="tab" class="aiu-subtab-btn is-active" id="QueueSubTabActiveBtn" data-queue-subtab="active" aria-selected="true" aria-controls="QueueSubPanelActive">
+                <span>Active Queue</span>
+                <span class="aiu-tab-count" id="QueueSubCountActive">0</span>
+              </button>
+              <button type="button" role="tab" class="aiu-subtab-btn is-completed-tab" id="QueueSubTabCompletedBtn" data-queue-subtab="completed" aria-selected="false" aria-controls="QueueSubPanelCompleted">
+                <span>Completed</span>
+                <span class="aiu-tab-count is-ok" id="QueueSubCountCompleted">0</span>
+              </button>
+            </div>
+
+            <div class="aiu-subtab-panel is-active" id="QueueSubPanelActive" role="tabpanel" aria-labelledby="QueueSubTabActiveBtn" data-queue-panel="active">
+              <div class="aiu-section">
+                <div class="aiu-section-header">
+                  <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <h3 class="aiu-section-title">Active Pre-Upscale Queue</h3>
+                    <span id="QueueWorkerFilterBadge" class="aiu-worker-filter-pill" style="display:none;">
+                      <span id="QueueWorkerFilterText"></span>
+                      <button id="QueueWorkerFilterClearBtn" type="button" style="background:none; border:none; color:inherit; font-weight:700; cursor:pointer; padding:0 2px;" title="Show all workers">×</button>
+                    </span>
+                  </div>
+                  <div class="aiu-actions">
+                    <button id="ResumeAllJobsBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" disabled title="Resume all paused, interrupted, cancelled, and failed jobs using each job's saved settings and chunk cache">
+                      <span>Resume All</span>
+                    </button>
+                    <button id="StopAllJobsBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Stop and cancel all active, paused, and queued jobs">
+                      <span>Stop All</span>
+                    </button>
+                    <button id="ClearQueueBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Delete all Failed and Cancelled jobs from the queue">
+                      <span>Clear Failed / Cancelled</span>
+                    </button>
+                    <button id="RefreshJobsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                      <span>Refresh Queue</span>
+                    </button>
+                  </div>
                 </div>
-                <div class="aiu-actions">
-                  <button id="ResumeAllJobsBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" disabled title="Resume all paused, interrupted, cancelled, and failed jobs using each job's saved settings and chunk cache">
-                    <span>Resume All</span>
-                  </button>
-                  <button id="StopAllJobsBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Stop and cancel all active, paused, and queued jobs">
-                    <span>Stop All</span>
-                  </button>
-                  <button id="ClearQueueBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Delete all Failed and Cancelled jobs from the queue">
-                    <span>Clear Failed / Cancelled</span>
-                  </button>
-                  <button id="RefreshJobsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
-                    <span>Refresh Queue</span>
-                  </button>
+                <div id="QueueWorkerBoard" class="aiu-worker-board" style="display:none;" aria-label="Live worker activity"></div>
+                <div id="QueueSplitBar" class="aiu-queue-split-bar" style="display:none;">
+                  <div class="aiu-queue-split-summary" id="QueueSplitSummary"></div>
+                  <div class="aiu-actions">
+                    <select id="QueueSplitModeSelect" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Queue split strategy">
+                      <option value="split_balanced">Split Evenly (Balanced)</option>
+                      <option value="split_round_robin">Split Round-Robin (Alternating)</option>
+                      <option value="split_weighted">Split Weighted (By Capacity)</option>
+                      <option value="priority_fill">Priority Spillover</option>
+                      <option value="single_worker">Single Batch Host</option>
+                    </select>
+                    <button id="SplitQueueNowBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Split all queued jobs across eligible batch workers right now">
+                      <span>Split Queue Across Workers</span>
+                    </button>
+                    <button id="ClearQueuePinsBtn" is="emby-button" type="button" class="raised aiu-btn-sm" title="Clear per-job worker assignments back to automatic dispatch">
+                      <span>Reset to Auto</span>
+                    </button>
+                  </div>
+                </div>
+                <div id="QueueReassignBar" class="aiu-queue-reassign-bar">
+                  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
+                    <strong style="font-size:0.9em;">Reassign Work:</strong>
+                    <span class="fieldDescription" id="QueueReassignScopeLabel">Move queued jobs to another worker (or change any job's worker individually below, including running jobs).</span>
+                  </div>
+                  <div class="aiu-actions">
+                    <select id="QueueReassignTargetWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Target worker for bulk reassignment">
+                      <option value="">Auto (Split Across Batch Workers)</option>
+                    </select>
+                    <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.84em; cursor:pointer; color:rgba(255,255,255,0.82);" title="Also stop and migrate currently running jobs to the chosen worker (chunk cache is preserved)">
+                      <input type="checkbox" id="QueueReassignIncludeActive" />
+                      <span>Include running</span>
+                    </label>
+                    <button id="QueueReassignBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Reassign matching jobs to the selected worker">
+                      <span>Reassign Jobs</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="aiu-status-banner aiu-status-info" id="QueueSplitFeedback" style="display:none;">
+                  <span class="aiu-status-dot"></span>
+                  <span id="QueueSplitFeedbackText"></span>
+                </div>
+                <div class="aiu-table-wrap">
+                  <table class="aiu-table aiu-queue-table">
+                    <thead>
+                      <tr>
+                        <th>Item</th>
+                        <th>Model / Target</th>
+                        <th>Worker</th>
+                        <th>State</th>
+                        <th>FPS</th>
+                        <th>Progress</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="JobsTableBody">
+                      <tr><td colspan="7" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
+                    </tbody>
+                  </table>
                 </div>
               </div>
-              <div id="QueueWorkerBoard" class="aiu-worker-board" style="display:none;" aria-label="Live worker activity"></div>
-              <div id="QueueSplitBar" class="aiu-queue-split-bar" style="display:none;">
-                <div class="aiu-queue-split-summary" id="QueueSplitSummary"></div>
-                <div class="aiu-actions">
-                  <select id="QueueSplitModeSelect" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Queue split strategy">
-                    <option value="split_balanced">Split Evenly (Balanced)</option>
-                    <option value="split_round_robin">Split Round-Robin (Alternating)</option>
-                    <option value="split_weighted">Split Weighted (By Capacity)</option>
-                    <option value="priority_fill">Priority Spillover</option>
-                    <option value="single_worker">Single Batch Host</option>
-                  </select>
-                  <button id="SplitQueueNowBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Split all queued jobs across eligible batch workers right now">
-                    <span>Split Queue Across Workers</span>
-                  </button>
-                  <button id="ClearQueuePinsBtn" is="emby-button" type="button" class="raised aiu-btn-sm" title="Clear per-job worker assignments back to automatic dispatch">
-                    <span>Reset to Auto</span>
-                  </button>
+
+              <div class="aiu-card" id="WorkerCacheSection" style="margin-top: 16px;">
+                <div class="aiu-section-header">
+                  <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <h3 class="aiu-section-title" style="margin:0;">Worker Cache Recovery (Manual Resume)</h3>
+                    <span id="WorkerCacheSummaryPill" class="aiu-pill aiu-pill-muted">Not scanned</span>
+                  </div>
+                  <div class="aiu-actions">
+                    <select id="CacheFilterWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Filter worker cache by worker">
+                      <option value="">All Workers</option>
+                    </select>
+                    <button id="ScanWorkerCachesBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Inspect cached job manifests and chunks across every configured worker">
+                      <span>Scan All Worker Caches</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div id="QueueReassignBar" class="aiu-queue-reassign-bar">
-                <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
-                  <strong style="font-size:0.9em;">Reassign Work:</strong>
-                  <span class="fieldDescription" id="QueueReassignScopeLabel">Move queued jobs to another worker (or change any job's worker individually below, including running jobs).</span>
+                <div class="fieldDescription" style="margin-bottom: 12px;">
+                  Browse cached job folders stored on every worker's disk—including paused, interrupted, cancelled, or orphaned jobs after updates or restarts—and manually resume any entry with its exact saved model, resolution, and encoding settings.
                 </div>
-                <div class="aiu-actions">
-                  <select id="QueueReassignTargetWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Target worker for bulk reassignment">
-                    <option value="">Auto (Split Across Batch Workers)</option>
-                  </select>
-                  <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.84em; cursor:pointer; color:rgba(255,255,255,0.82);" title="Also stop and migrate currently running jobs to the chosen worker (chunk cache is preserved)">
-                    <input type="checkbox" id="QueueReassignIncludeActive" />
-                    <span>Include running</span>
-                  </label>
-                  <button id="QueueReassignBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Reassign matching jobs to the selected worker">
-                    <span>Reassign Jobs</span>
-                  </button>
+                <div class="aiu-status-banner aiu-status-info" id="WorkerCacheFeedback" style="display:none;">
+                  <span class="aiu-status-dot"></span>
+                  <span id="WorkerCacheFeedbackText"></span>
                 </div>
-              </div>
-              <div class="aiu-status-banner aiu-status-info" id="QueueSplitFeedback" style="display:none;">
-                <span class="aiu-status-dot"></span>
-                <span id="QueueSplitFeedbackText"></span>
-              </div>
-              <div class="aiu-table-wrap">
-                <table class="aiu-table aiu-queue-table">
-                  <thead>
-                    <tr>
-                      <th>Item</th>
-                      <th>Model / Target</th>
-                      <th>Worker</th>
-                      <th>State</th>
-                      <th>FPS</th>
-                      <th>Progress</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="JobsTableBody">
-                    <tr><td colspan="7" class="aiu-empty">No pre-upscale jobs queued yet.</td></tr>
-                  </tbody>
-                </table>
+                <div class="aiu-table-wrap">
+                  <table class="aiu-table aiu-queue-table">
+                    <thead>
+                      <tr>
+                        <th>Worker</th>
+                        <th>Item / Cache</th>
+                        <th>Saved Settings</th>
+                        <th>State</th>
+                        <th>Progress / Size</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="WorkerCacheTableBody">
+                      <tr><td colspan="6" class="aiu-empty">Click "Scan All Worker Caches" to inspect resumable chunk caches across your workers.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
 
-            <div class="aiu-card" id="WorkerCacheSection" style="margin-top: 16px;">
-              <div class="aiu-section-header">
-                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-                  <h3 class="aiu-section-title" style="margin:0;">Worker Cache Recovery (Manual Resume)</h3>
-                  <span id="WorkerCacheSummaryPill" class="aiu-pill aiu-pill-muted">Not scanned</span>
+            <div class="aiu-subtab-panel" id="QueueSubPanelCompleted" role="tabpanel" aria-labelledby="QueueSubTabCompletedBtn" data-queue-panel="completed">
+              <div class="aiu-section">
+                <div class="aiu-section-header">
+                  <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <h3 class="aiu-section-title">Completed Works</h3>
+                    <span id="CompletedSummaryPill" class="aiu-pill aiu-pill-ok">0 completed</span>
+                  </div>
+                  <div class="aiu-actions">
+                    <button id="ClearCompletedJobsBtn" is="emby-button" type="button" class="raised button-delete aiu-btn-sm" disabled title="Remove all completed job entries from history (upscaled media files are kept intact)">
+                      <span>Clear Completed</span>
+                    </button>
+                    <button id="RefreshCompletedJobsBtn" is="emby-button" type="button" class="raised aiu-btn-sm">
+                      <span>Refresh</span>
+                    </button>
+                  </div>
                 </div>
-                <div class="aiu-actions">
-                  <select id="CacheFilterWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Filter worker cache by worker">
-                    <option value="">All Workers</option>
-                  </select>
-                  <button id="ScanWorkerCachesBtn" is="emby-button" type="button" class="raised button-submit aiu-btn-sm" title="Inspect cached job manifests and chunks across every configured worker">
-                    <span>Scan All Worker Caches</span>
-                  </button>
+                <div class="fieldDescription" style="margin-bottom: 12px;">
+                  All finished pre-upscale jobs are automatically transferred here once completed. Removing entries clears only history records and temporary chunk caches—your upscaled video files are never deleted.
                 </div>
-              </div>
-              <div class="fieldDescription" style="margin-bottom: 12px;">
-                Browse cached job folders stored on every worker's disk—including paused, interrupted, cancelled, or orphaned jobs after updates or restarts—and manually resume any entry with its exact saved model, resolution, and encoding settings.
-              </div>
-              <div class="aiu-status-banner aiu-status-info" id="WorkerCacheFeedback" style="display:none;">
-                <span class="aiu-status-dot"></span>
-                <span id="WorkerCacheFeedbackText"></span>
-              </div>
-              <div class="aiu-table-wrap">
-                <table class="aiu-table aiu-queue-table">
-                  <thead>
-                    <tr>
-                      <th>Worker</th>
-                      <th>Item / Cache</th>
-                      <th>Saved Settings</th>
-                      <th>State</th>
-                      <th>Progress / Size</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="WorkerCacheTableBody">
-                    <tr><td colspan="6" class="aiu-empty">Click "Scan All Worker Caches" to inspect resumable chunk caches across your workers.</td></tr>
-                  </tbody>
-                </table>
+                <div class="aiu-completed-toolbar">
+                  <div class="aiu-actions" style="flex: 1 1 300px;">
+                    <input id="CompletedSearchInput" type="text" class="aiu-completed-search" placeholder="Filter by title, model, codec, or output file..." aria-label="Filter completed works" />
+                    <select id="CompletedFilterWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Filter completed works by worker">
+                      <option value="">All Workers</option>
+                    </select>
+                  </div>
+                  <div id="CompletedSummaryStats" class="aiu-completed-summary"></div>
+                </div>
+                <div class="aiu-status-banner aiu-status-ok" id="CompletedFeedback" style="display:none;">
+                  <span class="aiu-status-dot"></span>
+                  <span id="CompletedFeedbackText"></span>
+                </div>
+                <div class="aiu-table-wrap">
+                  <table class="aiu-table aiu-queue-table">
+                    <thead>
+                      <tr>
+                        <th>Item / Output</th>
+                        <th>Model / Target</th>
+                        <th>Worker</th>
+                        <th>Avg FPS</th>
+                        <th>Completed</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="CompletedJobsTableBody">
+                      <tr><td colspan="6" class="aiu-empty">No completed pre-upscale works yet.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </div>

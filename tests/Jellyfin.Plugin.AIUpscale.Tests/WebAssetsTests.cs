@@ -140,6 +140,17 @@ public class WebAssetsTests
         Assert.Contains("id=\"ScanModelScale\"", html);
         Assert.Contains("id=\"PreferredRealtimeWorkerUrl\"", html);
         Assert.Contains("PreferredRealtimeWorkerUrl", js);
+        Assert.Contains("id=\"QueueSubTabActiveBtn\"", html);
+        Assert.Contains("id=\"QueueSubTabCompletedBtn\"", html);
+        Assert.Contains("id=\"QueueSubPanelActive\"", html);
+        Assert.Contains("id=\"QueueSubPanelCompleted\"", html);
+        Assert.Contains("id=\"CompletedJobsTableBody\"", html);
+        Assert.Contains("id=\"ClearCompletedJobsBtn\"", html);
+        Assert.Contains("id=\"CompletedSearchInput\"", html);
+        Assert.Contains("id=\"CompletedFilterWorker\"", html);
+        Assert.Contains("activateQueueSubTab(", js);
+        Assert.Contains("renderCompletedJobsTable(", js);
+        Assert.Contains("AIUpscale/Jobs/Completed", js);
         Assert.Contains("<th>FPS</th>", html);
         Assert.Contains("formatJobFpsBadge(", js);
 
