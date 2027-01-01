@@ -6,6 +6,7 @@ const AIUpscaleConfig = {
 export default function (view) {
   let savedAnimationModelId = 'auto';
   let savedLiveActionModelId = 'auto';
+  let savedPreferredRealtimeWorkerUrl = '';
   let configuredWorkers = [];
   let lastWorkerStatuses = [];
   let lastGpuList = [];
@@ -25,6 +26,15 @@ export default function (view) {
   const selectedScanIds = new Set();
   let searchDebounceTimer = null;
   let activePreviewItem = null;
+
+  function normalizeWorkerUrl(url) {
+    return String(url || '').trim().toLowerCase().replace(/\/+$/, '');
+  }
+
+  function isJobRunning(jobOrState) {
+    const s = typeof jobOrState === 'string' ? jobOrState : jobOrState?.State;
+    return s === 'Analyzing' || s === 'Processing' || s === 'Muxing' || s === 'Finalizing';
+  }
 
   function extractErrorMessage(err) {
     if (err && typeof err === 'object') {
@@ -126,9 +136,7 @@ export default function (view) {
         return;
       }
 
-      const hasLiveWork = lastJobsList.some((j) =>
-        ['Queued', 'Analyzing', 'Processing', 'Muxing', 'Finalizing'].includes(j.State)
-      );
+      const hasLiveWork = lastJobsList.some((j) => j.State === 'Queued' || isJobRunning(j));
 
       if (workersActive) {
         refreshJobs();
@@ -376,6 +384,7 @@ export default function (view) {
       view.querySelector('#RealtimeEnabled').checked = config.RealtimeEnabled !== false;
       view.querySelector('#MaxRealtimeSessions').value = config.MaxRealtimeSessions || 1;
       view.querySelector('#RealtimeCodec').value = config.RealtimeCodec || 'h264_nvenc';
+      savedPreferredRealtimeWorkerUrl = String(config.PreferredRealtimeWorkerUrl || '').trim().replace(/\/+$/, '');
       const animFrameModeEl = view.querySelector('#AnimationRealtimeFrameMode');
       if (animFrameModeEl) {
         animFrameModeEl.value = config.AnimationRealtimeFrameMode || 'auto';
@@ -521,7 +530,7 @@ export default function (view) {
     const statusByUrl = new Map();
     (lastWorkerStatuses || []).forEach((s) => {
       if (s && s.Url) {
-        statusByUrl.set(String(s.Url).toLowerCase().replace(/\/+$/, ''), s);
+        statusByUrl.set(normalizeWorkerUrl(s.Url), s);
       }
     });
 
@@ -529,7 +538,7 @@ export default function (view) {
       return configuredWorkers
         .filter((w) => w.Enabled && w.Url)
         .map((w) => {
-          const norm = String(w.Url).toLowerCase().replace(/\/+$/, '');
+          const norm = normalizeWorkerUrl(w.Url);
           const live = statusByUrl.get(norm);
           return {
             ...w,
@@ -574,8 +583,8 @@ export default function (view) {
       selectedValue = '',
       runningWorkerUrl = '',
     } = opts;
-    const normRunning = runningWorkerUrl ? String(runningWorkerUrl).toLowerCase().replace(/\/+$/, '') : '';
-    const normSelected = selectedValue ? String(selectedValue).toLowerCase().replace(/\/+$/, '') : '';
+    const normRunning = normalizeWorkerUrl(runningWorkerUrl);
+    const normSelected = normalizeWorkerUrl(selectedValue);
 
     selectEl.innerHTML = '';
     if (includeAuto) {
@@ -655,6 +664,45 @@ export default function (view) {
     }
     if (reassignBtn) {
       reassignBtn.disabled = batchWorkers.length === 0;
+    }
+
+    // Real-Time Preferred Worker dropdown (Upscaling tab)
+    const prefRtSel = view.querySelector('#PreferredRealtimeWorkerUrl');
+    if (prefRtSel) {
+      const currentVal = prefRtSel.options.length > 1
+        ? (prefRtSel.value || savedPreferredRealtimeWorkerUrl || '')
+        : (savedPreferredRealtimeWorkerUrl || '');
+      const normCurrent = normalizeWorkerUrl(currentVal);
+      prefRtSel.innerHTML = '';
+
+      const autoOpt = document.createElement('option');
+      autoOpt.value = '';
+      autoOpt.textContent = 'Auto (Lowest Latency Available RT Worker)';
+      prefRtSel.appendChild(autoOpt);
+
+      let matchedVal = '';
+      enabledWorkers.forEach((w) => {
+        const url = String(w.Url || '').trim().replace(/\/+$/, '');
+        if (!url) return;
+        const norm = url.toLowerCase();
+        const opt = document.createElement('option');
+        opt.value = url;
+        const gpuTxt = Array.isArray(w.GpuNames) && w.GpuNames.length > 0 ? ` · ${w.GpuNames[0]}` : '';
+        const rtCapTxt = w.MaxRealtimeSessions > 0 ? ` · max ${w.MaxRealtimeSessions} RT` : '';
+        const offlineTxt = w.Online === false ? ' [Offline]' : '';
+        if (!w.AllowRealtime) {
+          opt.disabled = true;
+          opt.textContent = `${w.Name} (Batch Only — RT Disabled)`;
+        } else {
+          opt.textContent = `${w.Name}${gpuTxt}${rtCapTxt}${offlineTxt}`;
+        }
+        if (normCurrent && norm === normCurrent && !opt.disabled) {
+          matchedVal = url;
+        }
+        prefRtSel.appendChild(opt);
+      });
+
+      prefRtSel.value = matchedVal;
     }
 
     // Scanner Target Worker dropdown (always visible so user can pick which worker handles scanned media)
@@ -740,8 +788,7 @@ export default function (view) {
         refreshAll(true);
       })
       .catch((err) => {
-        Dashboard.hideLoadingMsg();
-        Dashboard.alert(`Failed to save worker pool: ${err?.message || err}`);
+        showGlobalActionError('Save worker pool', err);
       });
   }
 
@@ -960,9 +1007,7 @@ export default function (view) {
     const nodes = lastWorkerStatuses || [];
     const totalCount = nodes.length;
     const onlineCount = nodes.filter((n) => n.Enabled !== false && n.Online).length;
-    const activeBatchTotal = (lastJobsList || []).filter((j) =>
-      ['Analyzing', 'Processing', 'Muxing', 'Finalizing'].includes(j.State)
-    ).length;
+    const activeBatchTotal = (lastJobsList || []).filter((j) => isJobRunning(j)).length;
     const activeRtTotal = (lastRealtimeSessions || []).length;
 
     if (tabCount) {
@@ -988,27 +1033,26 @@ export default function (view) {
     const selectorWorkers = getEffectiveWorkersForSelectors();
 
     nodes.forEach((n) => {
-      const normUrl = String(n.Url || '').toLowerCase().replace(/\/+$/, '');
+      const normUrl = normalizeWorkerUrl(n.Url);
       const poolIdx = isExplicitPool
-        ? configuredWorkers.findIndex((w) => String(w.Url || '').toLowerCase().replace(/\/+$/, '') === normUrl)
+        ? configuredWorkers.findIndex((w) => normalizeWorkerUrl(w.Url) === normUrl)
         : -1;
       const isDisabled = n.Enabled === false;
       const isRtOnly = Boolean(n.AllowRealtime && !n.AllowBatch);
       const isBatchOnly = Boolean(!n.AllowRealtime && n.AllowBatch);
 
       const activeJobs = (lastJobsList || []).filter((j) =>
-        ['Analyzing', 'Processing', 'Muxing', 'Finalizing'].includes(j.State) &&
-        String(j.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normUrl
+        isJobRunning(j) && normalizeWorkerUrl(j.WorkerUrl) === normUrl
       );
       const queuedJobs = (lastJobsList || []).filter((j) =>
         ['Queued', 'Interrupted', 'Paused'].includes(j.State) &&
-        String(j.PreferredWorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normUrl
+        normalizeWorkerUrl(j.PreferredWorkerUrl) === normUrl
       );
       const workerSessions = (lastRealtimeSessions || []).filter((s) =>
-        String(s.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normUrl
+        normalizeWorkerUrl(s.WorkerUrl) === normUrl
       );
       const workerGpus = (lastGpuList || []).filter((g) => {
-        const gUrl = String(g.worker_url || '').toLowerCase().replace(/\/+$/, '');
+        const gUrl = normalizeWorkerUrl(g.worker_url);
         if (gUrl) return gUrl === normUrl;
         return String(g.worker_name || '').toLowerCase() === String(n.Name || '').toLowerCase();
       });
@@ -1206,10 +1250,17 @@ export default function (view) {
         workerSessions.forEach((s) => {
           const rtDiv = document.createElement('div');
           rtDiv.className = 'aiu-worker-rt-item';
+          const rtFps = Number(s.ServiceFps || s.AvgFps || 0);
+          const rtFpsPill = rtFps > 0
+            ? `<span class="aiu-fps-pill ${rtFps >= Number(s.SourceFps || 24) ? 'is-fast' : 'is-live'}">${rtFps.toFixed(1)} FPS</span>`
+            : '';
           rtDiv.innerHTML = `
             <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
               <strong>Live Real-Time Stream</strong>
-              <span class="aiu-pill aiu-pill-rt">${escapeHtml(s.OutputWidth || '?')}×${escapeHtml(s.OutputHeight || '?')}</span>
+              <span style="display:inline-flex; align-items:center; gap:6px;">
+                ${rtFpsPill}
+                <span class="aiu-pill aiu-pill-rt">${escapeHtml(s.OutputWidth || '?')}×${escapeHtml(s.OutputHeight || '?')}</span>
+              </span>
             </div>
             <div class="fieldDescription" style="margin-top:3px;">${escapeHtml(s.ModelId || 'auto')} · ${escapeHtml(s.Codec || '')} (${escapeHtml(s.Precision || 'auto')})</div>`;
           progressBody.appendChild(rtDiv);
@@ -1545,19 +1596,7 @@ export default function (view) {
             promoteBtn.className = 'raised emby-button aiu-btn-sm';
             promoteBtn.textContent = 'Add to Pool';
             promoteBtn.title = 'Add this primary worker as the first entry in your multi-host pool so you can add secondary hosts alongside it';
-            promoteBtn.addEventListener('click', () => {
-              configuredWorkers = [normalizeWorkerEntry({
-                Name: 'Primary Worker',
-                Url: view.querySelector('#WorkerUrl')?.value?.trim() || n.Url,
-                ApiKey: view.querySelector('#WorkerApiKey')?.value || '',
-                Priority: 0,
-                MaxConcurrentJobs: parseInt(view.querySelector('#MaxConcurrentJobs')?.value, 10) || 1,
-                AllowRealtime: true,
-                AllowBatch: true,
-                Enabled: true,
-              })];
-              persistConfiguredWorkers();
-            });
+            promoteBtn.addEventListener('click', () => promotePrimaryIntoPool());
             actionsCell.appendChild(promoteBtn);
           }
 
@@ -1804,22 +1843,7 @@ export default function (view) {
             actionsCell.appendChild(btn);
           };
 
-          const showActionError = (action, err) => {
-            Dashboard.hideLoadingMsg();
-            let detail = 'Request failed';
-            if (err && typeof err === 'object') {
-              if (err.responseJSON && (err.responseJSON.error || err.responseJSON.detail)) {
-                detail = err.responseJSON.error || err.responseJSON.detail;
-              } else if (err.statusText) {
-                detail = `${err.status || ''} ${err.statusText}`.trim();
-              } else if (err.message) {
-                detail = err.message;
-              }
-            } else if (err) {
-              detail = String(err);
-            }
-            Dashboard.alert(`${action} failed for ${spec.name}: ${detail}`);
-          };
+          const showActionError = (action, err) => showGlobalActionError(`${action} (${spec.name})`, err);
 
           if (!spec.builtin && !m.installed) {
             addModelBtn('Install', 'button-submit', () => {
@@ -1882,7 +1906,7 @@ export default function (view) {
   function jobStatePill(state) {
     const s = String(state || 'Unknown');
     if (s === 'Completed') return `<span class="aiu-pill aiu-pill-ok">${escapeHtml(s)}</span>`;
-    if (s === 'Processing' || s === 'Analyzing' || s === 'Muxing' || s === 'Finalizing') {
+    if (isJobRunning(s)) {
       return `<span class="aiu-pill aiu-pill-info">${escapeHtml(s)}</span>`;
     }
     if (s === 'Failed' || s === 'Cancelled') return `<span class="aiu-pill aiu-pill-err">${escapeHtml(s)}</span>`;
@@ -1916,15 +1940,15 @@ export default function (view) {
 
   function formatJobFpsBadge(job) {
     const fps = Number(job?.AvgFps || 0);
-    const isRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(job?.State);
+    const running = isJobRunning(job);
     if (fps > 0) {
-      if (isRunning) {
+      if (running) {
         const cls = fps >= 24 ? 'is-fast' : 'is-live';
         return `<span class="aiu-fps-pill ${cls}" title="Live upscaling throughput">${fps.toFixed(1)} FPS</span>`;
       }
       return `<span class="aiu-fps-pill is-avg" title="Average upscaling throughput">${fps.toFixed(1)} FPS</span>`;
     }
-    if (isRunning) {
+    if (running) {
       return '<span class="aiu-fps-pill is-warming" title="Measuring live FPS">0.0 FPS</span>';
     }
     return '<span class="aiu-fps-pill is-idle" title="No FPS recorded yet">—</span>';
@@ -1939,7 +1963,7 @@ export default function (view) {
     const jobList = jobs || [];
     const statusByUrl = new Map();
     (lastWorkerStatuses || []).forEach((s) => {
-      if (s && s.Url) statusByUrl.set(String(s.Url).toLowerCase().replace(/\/+$/, ''), s);
+      if (s && s.Url) statusByUrl.set(normalizeWorkerUrl(s.Url), s);
     });
 
     const hosts = [];
@@ -1949,7 +1973,7 @@ export default function (view) {
       : (lastWorkerStatuses || []).filter((s) => s.Enabled !== false);
 
     sourceList.forEach((w) => {
-      const normUrl = String(w.Url || '').toLowerCase().replace(/\/+$/, '');
+      const normUrl = normalizeWorkerUrl(w.Url);
       if (!normUrl || seenUrls.has(normUrl)) return;
       seenUrls.add(normUrl);
       const live = statusByUrl.get(normUrl);
@@ -2003,12 +2027,11 @@ export default function (view) {
 
     hosts.forEach((h) => {
       const activeJobs = jobList.filter((j) =>
-        ['Analyzing', 'Processing', 'Muxing', 'Finalizing'].includes(j.State) &&
-        String(j.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === h.NormUrl
+        isJobRunning(j) && normalizeWorkerUrl(j.WorkerUrl) === h.NormUrl
       );
       const queuedForHost = jobList.filter((j) =>
         ['Queued', 'Interrupted', 'Paused'].includes(j.State) &&
-        String(j.PreferredWorkerUrl || '').toLowerCase().replace(/\/+$/, '') === h.NormUrl
+        normalizeWorkerUrl(j.PreferredWorkerUrl) === h.NormUrl
       );
 
       const isRtOnly = h.AllowRealtime && !h.AllowBatch;
@@ -2108,11 +2131,11 @@ export default function (view) {
   }
 
   function reassignSingleJobWorker(job, targetWorkerUrl) {
-    const wasRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(job.State);
+    const wasRunning = isJobRunning(job);
     const workers = getEffectiveWorkersForSelectors();
-    const normTarget = targetWorkerUrl ? String(targetWorkerUrl).toLowerCase().replace(/\/+$/, '') : '';
+    const normTarget = normalizeWorkerUrl(targetWorkerUrl);
     const targetWorker = normTarget
-      ? workers.find((w) => String(w.Url || '').toLowerCase().replace(/\/+$/, '') === normTarget)
+      ? workers.find((w) => normalizeWorkerUrl(w.Url) === normTarget)
       : null;
     const targetLabel = targetWorker ? targetWorker.Name : (targetWorkerUrl || 'Auto (Split)');
 
@@ -2137,12 +2160,12 @@ export default function (view) {
     renderQueueWorkerBoard(list);
     renderWorkersDashboard();
 
-    const normFilter = queueFilterWorkerUrl ? queueFilterWorkerUrl.toLowerCase().replace(/\/+$/, '') : '';
+    const normFilter = normalizeWorkerUrl(queueFilterWorkerUrl);
     const scopeLabel = view.querySelector('#QueueReassignScopeLabel');
     if (scopeLabel) {
       if (normFilter) {
         const matched = getEffectiveWorkersForSelectors().find(
-          (w) => String(w.Url || '').toLowerCase().replace(/\/+$/, '') === normFilter
+          (w) => normalizeWorkerUrl(w.Url) === normFilter
         );
         const hostName = matched ? matched.Name : queueFilterWorkerUrl;
         scopeLabel.textContent = `Reassign jobs currently on "${hostName}" to another worker (or change any job individually below).`;
@@ -2153,8 +2176,8 @@ export default function (view) {
 
     const filtered = normFilter
       ? list.filter((j) =>
-          String(j.WorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normFilter ||
-          String(j.PreferredWorkerUrl || '').toLowerCase().replace(/\/+$/, '') === normFilter
+          normalizeWorkerUrl(j.WorkerUrl) === normFilter ||
+          normalizeWorkerUrl(j.PreferredWorkerUrl) === normFilter
         )
       : list;
 
@@ -2174,15 +2197,15 @@ export default function (view) {
       const fillClass = j.State === 'Completed'
         ? 'aiu-progress-fill is-done'
         : (j.State === 'Failed' ? 'aiu-progress-fill is-err' : 'aiu-progress-fill');
-      const isRunning = ['Processing', 'Analyzing', 'Muxing', 'Finalizing'].includes(j.State);
-      const etaInfo = isRunning && Number(j.EtaSeconds || 0) > 0
+      const running = isJobRunning(j);
+      const etaInfo = running && Number(j.EtaSeconds || 0) > 0
         ? ` · ETA ${Math.ceil(j.EtaSeconds / 60)}m`
         : '';
       const canReassign = showWorkerPicker && j.State !== 'Completed';
       const displayWorkerName = j.WorkerName || j.PreferredWorkerName;
       const displayWorkerUrl = j.WorkerUrl || j.PreferredWorkerUrl || '';
       let workerLabel;
-      if (isRunning && displayWorkerName) {
+      if (running && displayWorkerName) {
         workerLabel = `<span class="aiu-pill aiu-pill-info" title="${escapeHtml(displayWorkerUrl)}">● ${escapeHtml(displayWorkerName)}</span>`;
       } else if (j.State === 'Completed' && displayWorkerName) {
         workerLabel = `<span class="aiu-pill aiu-pill-ok" title="${escapeHtml(displayWorkerUrl)}">✓ ${escapeHtml(displayWorkerName)}</span>`;
@@ -2228,15 +2251,15 @@ export default function (view) {
         const cell = tr.querySelector('.aiu-job-worker-cell');
         const sel = document.createElement('select');
         sel.className = 'aiu-queue-worker-select';
-        sel.title = isRunning
+        sel.title = running
           ? 'Reassign this running job to another worker (stops cleanly on current host and moves to chosen host)'
           : 'Assign or reassign this job to a specific batch worker or Auto (Split)';
         buildWorkerSelectOptions(sel, enabledPool, {
           includeAuto: true,
           autoLabel: 'Auto (Split)',
           targetHeight: Number(j.TargetHeight || 0),
-          selectedValue: isRunning ? (j.WorkerUrl || j.PreferredWorkerUrl || '') : (j.PreferredWorkerUrl || ''),
-          runningWorkerUrl: isRunning ? (j.WorkerUrl || '') : '',
+          selectedValue: running ? (j.WorkerUrl || j.PreferredWorkerUrl || '') : (j.PreferredWorkerUrl || ''),
+          runningWorkerUrl: running ? (j.WorkerUrl || '') : '',
         });
         sel.addEventListener('change', () => {
           sel.disabled = true;
@@ -2279,9 +2302,7 @@ export default function (view) {
       .then((jobs) => {
         const list = jobs || [];
         lastJobsList = list;
-        const activeCount = list.filter((j) =>
-          j.State === 'Queued' || j.State === 'Analyzing' || j.State === 'Processing' || j.State === 'Muxing' || j.State === 'Finalizing'
-        ).length;
+        const activeCount = list.filter((j) => j.State === 'Queued' || isJobRunning(j)).length;
         const completedCount = list.filter((j) => j.State === 'Completed').length;
         const clearableCount = list.filter((j) => j.State === 'Failed' || j.State === 'Cancelled').length;
         const stoppableCount = list.filter((j) =>
@@ -2916,9 +2937,9 @@ export default function (view) {
     const feedbackText = view.querySelector('#ScanEnqueueFeedbackText');
 
     const workers = getEffectiveWorkersForSelectors();
-    const normPreferred = preferredWorkerUrl ? String(preferredWorkerUrl).toLowerCase().replace(/\/+$/, '') : '';
+    const normPreferred = normalizeWorkerUrl(preferredWorkerUrl);
     const matchedWorker = normPreferred
-      ? workers.find((w) => String(w.Url || '').toLowerCase().replace(/\/+$/, '') === normPreferred)
+      ? workers.find((w) => normalizeWorkerUrl(w.Url) === normPreferred)
       : null;
     const workerSuffix = matchedWorker
       ? ` → ${matchedWorker.Name}`
@@ -3005,7 +3026,7 @@ export default function (view) {
         }
       })
       .catch((err) => {
-        if (metaEl) metaEl.textContent = `Preview failed: ${err?.message || err}`;
+        if (metaEl) metaEl.textContent = `Preview failed: ${extractErrorMessage(err)}`;
       })
       .finally(() => {
         if (runBtn) runBtn.disabled = false;
@@ -3107,8 +3128,7 @@ export default function (view) {
         refreshJobs();
       })
       .catch((err) => {
-        const detail = err?.responseJSON?.error || err?.message || String(err);
-        Dashboard.alert(`Failed to split queue: ${detail}`);
+        Dashboard.alert(`Failed to split queue: ${extractErrorMessage(err)}`);
       });
   });
   view.querySelector('#ClearQueuePinsBtn')?.addEventListener('click', () => {
@@ -3125,8 +3145,7 @@ export default function (view) {
         refreshJobs();
       })
       .catch((err) => {
-        const detail = err?.responseJSON?.error || err?.message || String(err);
-        Dashboard.alert(`Failed to reset queue assignments: ${detail}`);
+        Dashboard.alert(`Failed to reset queue assignments: ${extractErrorMessage(err)}`);
       });
   });
   view.querySelector('#WorkerEditTestBtn')?.addEventListener('click', () => {
@@ -3151,8 +3170,7 @@ export default function (view) {
         }
       })
       .catch((err) => {
-        const msg = err?.responseJSON?.error || err?.message || String(err);
-        setModalTestResult('err', `Test failed: ${msg}`);
+        setModalTestResult('err', `Test failed: ${extractErrorMessage(err)}`);
       });
   });
   view.querySelector('#WorkerEditSaveBtn')?.addEventListener('click', () => {
@@ -3344,6 +3362,11 @@ export default function (view) {
       config.RealtimeEnabled = view.querySelector('#RealtimeEnabled').checked;
       config.MaxRealtimeSessions = parseInt(view.querySelector('#MaxRealtimeSessions').value, 10) || 1;
       config.RealtimeCodec = view.querySelector('#RealtimeCodec').value;
+      const prefRtEl = view.querySelector('#PreferredRealtimeWorkerUrl');
+      if (prefRtEl) {
+        config.PreferredRealtimeWorkerUrl = prefRtEl.value || '';
+        savedPreferredRealtimeWorkerUrl = config.PreferredRealtimeWorkerUrl;
+      }
       const animFrameModeEl = view.querySelector('#AnimationRealtimeFrameMode');
       if (animFrameModeEl) {
         config.AnimationRealtimeFrameMode = animFrameModeEl.value || 'auto';

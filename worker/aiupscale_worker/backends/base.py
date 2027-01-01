@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import abc
+import logging
 import math
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
+logger = logging.getLogger(__name__)
 OutputPixelFormat = Literal["rgb24", "nv12"]
 
 
@@ -256,6 +259,184 @@ class UpscaleBackend(abc.ABC):
     def unload(self) -> None:
         """Release GPU/memory resources held by the backend."""
         return None
+
+
+class CudaTorchUpscaleBackend(UpscaleBackend):
+    """Abstract base for CUDA/PyTorch-backed super-resolution backends (PyTorch & TensorRT)."""
+
+    def __init__(
+        self,
+        *,
+        tile_config: TileConfig | None = None,
+        scale: int = 2,
+    ) -> None:
+        self._tile_config = tile_config or TileConfig()
+        self._scale = scale
+        self._fallback_warning: str | None = None
+        self._infer_lock = threading.Lock()
+
+    @property
+    def scale(self) -> int:
+        return self._scale
+
+    @property
+    def fallback_warning(self) -> str | None:
+        return self._fallback_warning
+
+    def set_fallback_warning(self, reason: str | None) -> None:
+        if not reason:
+            return
+        if self._fallback_warning:
+            if reason not in self._fallback_warning:
+                self._fallback_warning = f"{self._fallback_warning}; {reason}"
+        else:
+            self._fallback_warning = reason
+
+    @staticmethod
+    def _frame_dimensions(frame: np.ndarray, input_format: OutputPixelFormat) -> tuple[int, int]:
+        """Return logical (height, width) for an RGB24 or NV12 host frame."""
+        if input_format == "nv12":
+            return (frame.shape[0] * 2) // 3, frame.shape[1]
+        return frame.shape[0], frame.shape[1]
+
+    @staticmethod
+    def _finalize_cpu_frame(
+        frame: np.ndarray,
+        *,
+        target_size: tuple[int, int] | None,
+        output_format: OutputPixelFormat,
+        color_space: str | None,
+    ) -> np.ndarray:
+        """Resize RGB24 frame on CPU if needed and optionally convert to NV12."""
+        if target_size is not None and (
+            frame.shape[1] != target_size[0] or frame.shape[0] != target_size[1]
+        ):
+            frame = _resize_lanczos_np(frame, target_size[0], target_size[1])
+        if output_format == "nv12":
+            return rgb_to_nv12_np(frame, color_space=color_space)
+        return frame
+
+    def _stitch_tiled_nchw_on_device(
+        self,
+        full_in: Any,
+        *,
+        height: int,
+        width: int,
+        tile_cfg: TileConfig,
+        min_h: int,
+        min_w: int,
+        max_h: int,
+        max_w: int,
+        max_batch: int,
+        infer_chunk_fn: Callable[[Any], Any],
+        torch_mod: Any,
+        device: Any,
+        out_dtype: Any = None,
+    ) -> Any:
+        """Slice an NCHW tensor into uniform-padded overlapping tiles, run chunks, and stitch."""
+        functional = torch_mod.nn.functional
+        tile_size = tile_cfg.tile_size
+        overlap = min(max(tile_cfg.overlap, 0), tile_size // 4)
+        tiles_y = math.ceil(height / tile_size)
+        tiles_x = math.ceil(width / tile_size)
+
+        raw_tiles: list[tuple[Any, int, int, int, int, int, int, int, int]] = []
+        max_th = min_h
+        max_tw = min_w
+        for ty in range(tiles_y):
+            for tx in range(tiles_x):
+                ofs_y = ty * tile_size
+                ofs_x = tx * tile_size
+                end_y = min(ofs_y + tile_size, height)
+                end_x = min(ofs_x + tile_size, width)
+
+                in_sy = max(ofs_y - overlap, 0)
+                in_sx = max(ofs_x - overlap, 0)
+                in_ey = min(end_y + overlap, height)
+                in_ex = min(end_x + overlap, width)
+
+                tile_t = full_in[:, :, in_sy:in_ey, in_sx:in_ex]
+                th = in_ey - in_sy
+                tw = in_ex - in_sx
+                max_th = max(max_th, th)
+                max_tw = max(max_tw, tw)
+                raw_tiles.append((tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw))
+
+        aligned_h = ((max_th + 7) // 8) * 8
+        aligned_w = ((max_tw + 7) // 8) * 8
+        uniform_h = min(max_h, aligned_h) if max_h > 0 else aligned_h
+        uniform_w = min(max_w, aligned_w) if max_w > 0 else aligned_w
+        uniform_h = max(uniform_h, max_th, min_h)
+        uniform_w = max(uniform_w, max_tw, min_w)
+
+        padded_items: list[tuple[Any, int, int, int, int, int, int]] = []
+        for tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw in raw_tiles:
+            pad_h = max(0, uniform_h - th)
+            pad_w = max(0, uniform_w - tw)
+            if pad_h > 0 or pad_w > 0:
+                tile_t = functional.pad(tile_t, (0, pad_w, 0, pad_h), mode="replicate")
+            padded_items.append((tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx))
+
+        canvas: Any = None
+        batch_cap = max(1, max_batch)
+        for idx in range(0, len(padded_items), batch_cap):
+            chunk = padded_items[idx : idx + batch_cap]
+            batch_t = (
+                chunk[0][0].contiguous()
+                if len(chunk) == 1
+                else torch_mod.cat([c[0] for c in chunk], dim=0).contiguous()
+            )
+            out_chunk = infer_chunk_fn(batch_t)
+            actual_scale = max(1, int(out_chunk.shape[2]) // uniform_h)
+            if actual_scale != self._scale:
+                self._scale = actual_scale
+            s = self._scale
+            if canvas is None:
+                canvas = torch_mod.empty(
+                    (1, 3, height * s, width * s),
+                    device=device,
+                    dtype=out_dtype if out_dtype is not None else out_chunk.dtype,
+                )
+            for b_i, (_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx) in enumerate(chunk):
+                cy0 = (ofs_y - in_sy) * s
+                cx0 = (ofs_x - in_sx) * s
+                cy1 = cy0 + (end_y - ofs_y) * s
+                cx1 = cx0 + (end_x - ofs_x) * s
+                canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = out_chunk[
+                    b_i, :, cy0:cy1, cx0:cx1
+                ]
+
+        assert canvas is not None
+        return canvas
+
+    @property
+    def _unload_label(self) -> str:
+        return self.name
+
+    @abc.abstractmethod
+    def _release_device_resources(self) -> None:
+        """Clear backend-specific handles/models while holding _infer_lock."""
+
+    def unload(self) -> None:
+        acquired = self._infer_lock.acquire(timeout=5.0)
+        if not acquired:
+            logger.warning(
+                "Timed out waiting for %s inference lock during unload; "
+                "inference thread may be stuck in CUDA.",
+                self._unload_label,
+            )
+            return
+        try:
+            self._release_device_resources()
+            try:
+                import torch  # type: ignore[import-untyped]
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        finally:
+            self._infer_lock.release()
 
 
 def _resize_lanczos_np(frame: np.ndarray, out_w: int, out_h: int) -> np.ndarray:

@@ -33,7 +33,7 @@ from aiupscale_worker.batch.manifest import (
 )
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.gpu.nvml_monitor import detect_gpus
-from aiupscale_worker.gpu.scheduler import GpuLease, MultiGpuScheduler
+from aiupscale_worker.gpu.scheduler import GpuLease, MultiGpuScheduler, select_gpu_by_index
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.pipeline.decoder import VideoMetadata, count_video_frames, probe_video
@@ -544,25 +544,14 @@ class BatchJobManager:
         if not gpus:
             return None, None
         if self._gpu_scheduler is not None and not builtin:
-            alloc = self._gpu_scheduler.acquire(
+            return self._gpu_scheduler.acquire_or_fallback(
                 gpus,
                 kind="batch",
                 preferred_index=preferred_index,
                 require_nvenc=require_nvenc,
+                allow_nvenc_fallback=True,
             )
-            if alloc is None and require_nvenc:
-                alloc = self._gpu_scheduler.acquire(
-                    gpus,
-                    kind="batch",
-                    preferred_index=preferred_index,
-                    require_nvenc=False,
-                )
-            if alloc is not None:
-                return alloc
-        for g in gpus:
-            if g.index == preferred_index:
-                return g, None
-        return gpus[0], None
+        return select_gpu_by_index(gpus, preferred_index), None
 
     def _run_job_safe(self, job_id: str) -> None:
         try:

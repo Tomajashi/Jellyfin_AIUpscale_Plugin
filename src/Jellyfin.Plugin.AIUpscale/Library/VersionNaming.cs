@@ -28,8 +28,8 @@ public static class VersionNaming
             .Replace("{name}", sourceBaseName, StringComparison.OrdinalIgnoreCase)
             .Replace("{height}", targetHeight.ToString(), StringComparison.OrdinalIgnoreCase)
             .Replace("{width}", (targetWidth ?? 0).ToString(), StringComparison.OrdinalIgnoreCase)
-            .Replace("{model}", SanitizeToken(modelId ?? "auto"), StringComparison.OrdinalIgnoreCase)
-            .Replace("{codec}", SanitizeToken(codec ?? "hevc"), StringComparison.OrdinalIgnoreCase);
+            .Replace("{model}", SanitizeFileName(modelId ?? "auto"), StringComparison.OrdinalIgnoreCase)
+            .Replace("{codec}", SanitizeFileName(codec ?? "hevc"), StringComparison.OrdinalIgnoreCase);
 
         string sanitized = SanitizeFileName(rendered);
         if (string.IsNullOrWhiteSpace(sanitized) ||
@@ -60,6 +60,4 @@ public static class VersionNaming
 
         return sb.ToString().Trim().TrimEnd('.');
     }
-
-    private static string SanitizeToken(string token) => SanitizeFileName(token);
 }

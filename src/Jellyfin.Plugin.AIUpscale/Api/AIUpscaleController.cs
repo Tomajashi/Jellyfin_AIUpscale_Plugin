@@ -1,5 +1,4 @@
 using System.Net.Mime;
-using System.Security.Claims;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Detection;
@@ -43,7 +42,6 @@ public class AIUpscaleController : ControllerBase
     private readonly IUserManager _userManager;
     private readonly ISessionManager _jellyfinSessions;
     private readonly ISubtitleEncoder _subtitleEncoder;
-    private readonly IServerApplicationHost _appHost;
     private readonly ILogger<AIUpscaleController> _logger;
     private readonly WorkerPoolRouter? _poolRouter;
 
@@ -65,6 +63,7 @@ public class AIUpscaleController : ControllerBase
         ILogger<AIUpscaleController> logger,
         WorkerPoolRouter? poolRouter = null)
     {
+        _ = appHost;
         _worker = worker;
         _jobManager = jobManager;
         _sessionManager = sessionManager;
@@ -75,7 +74,6 @@ public class AIUpscaleController : ControllerBase
         _userManager = userManager;
         _jellyfinSessions = jellyfinSessions;
         _subtitleEncoder = subtitleEncoder;
-        _appHost = appHost;
         _logger = logger;
         _poolRouter = poolRouter;
     }
@@ -93,7 +91,7 @@ public class AIUpscaleController : ControllerBase
         Version? asmVersion = typeof(Plugin).Assembly.GetName().Version;
         string pluginVersion = asmVersion is not null
             ? (asmVersion.Revision > 0 ? asmVersion.ToString(4) : asmVersion.ToString(3))
-            : "0.2.0";
+            : "0.2.1";
         var status = new PluginStatusDto
         {
             PluginVersion = pluginVersion,
@@ -194,6 +192,7 @@ public class AIUpscaleController : ControllerBase
                 .ConfigureAwait(false);
             List<WorkerPoolNodeStatus> enriched = raw.Select(s => new WorkerPoolNodeStatus
             {
+                WorkerId = s.WorkerId,
                 Name = s.Name,
                 Url = s.Url,
                 Priority = s.Priority,
@@ -229,6 +228,7 @@ public class AIUpscaleController : ControllerBase
         }
 
         PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        WorkerNodeConfig primary = WorkerNodeConfig.CreateLegacyPrimary(config);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
@@ -238,15 +238,19 @@ public class AIUpscaleController : ControllerBase
             {
                 new()
                 {
-                    Name = "Primary Worker",
-                    Url = config.WorkerUrl,
+                    WorkerId = primary.GetWorkerId(),
+                    Name = primary.Name,
+                    Url = primary.GetEffectiveUrl(),
                     Online = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase),
                     LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                    AllowRealtime = true,
-                    AllowBatch = true,
-                    Enabled = true,
-                    Priority = 0,
-                    MaxConcurrentJobs = Math.Max(1, config.MaxConcurrentJobs),
+                    AllowRealtime = primary.AllowRealtime,
+                    AllowBatch = primary.AllowBatch,
+                    Enabled = primary.Enabled,
+                    Priority = primary.Priority,
+                    MaxConcurrentJobs = primary.MaxConcurrentJobs,
+                    MaxRealtimeSessions = primary.MaxRealtimeSessions,
+                    ActiveBatchJobs = activeJobsByUrl.GetValueOrDefault(primary.GetEffectiveUrl(), 0),
+                    ActiveRealtimeSessions = activeSessionsByUrl.GetValueOrDefault(primary.GetEffectiveUrl(), 0),
                     Version = health.Version,
                     RuntimeTier = health.RuntimeTier,
                     TensorRtVersion = health.TensorRtVersion,
@@ -262,19 +266,161 @@ public class AIUpscaleController : ControllerBase
             {
                 new()
                 {
-                    Name = "Primary Worker",
-                    Url = config.WorkerUrl,
+                    WorkerId = primary.GetWorkerId(),
+                    Name = primary.Name,
+                    Url = primary.GetEffectiveUrl(),
                     Online = false,
                     LatencyMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-                    AllowRealtime = true,
-                    AllowBatch = true,
-                    Enabled = true,
-                    Priority = 0,
-                    MaxConcurrentJobs = Math.Max(1, config.MaxConcurrentJobs),
+                    AllowRealtime = primary.AllowRealtime,
+                    AllowBatch = primary.AllowBatch,
+                    Enabled = primary.Enabled,
+                    Priority = primary.Priority,
+                    MaxConcurrentJobs = primary.MaxConcurrentJobs,
+                    MaxRealtimeSessions = primary.MaxRealtimeSessions,
                     Error = ex.Message
                 }
             });
         }
+    }
+
+    /// <summary>
+    /// Lists enabled real-time-capable AI upscale workers with availability, GPU names, latency,
+    /// and active session load for media player worker selection (internal URLs are redacted for non-admins).
+    /// </summary>
+    [HttpGet("Realtime/Workers")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<RealtimeWorkerOptionDto>>> GetRealtimeWorkers(
+        [FromQuery] Guid? itemId = null,
+        [FromQuery] string? deviceId = null,
+        [FromQuery] bool refresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        PluginConfiguration config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+        string preferredUrl = _poolRouter is not null
+            ? _poolRouter.GetPreferredRealtimeWorkerUrl()
+            : (config.PreferredRealtimeWorkerUrl ?? string.Empty).Trim().TrimEnd('/');
+
+        IReadOnlyList<RealtimeSessionRecord> activeSessions = _sessionManager.GetActiveSessions();
+        Dictionary<string, int> activeSessionsByUrl = activeSessions
+            .Where(s => !string.IsNullOrWhiteSpace(s.WorkerUrl))
+            .GroupBy(s => s.WorkerUrl!.TrimEnd('/'), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
+        Guid resolvedItemId = itemId ?? Guid.Empty;
+        if (resolvedItemId == Guid.Empty && userId != Guid.Empty)
+        {
+            SessionInfo? playing = FindCallerPlaybackSession(userId, deviceId);
+            resolvedItemId = playing?.NowPlayingItem?.Id ?? Guid.Empty;
+        }
+
+        RealtimeSessionRecord? activeForItem = resolvedItemId != Guid.Empty && userId != Guid.Empty
+            ? _sessionManager.GetActiveSessionForItem(resolvedItemId, userId, deviceId)
+            : null;
+        string? activeWorkerUrl = activeForItem?.WorkerUrl?.Trim().TrimEnd('/');
+
+        List<WorkerPoolNodeStatus> statuses;
+        if (_poolRouter is not null)
+        {
+            statuses = await _poolRouter
+                .GetPoolStatusAsync(forceRefresh: refresh, includeDetails: true, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            WorkerNodeConfig primary = WorkerNodeConfig.CreateLegacyPrimary(config);
+            bool online = false;
+            List<string> gpuNames = [];
+            try
+            {
+                WorkerHealthResponse health = await _worker.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+                online = string.Equals(health.Status, "ok", StringComparison.OrdinalIgnoreCase);
+                if (online)
+                {
+                    try
+                    {
+                        WorkerGpuStatusResponse gpuRes = await _worker
+                            .GetGpuStatusAsync(probeEncoders: false, cancellationToken)
+                            .ConfigureAwait(false);
+                        gpuNames = gpuRes.Gpus.Select(g => g.Name).Where(n => !string.IsNullOrWhiteSpace(n)).ToList();
+                    }
+                    catch
+                    {
+                        // GPU detail lookup is optional for worker availability.
+                    }
+                }
+            }
+            catch
+            {
+                online = false;
+            }
+
+            statuses =
+            [
+                new WorkerPoolNodeStatus
+                {
+                    WorkerId = primary.GetWorkerId(),
+                    Name = primary.Name,
+                    Url = primary.GetEffectiveUrl(),
+                    Priority = primary.Priority,
+                    MaxConcurrentJobs = primary.MaxConcurrentJobs,
+                    MaxRealtimeSessions = primary.MaxRealtimeSessions,
+                    AllowRealtime = primary.AllowRealtime,
+                    AllowBatch = primary.AllowBatch,
+                    Enabled = primary.Enabled,
+                    Online = online,
+                    GpuCount = gpuNames.Count,
+                    GpuNames = gpuNames
+                }
+            ];
+        }
+
+        int globalMaxRt = _poolRouter is not null
+            ? _poolRouter.GetGlobalMaxRealtimeSessions()
+            : Math.Max(1, config.MaxRealtimeSessions);
+        List<RealtimeWorkerOptionDto> options = statuses
+            .Where(s => s.Enabled && s.AllowRealtime)
+            .Select(s =>
+            {
+                string normUrl = (s.Url ?? string.Empty).Trim().TrimEnd('/');
+                string workerId = string.IsNullOrWhiteSpace(s.WorkerId)
+                    ? WorkerNodeConfig.ComputeWorkerId(normUrl)
+                    : s.WorkerId;
+                int activeCount = activeSessionsByUrl.GetValueOrDefault(normUrl, 0);
+                int maxRt = s.MaxRealtimeSessions > 0 ? s.MaxRealtimeSessions : globalMaxRt;
+                bool isActiveHere = !string.IsNullOrWhiteSpace(activeWorkerUrl) &&
+                    string.Equals(normUrl, activeWorkerUrl, StringComparison.OrdinalIgnoreCase);
+                bool isDefault = !string.IsNullOrEmpty(preferredUrl) &&
+                    (string.Equals(normUrl, preferredUrl, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(workerId, preferredUrl, StringComparison.OrdinalIgnoreCase));
+                bool hasCapacity = isActiveHere || maxRt <= 0 || activeCount < maxRt;
+
+                return new RealtimeWorkerOptionDto
+                {
+                    WorkerId = workerId,
+                    Name = s.Name,
+                    Url = isAdmin ? normUrl : string.Empty,
+                    Online = s.Online,
+                    AllowRealtime = s.AllowRealtime,
+                    Available = s.Online && s.AllowRealtime && hasCapacity,
+                    GpuNames = s.GpuNames,
+                    LatencyMs = s.LatencyMs,
+                    ActiveRealtimeSessions = activeCount,
+                    MaxRealtimeSessions = maxRt,
+                    IsDefault = isDefault,
+                    IsActiveForCurrentItem = isActiveHere
+                };
+            })
+            .OrderByDescending(w => w.IsActiveForCurrentItem)
+            .ThenByDescending(w => w.IsDefault)
+            .ThenByDescending(w => w.Available)
+            .ThenByDescending(w => w.Online)
+            .ThenBy(w => w.LatencyMs ?? double.MaxValue)
+            .ThenBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return Ok(options);
     }
 
     /// <summary>
@@ -490,18 +636,32 @@ public class AIUpscaleController : ControllerBase
 
     /// <summary>
     /// Lists catalog models, licenses, install status, and TensorRT engine readiness
-    /// (for the primary/online worker or a specific host when <paramref name="workerUrl"/> is provided).
+    /// (for the primary/online worker or a specific host when <paramref name="workerUrl"/> or <paramref name="workerId"/> is provided).
     /// </summary>
     [HttpGet("Models")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<ActionResult<List<WorkerModelStatus>>> GetModels(
         [FromQuery] string? workerUrl = null,
+        [FromQuery] string? workerId = null,
         CancellationToken cancellationToken = default)
     {
         try
         {
-            return Ok(await _worker.GetModelsAsync(workerUrl, cancellationToken).ConfigureAwait(false));
+            (_, bool isAdmin) = GetCallerIdentity();
+            string? resolvedWorker = null;
+            if (!string.IsNullOrWhiteSpace(workerId))
+            {
+                resolvedWorker = _poolRouter?.FindNodeById(workerId)?.GetEffectiveUrl();
+            }
+            else if (!string.IsNullOrWhiteSpace(workerUrl))
+            {
+                resolvedWorker = isAdmin
+                    ? workerUrl
+                    : _poolRouter?.ResolveNode(workerUrl)?.GetEffectiveUrl();
+            }
+
+            return Ok(await _worker.GetModelsAsync(resolvedWorker, cancellationToken).ConfigureAwait(false));
         }
         catch (Exception ex)
         {
@@ -797,26 +957,10 @@ public class AIUpscaleController : ControllerBase
     [Authorize]
     public async Task<ActionResult<UpscaleJob>> PauseJob([FromRoute] string jobId, CancellationToken cancellationToken)
     {
-        if (!JobManager.IsValidJobId(jobId))
+        ActionResult? authFailure = TryAuthorizeJobMutation(jobId, out bool isAdmin, out _);
+        if (authFailure is not null)
         {
-            return BadRequest(new { error = "Invalid job ID format." });
-        }
-
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
-        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
-        {
-            return Forbid();
-        }
-
-        UpscaleJob? existing = _jobManager.GetJob(jobId);
-        if (existing is null)
-        {
-            return NotFound();
-        }
-
-        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
-        {
-            return Forbid();
+            return authFailure;
         }
 
         UpscaleJob? job = await _jobManager.PauseJobAsync(jobId, cancellationToken).ConfigureAwait(false);
@@ -829,88 +973,36 @@ public class AIUpscaleController : ControllerBase
     /// </summary>
     [HttpPost("Jobs/{jobId}/Resume")]
     [Authorize]
-    public async Task<ActionResult<UpscaleJob>> ResumeJob(
+    public Task<ActionResult<UpscaleJob>> ResumeJob(
         [FromRoute] string jobId,
         [FromQuery] bool applyCurrentOptions = false,
         CancellationToken cancellationToken = default)
-    {
-        if (!JobManager.IsValidJobId(jobId))
-        {
-            return BadRequest(new { error = "Invalid job ID format." });
-        }
-
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
-        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
-        {
-            return Forbid();
-        }
-
-        UpscaleJob? existing = _jobManager.GetJob(jobId);
-        if (existing is null)
-        {
-            return NotFound();
-        }
-
-        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
-        {
-            return Forbid();
-        }
-
-        string? resolvedModelId = null;
-        if (applyCurrentOptions)
-        {
-            BaseItem? item = _libraryManager.GetItemById(existing.ItemId);
-            if (item is not null)
-            {
-                ModelRecommendationResult rec = await RecommendForItemAsync(
-                    item,
-                    UpscaleMode.PreUpscale,
-                    allowVisualCheck: false,
-                    cancellationToken).ConfigureAwait(false);
-                resolvedModelId = rec.RecommendedModelId;
-            }
-        }
-
-        UpscaleJob? job = await _jobManager
-            .ResumeJobAsync(jobId, applyCurrentOptions, resolvedModelId, cancellationToken)
-            .ConfigureAwait(false);
-        return job is null ? NotFound() : Ok(isAdmin ? job : RedactJobForNonAdmin(job));
-    }
+        => ResumeOrRetryJobCoreAsync(jobId, applyCurrentOptions, cancellationToken);
 
     /// <summary>
     /// Retries a failed or cancelled pre-upscaling job, preserving its saved settings and chunk cache by default.
     /// </summary>
     [HttpPost("Jobs/{jobId}/Retry")]
     [Authorize]
-    public async Task<ActionResult<UpscaleJob>> RetryJob(
+    public Task<ActionResult<UpscaleJob>> RetryJob(
         [FromRoute] string jobId,
         [FromQuery] bool applyCurrentOptions = false,
         CancellationToken cancellationToken = default)
+        => ResumeOrRetryJobCoreAsync(jobId, applyCurrentOptions, cancellationToken);
+
+    private async Task<ActionResult<UpscaleJob>> ResumeOrRetryJobCoreAsync(
+        string jobId,
+        bool applyCurrentOptions,
+        CancellationToken cancellationToken)
     {
-        if (!JobManager.IsValidJobId(jobId))
+        ActionResult? authFailure = TryAuthorizeJobMutation(jobId, out bool isAdmin, out UpscaleJob? existing);
+        if (authFailure is not null)
         {
-            return BadRequest(new { error = "Invalid job ID format." });
-        }
-
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
-        if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
-        {
-            return Forbid();
-        }
-
-        UpscaleJob? existing = _jobManager.GetJob(jobId);
-        if (existing is null)
-        {
-            return NotFound();
-        }
-
-        if (!isAdmin && (userId == Guid.Empty || existing.RequestedByUserId != userId))
-        {
-            return Forbid();
+            return authFailure;
         }
 
         string? resolvedModelId = null;
-        if (applyCurrentOptions)
+        if (applyCurrentOptions && existing is not null)
         {
             BaseItem? item = _libraryManager.GetItemById(existing.ItemId);
             if (item is not null)
@@ -940,18 +1032,32 @@ public class AIUpscaleController : ControllerBase
         [FromQuery] bool deleteCache = false,
         CancellationToken cancellationToken = default)
     {
+        ActionResult? authFailure = TryAuthorizeJobMutation(jobId, out _, out _);
+        if (authFailure is not null)
+        {
+            return authFailure;
+        }
+
+        bool found = await _jobManager.CancelJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
+        return found ? Ok(new { jobId, cancelled = true, deleteCache }) : NotFound();
+    }
+
+    private ActionResult? TryAuthorizeJobMutation(string jobId, out bool isAdmin, out UpscaleJob? existing)
+    {
+        existing = null;
+        isAdmin = false;
         if (!JobManager.IsValidJobId(jobId))
         {
             return BadRequest(new { error = "Invalid job ID format." });
         }
 
-        (Guid userId, bool isAdmin) = GetCallerIdentity();
+        (Guid userId, isAdmin) = GetCallerIdentity();
         if (!_jobManager.CanUserPreUpscale(userId, isAdmin))
         {
             return Forbid();
         }
 
-        UpscaleJob? existing = _jobManager.GetJob(jobId);
+        existing = _jobManager.GetJob(jobId);
         if (existing is null)
         {
             return NotFound();
@@ -962,8 +1068,7 @@ public class AIUpscaleController : ControllerBase
             return Forbid();
         }
 
-        bool found = await _jobManager.CancelJobAsync(jobId, deleteCache, cancellationToken).ConfigureAwait(false);
-        return found ? Ok(new { jobId, cancelled = true, deleteCache }) : NotFound();
+        return null;
     }
 
     /// <summary>
@@ -1072,7 +1177,7 @@ public class AIUpscaleController : ControllerBase
                 ContentClassificationResult cls = _classifier.Classify(ContentMetadataSnapshot.FromBaseItem(item));
                 ModelRecommendationResult rec = _recommender.Recommend(
                     cls,
-                    ExtractSourceMetrics(item),
+                    SourceVideoMetrics.FromBaseItem(item),
                     UpscaleMode.PreUpscale,
                     models,
                     benchmarks,
@@ -1188,40 +1293,14 @@ public class AIUpscaleController : ControllerBase
         foreach (WorkerCacheEntry entry in snapshot.Entries)
         {
             trackedById.TryGetValue(entry.JobId, out UpscaleJob? tracked);
-            string jellyfinSource = !string.IsNullOrWhiteSpace(entry.JellyfinSourcePath)
-                ? entry.JellyfinSourcePath
-                : entry.SourcePath;
-
-            BaseItem? libraryItem = null;
-            if (tracked is not null && tracked.ItemId != Guid.Empty)
-            {
-                libraryItem = _libraryManager.GetItemById(tracked.ItemId);
-            }
-
-            if (libraryItem is null && !string.IsNullOrWhiteSpace(jellyfinSource))
-            {
-                try
-                {
-                    libraryItem = _libraryManager.FindByPath(jellyfinSource, isFolder: false);
-                }
-                catch
-                {
-                    // Ignore lookup failures on unmapped/removed paths.
-                }
-            }
-
-            string itemName = !string.IsNullOrWhiteSpace(tracked?.ItemName)
-                ? tracked.ItemName
-                : (!string.IsNullOrWhiteSpace(libraryItem?.Name)
-                    ? libraryItem.Name
-                    : Path.GetFileNameWithoutExtension(jellyfinSource));
+            (Guid resolvedItemId, string itemName, string jellyfinSource) = ResolveCachedItemContext(entry, tracked);
 
             items.Add(new WorkerCacheItemDto
             {
                 JobId = entry.JobId,
                 WorkerName = entry.WorkerName,
                 WorkerUrl = entry.WorkerUrl,
-                ItemId = libraryItem?.Id ?? tracked?.ItemId ?? Guid.Empty,
+                ItemId = resolvedItemId,
                 ItemName = itemName,
                 SourcePath = jellyfinSource,
                 WorkerSourcePath = entry.SourcePath,
@@ -1291,35 +1370,8 @@ public class AIUpscaleController : ControllerBase
             return NotFound(new { error = $"Cached job '{request.JobId}' was not found on the requested worker." });
         }
 
-        string jellyfinSource = !string.IsNullOrWhiteSpace(entry.JellyfinSourcePath)
-            ? entry.JellyfinSourcePath
-            : entry.SourcePath;
         UpscaleJob? tracked = _jobManager.GetJob(entry.JobId);
-
-        BaseItem? libraryItem = null;
-        if (tracked is not null && tracked.ItemId != Guid.Empty)
-        {
-            libraryItem = _libraryManager.GetItemById(tracked.ItemId);
-        }
-
-        if (libraryItem is null && !string.IsNullOrWhiteSpace(jellyfinSource))
-        {
-            try
-            {
-                libraryItem = _libraryManager.FindByPath(jellyfinSource, isFolder: false);
-            }
-            catch
-            {
-                // Ignore if path is outside current library index.
-            }
-        }
-
-        Guid itemId = libraryItem?.Id ?? tracked?.ItemId ?? Guid.Empty;
-        string itemName = !string.IsNullOrWhiteSpace(tracked?.ItemName)
-            ? tracked.ItemName
-            : (!string.IsNullOrWhiteSpace(libraryItem?.Name)
-                ? libraryItem.Name
-                : Path.GetFileNameWithoutExtension(jellyfinSource));
+        (Guid itemId, string itemName, _) = ResolveCachedItemContext(entry, tracked);
         (Guid userId, bool _) = GetCallerIdentity();
 
         try
@@ -1510,7 +1562,7 @@ public class AIUpscaleController : ControllerBase
                 continue;
             }
 
-            SourceVideoMetrics metrics = ExtractSourceMetrics(item);
+            SourceVideoMetrics metrics = SourceVideoMetrics.FromBaseItem(item);
             int effectiveHeight = MediaScanner.ComputeEffectiveHeight(metrics.Width, metrics.Height);
             if (effectiveHeight >= targetHeight)
             {
@@ -1648,7 +1700,7 @@ public class AIUpscaleController : ControllerBase
                 item.Path,
                 userId,
                 ContentMetadataSnapshot.FromBaseItem(item),
-                ExtractSourceMetrics(item),
+                SourceVideoMetrics.FromBaseItem(item),
                 request,
                 cancellationToken).ConfigureAwait(false);
             return Created(session.PlaylistUrl, StartRealtimeSessionResultDto.FromRecord(session));
@@ -1668,16 +1720,27 @@ public class AIUpscaleController : ControllerBase
     /// </summary>
     [HttpGet("Sessions")]
     [Authorize]
-    public ActionResult<IReadOnlyList<RealtimeSessionRecord>> GetRealtimeSessions()
+    public async Task<ActionResult<IReadOnlyList<RealtimeSessionRecord>>> GetRealtimeSessions(
+        CancellationToken cancellationToken = default)
     {
         (Guid userId, bool isAdmin) = GetCallerIdentity();
-        IReadOnlyList<RealtimeSessionRecord> sessions = _sessionManager.GetActiveSessions();
-        if (isAdmin)
+        List<RealtimeSessionRecord> visible = _sessionManager.GetActiveSessions()
+            .Where(s => isAdmin || (userId != Guid.Empty && s.UserId == userId))
+            .ToList();
+
+        if (visible.Count > 0)
         {
-            return Ok(sessions);
+            await Task.WhenAll(visible.Select(s =>
+                _sessionManager.RefreshSessionTelemetryAsync(s, TimeSpan.FromSeconds(2), cancellationToken)))
+                .ConfigureAwait(false);
         }
 
-        return Ok(sessions.Where(s => userId != Guid.Empty && s.UserId == userId).ToList());
+        if (isAdmin)
+        {
+            return Ok(visible);
+        }
+
+        return Ok(visible.Select(RedactRealtimeSessionForNonAdmin).ToList());
     }
 
     /// <summary>
@@ -1749,9 +1812,11 @@ public class AIUpscaleController : ControllerBase
     [HttpGet("Playback/Current")]
     [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public ActionResult<CurrentPlaybackStateDto> GetCurrentPlayback([FromQuery] string? deviceId = null)
+    public async Task<ActionResult<CurrentPlaybackStateDto>> GetCurrentPlayback(
+        [FromQuery] string? deviceId = null,
+        CancellationToken cancellationToken = default)
     {
-        (Guid userId, _) = GetCallerIdentity();
+        (Guid userId, bool isAdmin) = GetCallerIdentity();
         SessionInfo? session = FindCallerPlaybackSession(userId, deviceId);
         if (session?.NowPlayingItem is null)
         {
@@ -1761,6 +1826,13 @@ public class AIUpscaleController : ControllerBase
         Guid itemId = session.NowPlayingItem.Id;
         string? mediaSourceId = session.PlayState?.MediaSourceId;
         RealtimeSessionRecord? activeRt = _sessionManager.GetActiveSessionForItem(itemId, userId, deviceId ?? session.DeviceId);
+
+        if (activeRt is not null)
+        {
+            await _sessionManager
+                .RefreshSessionTelemetryAsync(activeRt, TimeSpan.FromMilliseconds(1500), cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         bool isAiActive = (!string.IsNullOrWhiteSpace(mediaSourceId) &&
             mediaSourceId.StartsWith(UpscaleMediaSourceProvider.MediaSourceIdPrefix, StringComparison.OrdinalIgnoreCase))
@@ -1780,7 +1852,7 @@ public class AIUpscaleController : ControllerBase
             currentSubIndex);
 
         SourceVideoMetrics metrics = libraryItem is not null
-            ? ExtractSourceMetrics(libraryItem)
+            ? SourceVideoMetrics.FromBaseItem(libraryItem, itemStreams)
             : new SourceVideoMetrics
             {
                 Width = session.NowPlayingItem.Width ?? 0,
@@ -1795,6 +1867,10 @@ public class AIUpscaleController : ControllerBase
                 : activeRt.ComputeAbsolutePositionTicks(rawSessionTicks, positionIsAbsolute: activeRt.UsesInPlacePlayer))
             : rawSessionTicks;
 
+        RealtimeSessionRecord? exposedRt = activeRt is null
+            ? null
+            : (isAdmin ? activeRt : RedactRealtimeSessionForNonAdmin(activeRt));
+
         return Ok(new CurrentPlaybackStateDto
         {
             HasActivePlayback = true,
@@ -1806,6 +1882,7 @@ public class AIUpscaleController : ControllerBase
             ItemName = session.NowPlayingItem.Name ?? libraryItem?.Name ?? string.Empty,
             SourceWidth = metrics.Width,
             SourceHeight = metrics.Height,
+            SourceFps = activeRt is not null && activeRt.SourceFps > 0 ? activeRt.SourceFps : Math.Round(metrics.Fps, 2),
             RunTimeTicks = runTimeTicks,
             PositionTicks = rawSessionTicks,
             AbsolutePositionTicks = absolutePositionTicks,
@@ -1817,7 +1894,13 @@ public class AIUpscaleController : ControllerBase
             BitmapSubtitleIndices = bitmapSubIndices,
             IsAiUpscaleActive = isAiActive,
             UsesInPlacePlayer = activeRt?.UsesInPlacePlayer ?? false,
-            ActiveRealtimeSession = activeRt,
+            ServiceFps = activeRt?.ServiceFps ?? 0.0,
+            AvgFps = activeRt?.AvgFps ?? 0.0,
+            FramesProcessed = activeRt?.FramesProcessed ?? 0,
+            ActiveBackend = activeRt?.ActiveBackend,
+            WorkerName = activeRt?.WorkerName,
+            WorkerId = activeRt?.WorkerId,
+            ActiveRealtimeSession = exposedRt,
             OriginalMediaSourceId = _sessionManager.GetOriginalMediaSource(userId, itemId)
         });
     }
@@ -1881,51 +1964,13 @@ public class AIUpscaleController : ControllerBase
         RealtimeSessionRecord? priorSession = _sessionManager.GetActiveSessionForItem(itemId, userId, effectiveDeviceId);
         long clientTicks = request.PositionTicks is > 0 ? request.PositionTicks.Value : 0;
         long sessionTicks = session?.PlayState?.PositionTicks ?? 0;
-
-        long absoluteSourceTicks;
-        if (priorSession is not null)
-        {
-            if (request.PositionIsAbsolute || priorSession.UsesInPlacePlayer)
-            {
-                absoluteSourceTicks = clientTicks > 0
-                    ? clientTicks
-                    : (priorSession.LastReportedAbsoluteTicks > 0
-                        ? priorSession.LastReportedAbsoluteTicks
-                        : priorSession.StartPositionTicks);
-            }
-            else if (clientTicks > 0)
-            {
-                absoluteSourceTicks = priorSession.ComputeAbsolutePositionTicks(clientTicks, positionIsAbsolute: false);
-            }
-            else if (priorSession.LastReportedAbsoluteTicks > 0)
-            {
-                absoluteSourceTicks = priorSession.LastReportedAbsoluteTicks;
-            }
-            else
-            {
-                absoluteSourceTicks = priorSession.ComputeAbsolutePositionTicks(sessionTicks, positionIsAbsolute: false);
-            }
-        }
-        else if (clientTicks <= 0)
-        {
-            absoluteSourceTicks = sessionTicks;
-        }
-        else if (!request.PositionIsAbsolute &&
-                 clientTicks <= TimeSpan.FromSeconds(10).Ticks &&
-                 sessionTicks > clientTicks + TimeSpan.FromSeconds(15).Ticks)
-        {
-            // Protect against transcoded HTML5 <video>.currentTime resetting near 0s mid-video.
-            absoluteSourceTicks = sessionTicks;
-        }
-        else
-        {
-            absoluteSourceTicks = clientTicks;
-        }
-
-        if (item.RunTimeTicks is > 0 && absoluteSourceTicks > item.RunTimeTicks.Value)
-        {
-            absoluteSourceTicks = item.RunTimeTicks.Value;
-        }
+        long absoluteSourceTicks = ResolveAbsolutePlaybackTicks(
+            priorSession,
+            clientTicks,
+            request.PositionIsAbsolute,
+            sessionTicks,
+            item.RunTimeTicks,
+            guardHtml5ZeroReset: true);
 
         _logger.LogInformation(
             "Switching item {ItemId} to real-time AI upscale at {StartSeconds:0.1f}s (preferInPlace={PreferInPlace}, posAbsolute={PosAbs}, clientTicks={ClientTicks}, sessionTicks={SessionTicks}, priorSession={HasPrior}).",
@@ -1986,7 +2031,7 @@ public class AIUpscaleController : ControllerBase
                 item.Path,
                 userId,
                 ContentMetadataSnapshot.FromBaseItem(item),
-                ExtractSourceMetrics(item),
+                SourceVideoMetrics.FromBaseItem(item, itemStreams),
                 new StartRealtimeUpscaleRequest
                 {
                     ItemId = item.Id,
@@ -1996,6 +2041,7 @@ public class AIUpscaleController : ControllerBase
                     ModelId = request.ModelId,
                     Codec = effectiveCodec,
                     Precision = request.Precision,
+                    PreferredWorker = request.PreferredWorker,
                     Deinterlace = request.Deinterlace,
                     DedupMode = request.DedupMode,
                     AudioPolicy = effectiveAudioPolicy,
@@ -2026,7 +2072,11 @@ public class AIUpscaleController : ControllerBase
         catch (InvalidOperationException ex)
         {
             slot.EndProvisioningCts(provisioningCts);
-            return StatusCode(StatusCodes.Status429TooManyRequests, new { error = ex.Message });
+            int statusCode = ex.Message.Contains("limit", StringComparison.OrdinalIgnoreCase)
+                || ex.Message.Contains("maximum", StringComparison.OrdinalIgnoreCase)
+                ? StatusCodes.Status429TooManyRequests
+                : StatusCodes.Status400BadRequest;
+            return StatusCode(statusCode, new { error = ex.Message });
         }
         catch (Exception ex)
         {
@@ -2117,7 +2167,12 @@ public class AIUpscaleController : ControllerBase
             ModelExplanation = rtRecord.ModelExplanation,
             Codec = rtRecord.Codec,
             Precision = rtRecord.Precision,
-            DedupMode = rtRecord.DedupMode
+            DedupMode = rtRecord.DedupMode,
+            WorkerId = rtRecord.WorkerId,
+            WorkerName = rtRecord.WorkerName,
+            ServiceFps = rtRecord.ServiceFps,
+            SourceFps = rtRecord.SourceFps,
+            ActiveBackend = rtRecord.ActiveBackend
         });
     }
 
@@ -2215,7 +2270,12 @@ public class AIUpscaleController : ControllerBase
             ModelExplanation = rtRecord.ModelExplanation,
             Codec = rtRecord.Codec,
             Precision = rtRecord.Precision,
-            DedupMode = rtRecord.DedupMode
+            DedupMode = rtRecord.DedupMode,
+            WorkerId = rtRecord.WorkerId,
+            WorkerName = rtRecord.WorkerName,
+            ServiceFps = rtRecord.ServiceFps,
+            SourceFps = rtRecord.SourceFps,
+            ActiveBackend = rtRecord.ActiveBackend
         });
     }
 
@@ -2311,7 +2371,7 @@ public class AIUpscaleController : ControllerBase
                 rtRecord = await _sessionManager.ReconfigureSessionTracksAsync(
                     rtRecord,
                     ContentMetadataSnapshot.FromBaseItem(fallbackItem),
-                    ExtractSourceMetrics(fallbackItem),
+                    SourceVideoMetrics.FromBaseItem(fallbackItem, fbStreams),
                     fbAudioIndex,
                     fbAudioOrd,
                     fbSubIndex,
@@ -2375,7 +2435,12 @@ public class AIUpscaleController : ControllerBase
             ModelExplanation = rtRecord.ModelExplanation,
             Codec = rtRecord.Codec,
             Precision = rtRecord.Precision,
-            DedupMode = rtRecord.DedupMode
+            DedupMode = rtRecord.DedupMode,
+            WorkerId = rtRecord.WorkerId,
+            WorkerName = rtRecord.WorkerName,
+            ServiceFps = rtRecord.ServiceFps,
+            SourceFps = rtRecord.SourceFps,
+            ActiveBackend = rtRecord.ActiveBackend
         });
     }
 
@@ -2402,36 +2467,13 @@ public class AIUpscaleController : ControllerBase
             : null;
 
         long clientTicks = request.PositionTicks is > 0 ? request.PositionTicks.Value : 0;
-        long restoredTicks;
-        if (activeRt is not null)
-        {
-            if (request.PositionIsAbsolute || activeRt.UsesInPlacePlayer)
-            {
-                restoredTicks = clientTicks > 0
-                    ? clientTicks
-                    : (activeRt.LastReportedAbsoluteTicks > 0
-                        ? activeRt.LastReportedAbsoluteTicks
-                        : activeRt.StartPositionTicks);
-            }
-            else if (clientTicks > 0)
-            {
-                restoredTicks = activeRt.ComputeAbsolutePositionTicks(clientTicks, positionIsAbsolute: false);
-            }
-            else if (activeRt.LastReportedAbsoluteTicks > 0)
-            {
-                restoredTicks = activeRt.LastReportedAbsoluteTicks;
-            }
-            else
-            {
-                restoredTicks = activeRt.ComputeAbsolutePositionTicks(
-                    session?.PlayState?.PositionTicks ?? 0,
-                    positionIsAbsolute: false);
-            }
-        }
-        else
-        {
-            restoredTicks = clientTicks > 0 ? clientTicks : (session?.PlayState?.PositionTicks ?? 0);
-        }
+        long restoredTicks = ResolveAbsolutePlaybackTicks(
+            activeRt,
+            clientTicks,
+            request.PositionIsAbsolute,
+            session?.PlayState?.PositionTicks ?? 0,
+            runTimeTicks: null,
+            guardHtml5ZeroReset: false);
 
         if (itemId != Guid.Empty)
         {
@@ -2550,7 +2592,19 @@ public class AIUpscaleController : ControllerBase
             .HeartbeatSessionAsync(sessionId, request?.IsPaused ?? false, cancellationToken)
             .ConfigureAwait(false);
         return alive
-            ? Ok(new { alive = true })
+            ? Ok(new
+            {
+                alive = true,
+                serviceFps = record.ServiceFps,
+                avgFps = record.AvgFps,
+                sourceFps = record.SourceFps,
+                framesProcessed = record.FramesProcessed,
+                framesReused = record.FramesReused,
+                backend = record.ActiveBackend,
+                workerName = record.WorkerName,
+                workerId = record.WorkerId,
+                workerState = record.WorkerState
+            })
             : StatusCode(StatusCodes.Status410Gone, new { alive = false });
     }
 
@@ -2755,7 +2809,7 @@ public class AIUpscaleController : ControllerBase
             }
         }
 
-        SourceVideoMetrics sourceMetrics = ExtractSourceMetrics(item);
+        SourceVideoMetrics sourceMetrics = SourceVideoMetrics.FromBaseItem(item);
 
         List<WorkerModelStatus> models = [];
         List<WorkerBenchmarkResult> benchmarks = [];
@@ -2772,17 +2826,96 @@ public class AIUpscaleController : ControllerBase
         return _recommender.Recommend(classification, sourceMetrics, mode, models, benchmarks, config);
     }
 
-    private static SourceVideoMetrics ExtractSourceMetrics(BaseItem item)
+    private (Guid ItemId, string ItemName, string JellyfinSource) ResolveCachedItemContext(
+        WorkerCacheEntry entry,
+        UpscaleJob? tracked)
     {
-        MediaStream? videoStream = item.GetMediaStreams()
-            .FirstOrDefault(s => s.Type == MediaStreamType.Video);
-        return new SourceVideoMetrics
+        string jellyfinSource = !string.IsNullOrWhiteSpace(entry.JellyfinSourcePath)
+            ? entry.JellyfinSourcePath
+            : entry.SourcePath;
+
+        BaseItem? libraryItem = null;
+        if (tracked is not null && tracked.ItemId != Guid.Empty)
         {
-            Width = videoStream?.Width ?? item.Width,
-            Height = videoStream?.Height ?? item.Height,
-            Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
-            BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
-        };
+            libraryItem = _libraryManager.GetItemById(tracked.ItemId);
+        }
+
+        if (libraryItem is null && !string.IsNullOrWhiteSpace(jellyfinSource))
+        {
+            try
+            {
+                libraryItem = _libraryManager.FindByPath(jellyfinSource, isFolder: false);
+            }
+            catch
+            {
+                // Ignore lookup failures on unmapped/removed paths.
+            }
+        }
+
+        Guid itemId = libraryItem?.Id ?? tracked?.ItemId ?? Guid.Empty;
+        string itemName = !string.IsNullOrWhiteSpace(tracked?.ItemName)
+            ? tracked.ItemName
+            : (!string.IsNullOrWhiteSpace(libraryItem?.Name)
+                ? libraryItem.Name
+                : Path.GetFileNameWithoutExtension(jellyfinSource));
+        return (itemId, itemName, jellyfinSource);
+    }
+
+    private static long ResolveAbsolutePlaybackTicks(
+        RealtimeSessionRecord? session,
+        long clientTicks,
+        bool positionIsAbsolute,
+        long jellyfinSessionTicks,
+        long? runTimeTicks,
+        bool guardHtml5ZeroReset)
+    {
+        long resolved;
+        if (session is not null)
+        {
+            if (positionIsAbsolute || session.UsesInPlacePlayer)
+            {
+                resolved = clientTicks > 0
+                    ? clientTicks
+                    : (session.LastReportedAbsoluteTicks > 0
+                        ? session.LastReportedAbsoluteTicks
+                        : session.StartPositionTicks);
+            }
+            else if (clientTicks > 0)
+            {
+                resolved = session.ComputeAbsolutePositionTicks(clientTicks, positionIsAbsolute: false);
+            }
+            else if (session.LastReportedAbsoluteTicks > 0)
+            {
+                resolved = session.LastReportedAbsoluteTicks;
+            }
+            else
+            {
+                resolved = session.ComputeAbsolutePositionTicks(jellyfinSessionTicks, positionIsAbsolute: false);
+            }
+        }
+        else if (clientTicks <= 0)
+        {
+            resolved = jellyfinSessionTicks;
+        }
+        else if (guardHtml5ZeroReset &&
+                 !positionIsAbsolute &&
+                 clientTicks <= TimeSpan.FromSeconds(10).Ticks &&
+                 jellyfinSessionTicks > clientTicks + TimeSpan.FromSeconds(15).Ticks)
+        {
+            // Protect against transcoded HTML5 <video>.currentTime resetting near 0s mid-video.
+            resolved = jellyfinSessionTicks;
+        }
+        else
+        {
+            resolved = clientTicks;
+        }
+
+        if (runTimeTicks is > 0 && resolved > runTimeTicks.Value)
+        {
+            resolved = runTimeTicks.Value;
+        }
+
+        return resolved;
     }
 
     private SessionInfo? FindCallerPlaybackSession(
@@ -2821,24 +2954,6 @@ public class AIUpscaleController : ControllerBase
             .Where(s => s.NowPlayingItem is not null)
             .OrderByDescending(s => s.LastPlaybackCheckIn)
             .FirstOrDefault();
-    }
-
-    private string ResolvePublicBaseUrl()
-    {
-        try
-        {
-            string smart = _appHost.GetSmartApiUrl(Request);
-            if (!string.IsNullOrWhiteSpace(smart))
-            {
-                return smart.TrimEnd('/');
-            }
-        }
-        catch
-        {
-            // Fall through to Request host reconstruction.
-        }
-
-        return $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
     }
 
     private bool IsItemVisibleToCaller(BaseItem item, Guid userId, bool isAdmin)
@@ -2918,15 +3033,57 @@ public class AIUpscaleController : ControllerBase
         CompletedAtUtc = job.CompletedAtUtc
     };
 
-    private (Guid UserId, bool IsAdmin) GetCallerIdentity()
+    private static RealtimeSessionRecord RedactRealtimeSessionForNonAdmin(RealtimeSessionRecord session) => new()
     {
-        string? rawId = User.FindFirstValue("Jellyfin-UserId")
-            ?? User.FindFirstValue(ClaimTypes.NameIdentifier);
-        _ = Guid.TryParse(rawId, out Guid userId);
-        bool isAdmin = User.IsInRole("Administrator")
-            || string.Equals(User.FindFirstValue("Jellyfin-IsAdministrator"), "true", StringComparison.OrdinalIgnoreCase);
-        return (userId, isAdmin);
-    }
+        SessionId = session.SessionId,
+        ItemId = session.ItemId,
+        UserId = session.UserId,
+        DeviceId = session.DeviceId,
+        JellyfinSessionId = session.JellyfinSessionId,
+        ClientInstanceId = session.ClientInstanceId,
+        Mode = session.Mode,
+        State = session.State,
+        Generation = session.Generation,
+        UsesVodTimeline = session.UsesVodTimeline,
+        SegmentSeconds = session.SegmentSeconds,
+        TotalSegments = session.TotalSegments,
+        IsPaused = session.IsPaused,
+        LastHeartbeatUtc = session.LastHeartbeatUtc,
+        ModelId = session.ModelId,
+        ModelExplanation = session.ModelExplanation,
+        Codec = session.Codec,
+        Precision = session.Precision,
+        Deinterlace = session.Deinterlace,
+        DedupMode = session.DedupMode,
+        AudioPolicy = session.AudioPolicy,
+        WorkerName = session.WorkerName,
+        WorkerUrl = null,
+        WorkerId = session.WorkerId,
+        SourceFps = session.SourceFps,
+        ServiceFps = session.ServiceFps,
+        AvgFps = session.AvgFps,
+        FramesProcessed = session.FramesProcessed,
+        FramesReused = session.FramesReused,
+        ActiveBackend = session.ActiveBackend,
+        WorkerState = session.WorkerState,
+        MediaSourceId = session.MediaSourceId,
+        AudioStreamIndex = session.AudioStreamIndex,
+        SubtitleStreamIndex = session.SubtitleStreamIndex,
+        BurnedSubtitleStreamIndex = session.BurnedSubtitleStreamIndex,
+        OutputWidth = session.OutputWidth,
+        OutputHeight = session.OutputHeight,
+        StartSeconds = session.StartSeconds,
+        RunTimeTicks = session.RunTimeTicks,
+        ClientStartTimeTicks = session.ClientStartTimeTicks,
+        UsesInPlacePlayer = session.UsesInPlacePlayer,
+        LastReportedAbsoluteTicks = session.LastReportedAbsoluteTicks,
+        StartedAtUtc = session.StartedAtUtc,
+        LastAccessUtc = session.LastAccessUtc,
+        SwitchGraceUntilUtc = session.SwitchGraceUntilUtc
+    };
+
+    private (Guid UserId, bool IsAdmin) GetCallerIdentity()
+        => ClaimsIdentityHelper.ResolveCallerIdentity(User);
 }
 
 /// <summary>
@@ -3125,6 +3282,8 @@ public sealed class CurrentPlaybackStateDto
 
     public int SourceHeight { get; set; }
 
+    public double SourceFps { get; set; }
+
     public long RunTimeTicks { get; set; }
 
     public long PositionTicks { get; set; }
@@ -3147,20 +3306,38 @@ public sealed class CurrentPlaybackStateDto
 
     public bool UsesInPlacePlayer { get; set; }
 
+    public double ServiceFps { get; set; }
+
+    public double AvgFps { get; set; }
+
+    public int FramesProcessed { get; set; }
+
+    public string? ActiveBackend { get; set; }
+
+    public string? WorkerName { get; set; }
+
+    public string? WorkerId { get; set; }
+
     public RealtimeSessionRecord? ActiveRealtimeSession { get; set; }
 
     public string? OriginalMediaSourceId { get; set; }
 }
 
 /// <summary>
-/// Request payload for <c>POST /AIUpscale/Playback/Switch</c>.
+/// Shared abstract base request for real-time playback control endpoints targeting a client device and item.
 /// </summary>
-public sealed class SwitchRealtimePlaybackRequest
+public abstract class RealtimePlaybackRequestBase
 {
     public string? DeviceId { get; set; }
 
     public Guid ItemId { get; set; }
+}
 
+/// <summary>
+/// Request payload for <c>POST /AIUpscale/Playback/Switch</c>.
+/// </summary>
+public sealed class SwitchRealtimePlaybackRequest : RealtimePlaybackRequestBase
+{
     public long? PositionTicks { get; set; }
 
     public bool PositionIsAbsolute { get; set; }
@@ -3185,6 +3362,8 @@ public sealed class SwitchRealtimePlaybackRequest
 
     public string? Precision { get; set; }
 
+    public string? PreferredWorker { get; set; }
+
     public string? Deinterlace { get; set; }
 
     public string? DedupMode { get; set; }
@@ -3199,12 +3378,8 @@ public sealed class SwitchRealtimePlaybackRequest
 /// <summary>
 /// Request payload for <c>POST /AIUpscale/Playback/FallbackSwitch</c>.
 /// </summary>
-public sealed class FallbackSwitchRequest
+public sealed class FallbackSwitchRequest : RealtimePlaybackRequestBase
 {
-    public string? DeviceId { get; set; }
-
-    public Guid ItemId { get; set; }
-
     public string? SessionId { get; set; }
 }
 
@@ -3270,17 +3445,23 @@ public sealed class SwitchPlaybackResultDto
     public string? Deinterlace { get; set; }
 
     public string? DedupMode { get; set; }
+
+    public string? WorkerId { get; set; }
+
+    public string? WorkerName { get; set; }
+
+    public double ServiceFps { get; set; }
+
+    public double SourceFps { get; set; }
+
+    public string? ActiveBackend { get; set; }
 }
 
 /// <summary>
 /// Request payload for <c>POST /AIUpscale/Playback/CommitSwitch</c>.
 /// </summary>
-public sealed class CommitSwitchRequest
+public sealed class CommitSwitchRequest : RealtimePlaybackRequestBase
 {
-    public string? DeviceId { get; set; }
-
-    public Guid ItemId { get; set; }
-
     public string? SessionId { get; set; }
 
     public long? PositionTicks { get; set; }
@@ -3297,12 +3478,8 @@ public sealed class HeartbeatRealtimeRequest
 /// <summary>
 /// Request payload for <c>POST /AIUpscale/Playback/Restore</c>.
 /// </summary>
-public sealed class RestorePlaybackRequest
+public sealed class RestorePlaybackRequest : RealtimePlaybackRequestBase
 {
-    public string? DeviceId { get; set; }
-
-    public Guid ItemId { get; set; }
-
     public long? PositionTicks { get; set; }
 
     public bool PositionIsAbsolute { get; set; }

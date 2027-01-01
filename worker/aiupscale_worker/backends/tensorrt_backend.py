@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import inspect
 import logging
-import math
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from aiupscale_worker.backends.base import (
+    CudaTorchUpscaleBackend,
     LanczosBackend,
     OutputPixelFormat,
     TileConfig,
@@ -428,7 +428,7 @@ def build_trt_engine_bytes(
     return bytes(serialized)
 
 
-class TensorRTBackend(UpscaleBackend):
+class TensorRTBackend(CudaTorchUpscaleBackend):
     """TensorRT super-resolution backend with unified TRT 8.6 and TRT 10.x execution adapters."""
 
     def __init__(
@@ -441,14 +441,13 @@ class TensorRTBackend(UpscaleBackend):
         profile: DynamicShapeProfile | None = None,
         tile_config: TileConfig | None = None,
     ) -> None:
+        super().__init__(tile_config=tile_config, scale=2)
         self._engine_cache = engine_cache
         self._model_id = model_id
         self._gpu = gpu
         self._precision = gpu.recommended_precision if precision == "auto" else precision
         self._explicit_profile = profile
         self._profile = profile or DEFAULT_SHAPE_PROFILE
-        self._tile_config = tile_config or TileConfig()
-        self._scale = 2
         self._runtime: Any = None
         self._engine: Any = None
         self._context: Any = None
@@ -467,7 +466,6 @@ class TensorRTBackend(UpscaleBackend):
         self._profile_max_h = self._profile.max_height
         self._profile_max_w = self._profile.max_width
         self._profile_max_batch = max(1, self._profile.max_batch)
-        self._infer_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -476,10 +474,6 @@ class TensorRTBackend(UpscaleBackend):
     @property
     def precision(self) -> str:
         return self._precision
-
-    @property
-    def scale(self) -> int:
-        return self._scale
 
     @property
     def supports_nv12_output(self) -> bool:
@@ -1092,91 +1086,27 @@ class TensorRTBackend(UpscaleBackend):
                         in_dtype=in_dtype,
                         torch_mod=torch,
                     )
-                    tile_size = tile_cfg.tile_size
-                    overlap = min(max(tile_cfg.overlap, 0), tile_size // 4)
-                    tiles_y = math.ceil(height / tile_size)
-                    tiles_x = math.ceil(width / tile_size)
-
-                    # Collect all tiles and pad them to ONE uniform (uniform_h, uniform_w) shape
-                    # so TensorRT never thrashes across 6-12 different dynamic shapes per frame
-                    # and can execute every tile (including border tiles) in full max_batch chunks!
-                    raw_tiles: list[tuple[Any, int, int, int, int, int, int, int, int]] = []
-                    max_th = self._profile_min_h
-                    max_tw = self._profile_min_w
-                    for ty in range(tiles_y):
-                        for tx in range(tiles_x):
-                            ofs_y = ty * tile_size
-                            ofs_x = tx * tile_size
-                            end_y = min(ofs_y + tile_size, height)
-                            end_x = min(ofs_x + tile_size, width)
-
-                            in_sy = max(ofs_y - overlap, 0)
-                            in_sx = max(ofs_x - overlap, 0)
-                            in_ey = min(end_y + overlap, height)
-                            in_ex = min(end_x + overlap, width)
-
-                            tile_t = full_in[:, :, in_sy:in_ey, in_sx:in_ex]
-                            th = in_ey - in_sy
-                            tw = in_ex - in_sx
-                            max_th = max(max_th, th)
-                            max_tw = max(max_tw, tw)
-                            raw_tiles.append(
-                                (tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw)
-                            )
-
-                    uniform_h = min(self._profile_max_h, ((max_th + 7) // 8) * 8)
-                    uniform_w = min(self._profile_max_w, ((max_tw + 7) // 8) * 8)
-                    uniform_h = max(uniform_h, max_th, self._profile_min_h)
-                    uniform_w = max(uniform_w, max_tw, self._profile_min_w)
-
-                    padded_items: list[tuple[Any, int, int, int, int, int, int]] = []
-                    for tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx, th, tw in raw_tiles:
-                        pad_h = max(0, uniform_h - th)
-                        pad_w = max(0, uniform_w - tw)
-                        if pad_h > 0 or pad_w > 0:
-                            tile_t = functional.pad(
-                                tile_t, (0, pad_w, 0, pad_h), mode="replicate"
-                            )
-                        padded_items.append((tile_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx))
-
-                    canvas: Any = None
-                    max_b = max(1, self._profile_max_batch)
-                    for idx in range(0, len(padded_items), max_b):
-                        chunk = padded_items[idx : idx + max_b]
-                        batch_t = (
-                            chunk[0][0].contiguous()
-                            if len(chunk) == 1
-                            else torch.cat([c[0] for c in chunk], dim=0).contiguous()
-                        )
-                        out_chunk = self._execute_trt_tensor(
+                    canvas = self._stitch_tiled_nchw_on_device(
+                        full_in,
+                        height=height,
+                        width=width,
+                        tile_cfg=tile_cfg,
+                        min_h=self._profile_min_h,
+                        min_w=self._profile_min_w,
+                        max_h=self._profile_max_h,
+                        max_w=self._profile_max_w,
+                        max_batch=max(1, self._profile_max_batch),
+                        infer_chunk_fn=lambda batch_t: self._execute_trt_tensor(
                             batch_t,
                             device=device,
                             out_dtype=out_dtype,
                             stream_ptr=stream_ptr,
                             torch_mod=torch,
-                        )
-                        actual_scale = max(1, int(out_chunk.shape[2]) // uniform_h)
-                        if actual_scale != self._scale:
-                            self._scale = actual_scale
-                        if canvas is None:
-                            canvas = torch.empty(
-                                (1, 3, height * self._scale, width * self._scale),
-                                device=device,
-                                dtype=out_dtype,
-                            )
-                        s = self._scale
-                        for b_i, (_t, ofs_y, end_y, ofs_x, end_x, in_sy, in_sx) in enumerate(
-                            chunk
-                        ):
-                            cy0 = (ofs_y - in_sy) * s
-                            cx0 = (ofs_x - in_sx) * s
-                            cy1 = cy0 + (end_y - ofs_y) * s
-                            cx1 = cx0 + (end_x - ofs_x) * s
-                            canvas[0, :, ofs_y * s : end_y * s, ofs_x * s : end_x * s] = (
-                                out_chunk[b_i, :, cy0:cy1, cx0:cx1]
-                            )
-
-                    assert canvas is not None
+                        ),
+                        torch_mod=torch,
+                        device=device,
+                        out_dtype=out_dtype,
+                    )
                     return self._finalize_device_output(
                         canvas,
                         batch_size=1,
@@ -1224,11 +1154,7 @@ class TensorRTBackend(UpscaleBackend):
         color_space: str | None = None,
         input_format: OutputPixelFormat = "rgb24",
     ) -> np.ndarray:
-        if input_format == "nv12":
-            in_h = (frame_rgb.shape[0] * 2) // 3
-            in_w = frame_rgb.shape[1]
-        else:
-            in_h, in_w = frame_rgb.shape[:2]
+        in_h, in_w = self._frame_dimensions(frame_rgb, input_format)
         tile_cfg = effective_tile_config_for_profile(
             self._tile_config,
             in_h,
@@ -1270,13 +1196,12 @@ class TensorRTBackend(UpscaleBackend):
             self._scale,
             tile_cfg,
         )
-        if target_size is not None and (
-            stitched.shape[1] != target_size[0] or stitched.shape[0] != target_size[1]
-        ):
-            stitched = resize_frame(stitched, target_size[0], target_size[1])
-        if output_format == "nv12":
-            return rgb_to_nv12_np(stitched, color_space=color_space)
-        return stitched
+        return self._finalize_cpu_frame(
+            stitched,
+            target_size=target_size,
+            output_format=output_format,
+            color_space=color_space,
+        )
 
     def upscale_batch(
         self,
@@ -1302,11 +1227,7 @@ class TensorRTBackend(UpscaleBackend):
             ]
 
         first_shape = frames_rgb[0].shape
-        if input_format == "nv12":
-            in_h = (first_shape[0] * 2) // 3
-            in_w = first_shape[1]
-        else:
-            in_h, in_w = first_shape[:2]
+        in_h, in_w = self._frame_dimensions(frames_rgb[0], input_format)
         tile_cfg = effective_tile_config_for_profile(
             self._tile_config,
             in_h,
@@ -1344,44 +1265,30 @@ class TensorRTBackend(UpscaleBackend):
             )
         return results
 
-    def unload(self) -> None:
-        acquired = self._infer_lock.acquire(timeout=5.0)
-        if not acquired:
-            logger.warning(
-                "Timed out waiting for TensorRT inference lock during unload for %s; "
-                "inference thread may be stuck in CUDA.",
-                self._model_id,
-            )
-            return
+    @property
+    def _unload_label(self) -> str:
+        return f"TensorRT ({self._model_id})"
+
+    def _release_device_resources(self) -> None:
         try:
-            try:
-                import torch  # type: ignore[import-untyped]
+            import torch  # type: ignore[import-untyped]
 
-                for stream in self._streams:
-                    stream.synchronize()
-                if self._stream is not None and self._stream not in self._streams:
-                    self._stream.synchronize()
-                if torch.cuda.is_available():
-                    torch.cuda.set_device(self._gpu.index)
-                    torch.cuda.synchronize(self._gpu.index)
-            except Exception:
-                pass
-            self._context = None
-            self._engine = None
-            self._runtime = None
-            self._stream = None
-            self._streams = []
-            self._pinned_in_bufs.clear()
-            self._pinned_out_bufs.clear()
-            try:
-                import torch  # type: ignore[import-untyped]
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
-        finally:
-            self._infer_lock.release()
+            for stream in self._streams:
+                stream.synchronize()
+            if self._stream is not None and self._stream not in self._streams:
+                self._stream.synchronize()
+            if torch.cuda.is_available():
+                torch.cuda.set_device(self._gpu.index)
+                torch.cuda.synchronize(self._gpu.index)
+        except Exception:
+            pass
+        self._context = None
+        self._engine = None
+        self._runtime = None
+        self._stream = None
+        self._streams = []
+        self._pinned_in_bufs.clear()
+        self._pinned_out_bufs.clear()
 
 
 def create_backend(

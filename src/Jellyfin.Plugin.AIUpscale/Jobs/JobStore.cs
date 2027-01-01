@@ -109,6 +109,28 @@ public sealed class JobStore
         EnsureMigrations(conn);
     }
 
+    private static readonly (string Column, string Definition)[] MigrationColumns =
+    [
+        ("cache_cleaned", "INTEGER NOT NULL DEFAULT 0"),
+        ("deinterlace", "TEXT NOT NULL DEFAULT 'auto'"),
+        ("bit_depth", "TEXT NOT NULL DEFAULT 'auto'"),
+        ("replace_original", "INTEGER NOT NULL DEFAULT 0"),
+        ("bypass_schedule_window", "INTEGER NOT NULL DEFAULT 1"),
+        ("worker_name", "TEXT NULL"),
+        ("worker_url", "TEXT NULL"),
+        ("preferred_worker_name", "TEXT NULL"),
+        ("preferred_worker_url", "TEXT NULL"),
+        ("active_backend", "TEXT NULL"),
+        ("active_device", "TEXT NULL"),
+        ("active_precision", "TEXT NULL"),
+        ("active_encoder", "TEXT NULL"),
+        ("backend_warning", "TEXT NULL"),
+        ("allow_cpu_fallback", "INTEGER NOT NULL DEFAULT 1"),
+        ("output_mode", "INTEGER NOT NULL DEFAULT 0"),
+        ("trash_folder_name", "TEXT NOT NULL DEFAULT '.aiupscale-trash'"),
+        ("trash_retention_days", "INTEGER NOT NULL DEFAULT 7")
+    ];
+
     private static void EnsureMigrations(SqliteConnection conn)
     {
         var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -122,108 +144,23 @@ public sealed class JobStore
             }
         }
 
-        if (!existingColumns.Contains("cache_cleaned"))
+        foreach ((string col, string def) in MigrationColumns)
         {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN cache_cleaned INTEGER NOT NULL DEFAULT 0;";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("deinterlace"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN deinterlace TEXT NOT NULL DEFAULT 'auto';";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("bit_depth"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN bit_depth TEXT NOT NULL DEFAULT 'auto';";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("replace_original"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN replace_original INTEGER NOT NULL DEFAULT 0;";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("bypass_schedule_window"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN bypass_schedule_window INTEGER NOT NULL DEFAULT 1;";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("worker_name"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN worker_name TEXT NULL;";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("worker_url"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN worker_url TEXT NULL;";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("preferred_worker_name"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN preferred_worker_name TEXT NULL;";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("preferred_worker_url"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN preferred_worker_url TEXT NULL;";
-            alter.ExecuteNonQuery();
-        }
-
-        foreach (string col in new[] { "active_backend", "active_device", "active_precision", "active_encoder", "backend_warning" })
-        {
-            if (!existingColumns.Contains(col))
+            if (existingColumns.Contains(col))
             {
-                using SqliteCommand alter = conn.CreateCommand();
-                alter.CommandText = $"ALTER TABLE upscale_jobs ADD COLUMN {col} TEXT NULL;";
-                alter.ExecuteNonQuery();
+                continue;
             }
-        }
 
-        if (!existingColumns.Contains("allow_cpu_fallback"))
-        {
             using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN allow_cpu_fallback INTEGER NOT NULL DEFAULT 1;";
+            alter.CommandText = $"ALTER TABLE upscale_jobs ADD COLUMN {col} {def};";
             alter.ExecuteNonQuery();
-        }
 
-        if (!existingColumns.Contains("output_mode"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN output_mode INTEGER NOT NULL DEFAULT 0;";
-            alter.ExecuteNonQuery();
-            using SqliteCommand backfill = conn.CreateCommand();
-            backfill.CommandText = $"UPDATE upscale_jobs SET output_mode = {(int)OutputMode.ReplaceOriginalWithTrash} WHERE replace_original != 0;";
-            backfill.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("trash_folder_name"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN trash_folder_name TEXT NOT NULL DEFAULT '.aiupscale-trash';";
-            alter.ExecuteNonQuery();
-        }
-
-        if (!existingColumns.Contains("trash_retention_days"))
-        {
-            using SqliteCommand alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE upscale_jobs ADD COLUMN trash_retention_days INTEGER NOT NULL DEFAULT 7;";
-            alter.ExecuteNonQuery();
+            if (string.Equals(col, "output_mode", StringComparison.OrdinalIgnoreCase))
+            {
+                using SqliteCommand backfill = conn.CreateCommand();
+                backfill.CommandText = $"UPDATE upscale_jobs SET output_mode = {(int)OutputMode.ReplaceOriginalWithTrash} WHERE replace_original != 0;";
+                backfill.ExecuteNonQuery();
+            }
         }
     }
 

@@ -18,7 +18,7 @@ namespace Jellyfin.Plugin.AIUpscale.Sessions;
 ///    true movie timestamp in Jellyfin session state and persisted watch progress instead of
 ///    resetting resume state back to <c>0:00</c>.
 /// </summary>
-public sealed class PlaybackLifecycleListener : IHostedService
+public sealed class PlaybackLifecycleListener : BackgroundService
 {
     private static readonly TimeSpan ProgressPersistInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(10);
@@ -30,8 +30,6 @@ public sealed class PlaybackLifecycleListener : IHostedService
     private readonly IUserManager? _userManager;
     private readonly IUserDataManager? _userDataManager;
     private readonly ILogger<PlaybackLifecycleListener> _logger;
-    private CancellationTokenSource? _reaperCts;
-    private Task? _reaperTask;
 
     public PlaybackLifecycleListener(
         ISessionManager jellyfinSessions,
@@ -48,64 +46,44 @@ public sealed class PlaybackLifecycleListener : IHostedService
     }
 
     /// <inheritdoc />
-    public Task StartAsync(CancellationToken cancellationToken)
+    public override Task StartAsync(CancellationToken cancellationToken)
     {
         _jellyfinSessions.PlaybackStart += OnPlaybackStart;
         _jellyfinSessions.PlaybackProgress += OnPlaybackProgress;
         _jellyfinSessions.PlaybackStopped += OnPlaybackStopped;
         _jellyfinSessions.SessionEnded += OnSessionEnded;
-
-        _reaperCts = new CancellationTokenSource();
-        _reaperTask = RunReaperLoopAsync(_reaperCts.Token);
-        return Task.CompletedTask;
+        return base.StartAsync(cancellationToken);
     }
 
     /// <inheritdoc />
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public override Task StopAsync(CancellationToken cancellationToken)
     {
         _jellyfinSessions.PlaybackStart -= OnPlaybackStart;
         _jellyfinSessions.PlaybackProgress -= OnPlaybackProgress;
         _jellyfinSessions.PlaybackStopped -= OnPlaybackStopped;
         _jellyfinSessions.SessionEnded -= OnSessionEnded;
-
-        if (_reaperCts is not null)
-        {
-            await _reaperCts.CancelAsync().ConfigureAwait(false);
-            if (_reaperTask is not null)
-            {
-                try
-                {
-                    await _reaperTask.WaitAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            }
-
-            _reaperCts.Dispose();
-            _reaperCts = null;
-            _reaperTask = null;
-        }
+        return base.StopAsync(cancellationToken);
     }
 
-    private async Task RunReaperLoopAsync(CancellationToken cancellationToken)
+    /// <inheritdoc />
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(ReaperInterval);
         try
         {
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
                 try
                 {
                     int reaped = await _realtimeSessions
-                        .ReapOrphanedSessionsAsync(_jellyfinSessions.Sessions.ToList(), cancellationToken)
+                        .ReapOrphanedSessionsAsync(_jellyfinSessions.Sessions.ToList(), stoppingToken)
                         .ConfigureAwait(false);
                     if (reaped > 0)
                     {
                         _logger.LogInformation("Reaped {Count} orphaned real-time AI upscale session(s).", reaped);
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
                     break;
                 }

@@ -13,7 +13,7 @@ from pathlib import Path
 from aiupscale_worker.batch.job_runner import BatchJobManager
 from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.gpu.nvml_monitor import detect_gpus
-from aiupscale_worker.gpu.scheduler import GpuLease, MultiGpuScheduler
+from aiupscale_worker.gpu.scheduler import GpuLease, MultiGpuScheduler, select_gpu_by_index
 from aiupscale_worker.models.engine_cache import EngineCache
 from aiupscale_worker.models.registry import ModelRegistry
 from aiupscale_worker.realtime.hls_session import (
@@ -92,25 +92,14 @@ class RealtimeSessionManager:
             return None, None
         require_nvenc = request.codec.endswith("_nvenc") and not request.allow_cpu_fallback
         if self._gpu_scheduler is not None:
-            alloc = self._gpu_scheduler.acquire(
+            return self._gpu_scheduler.acquire_or_fallback(
                 gpus,
                 kind="realtime",
                 preferred_index=request.gpu_index,
                 require_nvenc=require_nvenc,
+                allow_nvenc_fallback=request.allow_cpu_fallback,
             )
-            if alloc is None and request.allow_cpu_fallback:
-                alloc = self._gpu_scheduler.acquire(
-                    gpus,
-                    kind="realtime",
-                    preferred_index=request.gpu_index,
-                    require_nvenc=False,
-                )
-            if alloc is not None:
-                return alloc
-        for g in gpus:
-            if g.index == request.gpu_index:
-                return g, None
-        return gpus[0], None
+        return select_gpu_by_index(gpus, request.gpu_index), None
 
     def start_session(
         self,
@@ -230,14 +219,19 @@ class RealtimeSessionManager:
                 )
         return True
 
-    def heartbeat_session(self, session_id: str, *, paused: bool = False) -> bool:
-        """Renew a session's liveness lease and update its pause state."""
+    def heartbeat_session(
+        self,
+        session_id: str,
+        *,
+        paused: bool = False,
+    ) -> RealtimeSessionInfo | None:
+        """Renew a session's liveness lease, update pause state, and return live telemetry."""
         with self._lock:
             session = self._sessions.get(session_id)
         if session is None:
-            return False
+            return None
         session.set_paused(paused)
-        return True
+        return session.info()
 
     def resolve_or_wait_asset(
         self,
@@ -280,28 +274,6 @@ class RealtimeSessionManager:
             )
 
         session.touch()
-        candidate = (session.session_dir / filename).resolve()
-        root = session.session_dir.resolve()
-        if root not in candidate.parents:
-            return None
-        return candidate if candidate.is_file() else None
-
-    def resolve_session_file(self, session_id: str, filename: str) -> Path | None:
-        """Safely resolve a requested HLS playlist/segment inside the session directory."""
-        if "/" in filename or "\\" in filename or ".." in filename:
-            return None
-
-        with self._lock:
-            session = self._sessions.get(session_id)
-        if session is None:
-            return None
-
-        seg_match = _SEGMENT_FILE_RE.match(filename)
-        if seg_match is not None:
-            session.record_segment_request(int(seg_match.group(1)))
-        elif not session.vod_timeline:
-            session.touch()
-
         candidate = (session.session_dir / filename).resolve()
         root = session.session_dir.resolve()
         if root not in candidate.parents:

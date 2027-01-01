@@ -1,5 +1,7 @@
 using Jellyfin.Plugin.AIUpscale.Configuration;
 using Jellyfin.Plugin.AIUpscale.Worker;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Model.Entities;
 
 namespace Jellyfin.Plugin.AIUpscale.Detection;
 
@@ -24,6 +26,23 @@ public sealed class SourceVideoMetrics
     public double Fps { get; init; } = 24.0;
 
     public long BitrateBps { get; init; }
+
+    /// <summary>
+    /// Extracts video resolution, frame rate, and bitrate metrics from a Jellyfin <see cref="BaseItem"/>.
+    /// </summary>
+    public static SourceVideoMetrics FromBaseItem(BaseItem item, IReadOnlyList<MediaStream>? streams = null)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        IReadOnlyList<MediaStream> resolvedStreams = streams ?? item.GetMediaStreams();
+        MediaStream? videoStream = resolvedStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
+        return new SourceVideoMetrics
+        {
+            Width = videoStream?.Width ?? item.Width,
+            Height = videoStream?.Height ?? item.Height,
+            Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
+            BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
+        };
+    }
 }
 
 /// <summary>

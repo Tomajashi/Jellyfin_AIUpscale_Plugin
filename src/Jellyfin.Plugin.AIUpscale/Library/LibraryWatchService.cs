@@ -170,7 +170,7 @@ public sealed class LibraryWatchService : IHostedService
         List<UpscaleJob> existingJobs = _jobManager.GetJobs();
         HashSet<string> knownOutputs = existingJobs
             .Where(j => !string.IsNullOrWhiteSpace(j.OutputPath))
-            .Select(j => NormalizePath(j.OutputPath))
+            .Select(j => MediaScanner.NormalizePath(j.OutputPath))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (MediaScanner.IsAiOutputPath(candidate.Path, knownOutputs))
@@ -244,41 +244,7 @@ public sealed class LibraryWatchService : IHostedService
     }
 
     private string ResolveLibraryName(string path)
-    {
-        if (_libraryManager is null)
-        {
-            return "Library";
-        }
-
-        string normalized = NormalizePath(path);
-        try
-        {
-            foreach (VirtualFolderInfo folder in _libraryManager.GetVirtualFolders()
-                .OrderByDescending(f => f.Locations?.Max(l => l?.Length ?? 0) ?? 0))
-            {
-                if (string.IsNullOrWhiteSpace(folder.Name) || folder.Locations is null)
-                {
-                    continue;
-                }
-
-                foreach (string loc in folder.Locations)
-                {
-                    if (!string.IsNullOrWhiteSpace(loc) &&
-                        normalized.StartsWith(NormalizePath(loc), StringComparison.OrdinalIgnoreCase))
-                    {
-                        return folder.Name;
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // Ignore virtual folder lookup issues.
-        }
-
-        return "Library";
-    }
-
-    private static string NormalizePath(string path) =>
-        path.Replace('\\', '/').TrimEnd('/');
+        => _libraryManager is null
+            ? "Library"
+            : MediaScanner.ResolveLibraryName(path, MediaScanner.BuildVirtualFolderMap(_libraryManager));
 }

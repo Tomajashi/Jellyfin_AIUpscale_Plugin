@@ -182,9 +182,7 @@ public sealed class WebClientInjectionMiddleware
             return json;
         }
 
-        string videoCodec = session.Codec.Contains("av1", StringComparison.OrdinalIgnoreCase)
-            ? "av1"
-            : (session.Codec.Contains("hevc", StringComparison.OrdinalIgnoreCase) ? "hevc" : "h264");
+        string videoCodec = RealtimeSessionManager.ResolveVideoCodecShortName(session.Codec);
 
         foreach (JsonNode? srcNode in sources)
         {
@@ -706,14 +704,7 @@ public sealed class WebClientInjectionMiddleware
 
         try
         {
-            MediaStream? videoStream = itemStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video);
-            var metrics = new SourceVideoMetrics
-            {
-                Width = videoStream?.Width ?? item.Width,
-                Height = videoStream?.Height ?? item.Height,
-                Fps = videoStream?.RealFrameRate ?? videoStream?.AverageFrameRate ?? 24.0,
-                BitrateBps = videoStream?.BitRate ?? item.TotalBitrate ?? 0
-            };
+            SourceVideoMetrics metrics = SourceVideoMetrics.FromBaseItem(item, itemStreams);
 
             long exactResumeTicks = activeSession.ResolveTrackSwitchPositionTicks(requestedStartTimeTicks);
             long clientOffsetTicks = requestedStartTimeTicks is > 0 ? requestedStartTimeTicks.Value : 0L;
@@ -886,18 +877,7 @@ public sealed class WebClientInjectionMiddleware
 
     private static Guid? ResolveAuthenticatedUserId(HttpContext context)
     {
-        if (context.User?.Identity?.IsAuthenticated != true)
-        {
-            return null;
-        }
-
-        string? claimId = context.User.FindFirstValue("Jellyfin-UserId")
-            ?? context.User.FindFirstValue(ClaimTypes.NameIdentifier);
-        if (Guid.TryParse(claimId, out Guid parsedClaim) && parsedClaim != Guid.Empty)
-        {
-            return parsedClaim;
-        }
-
-        return null;
+        Guid userId = ClaimsIdentityHelper.ResolveAuthenticatedUserId(context.User);
+        return userId != Guid.Empty ? userId : null;
     }
 }

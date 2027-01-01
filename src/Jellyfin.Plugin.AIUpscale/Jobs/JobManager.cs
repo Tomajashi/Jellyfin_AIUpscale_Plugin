@@ -182,9 +182,7 @@ public sealed class JobManager
 
         PluginConfiguration config = _configProvider();
         int targetHeight = request.TargetHeight is > 0 ? request.TargetHeight.Value : config.DefaultTargetHeight;
-        string codec = string.IsNullOrWhiteSpace(request.Codec) ? config.DefaultCodec : request.Codec.Trim();
         string modelId = ResolveModelId(request.ModelId, config);
-        int gpuIndex = request.GpuIndex ?? (config.GpuIndices.Length > 0 ? config.GpuIndices[0] : 0);
         OutputMode effectiveOutputMode = request.OutputMode ?? config.OutputMode;
         string deinterlace = string.IsNullOrWhiteSpace(request.Deinterlace)
             ? (string.IsNullOrWhiteSpace(config.DeinterlaceMode) ? "auto" : config.DeinterlaceMode.Trim())
@@ -192,15 +190,6 @@ public sealed class JobManager
         string bitDepth = string.IsNullOrWhiteSpace(request.BitDepth)
             ? (string.IsNullOrWhiteSpace(config.OutputBitDepth) ? "auto" : config.OutputBitDepth.Trim())
             : request.BitDepth.Trim();
-
-        string outputPath = OutputPathResolver.Resolve(
-            sourcePath,
-            config,
-            targetHeight: targetHeight,
-            targetWidth: request.TargetWidth,
-            modelId: modelId,
-            codec: codec,
-            overrideMode: effectiveOutputMode);
 
         string? preferredWorkerUrl = null;
         string? preferredWorkerName = null;
@@ -259,17 +248,14 @@ public sealed class JobManager
             : config.TrashFolderName.Trim();
         int effectiveTrashRetentionDays = Math.Max(0, config.TrashRetentionDays);
 
-        if (!string.Equals(effectiveCodec, codec, StringComparison.OrdinalIgnoreCase))
-        {
-            outputPath = OutputPathResolver.Resolve(
-                sourcePath,
-                config,
-                targetHeight: targetHeight,
-                targetWidth: request.TargetWidth,
-                modelId: modelId,
-                codec: effectiveCodec,
-                overrideMode: effectiveOutputMode);
-        }
+        string outputPath = OutputPathResolver.Resolve(
+            sourcePath,
+            config,
+            targetHeight: targetHeight,
+            targetWidth: request.TargetWidth,
+            modelId: modelId,
+            codec: effectiveCodec,
+            overrideMode: effectiveOutputMode);
 
         var job = new UpscaleJob
         {
@@ -669,22 +655,6 @@ public sealed class JobManager
         return _store.GetById(job.Id) ?? job;
     }
 
-    public UpscaleJob? RetryJob(string jobId)
-    {
-        UpscaleJob? job = _store.GetById(jobId);
-        if (job is null)
-        {
-            return null;
-        }
-
-        job.State = UpscaleJobState.Queued;
-        job.Error = null;
-        job.CompletedAtUtc = null;
-        job.CacheCleaned = false;
-        _store.Upsert(job);
-        return job;
-    }
-
     public async Task<bool> CancelJobAsync(
         string jobId,
         bool deleteCache = false,
@@ -827,41 +797,15 @@ public sealed class JobManager
 
         if (job.IsActiveOnWorker)
         {
-            string? currentUrl = job.WorkerUrl?.Trim().TrimEnd('/');
-            bool sameActiveWorker = !string.IsNullOrWhiteSpace(targetUrl) &&
-                !string.IsNullOrWhiteSpace(currentUrl) &&
-                string.Equals(currentUrl, targetUrl, StringComparison.OrdinalIgnoreCase);
-
-            if (sameActiveWorker)
+            (bool alreadyOnTarget, _) = await MigrateActiveJobOffCurrentWorkerAsync(
+                job,
+                targetUrl,
+                targetName,
+                cancellationToken).ConfigureAwait(false);
+            if (alreadyOnTarget)
             {
-                job.PreferredWorkerUrl = targetUrl;
-                job.PreferredWorkerName = targetName;
-                _store.Upsert(job);
                 return job;
             }
-
-            // Stop active execution on the previous worker (keeping chunk cache intact) before migrating.
-            try
-            {
-                await _worker
-                    .CancelBatchJobAsync(job.Id, deleteCache: false, currentUrl, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Cancel on previous worker {OldWorker} failed while reassigning active job {JobId}; continuing reassignment.",
-                    job.WorkerName ?? currentUrl ?? "unknown",
-                    job.Id);
-            }
-
-            job.WorkerUrl = null;
-            job.WorkerName = null;
-            job.Error = null;
-            job.AvgFps = 0.0;
-            job.EtaSeconds = null;
-            job.State = UpscaleJobState.Queued;
         }
 
         job.PreferredWorkerUrl = targetUrl;
@@ -956,40 +900,21 @@ public sealed class JobManager
 
             if (job.IsActiveOnWorker)
             {
-                string? currentUrl = job.WorkerUrl?.Trim().TrimEnd('/');
-                if (!string.IsNullOrWhiteSpace(normalizedTargetUrl) &&
-                    !string.IsNullOrWhiteSpace(currentUrl) &&
-                    string.Equals(currentUrl, normalizedTargetUrl, StringComparison.OrdinalIgnoreCase))
+                (bool alreadyOnTarget, bool migrated) = await MigrateActiveJobOffCurrentWorkerAsync(
+                    job,
+                    normalizedTargetUrl,
+                    targetName,
+                    cancellationToken).ConfigureAwait(false);
+                if (alreadyOnTarget)
                 {
-                    job.PreferredWorkerUrl = normalizedTargetUrl;
-                    job.PreferredWorkerName = targetName;
-                    _store.Upsert(job);
                     reassigned++;
                     continue;
                 }
 
-                try
+                if (migrated)
                 {
-                    await _worker
-                        .CancelBatchJobAsync(job.Id, deleteCache: false, currentUrl, cancellationToken)
-                        .ConfigureAwait(false);
+                    migratedActive++;
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(
-                        ex,
-                        "Cancel on previous worker {OldWorker} failed during bulk reassignment of job {JobId}.",
-                        job.WorkerName ?? currentUrl ?? "unknown",
-                        job.Id);
-                }
-
-                job.WorkerUrl = null;
-                job.WorkerName = null;
-                job.Error = null;
-                job.AvgFps = 0.0;
-                job.EtaSeconds = null;
-                job.State = UpscaleJobState.Queued;
-                migratedActive++;
             }
 
             job.PreferredWorkerUrl = normalizedTargetUrl;
@@ -1019,6 +944,49 @@ public sealed class JobManager
             TargetWorkerUrl = normalizedTargetUrl,
             SkippedReasons = skippedReasons
         };
+    }
+
+    private async Task<(bool AlreadyOnTarget, bool Migrated)> MigrateActiveJobOffCurrentWorkerAsync(
+        UpscaleJob job,
+        string? targetUrl,
+        string? targetName,
+        CancellationToken cancellationToken)
+    {
+        string? currentUrl = job.WorkerUrl?.Trim().TrimEnd('/');
+        bool sameActiveWorker = !string.IsNullOrWhiteSpace(targetUrl) &&
+            !string.IsNullOrWhiteSpace(currentUrl) &&
+            string.Equals(currentUrl, targetUrl, StringComparison.OrdinalIgnoreCase);
+
+        if (sameActiveWorker)
+        {
+            job.PreferredWorkerUrl = targetUrl;
+            job.PreferredWorkerName = targetName;
+            _store.Upsert(job);
+            return (true, false);
+        }
+
+        try
+        {
+            await _worker
+                .CancelBatchJobAsync(job.Id, deleteCache: false, currentUrl, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Cancel on previous worker {OldWorker} failed while migrating active job {JobId}; continuing reassignment.",
+                job.WorkerName ?? currentUrl ?? "unknown",
+                job.Id);
+        }
+
+        job.WorkerUrl = null;
+        job.WorkerName = null;
+        job.Error = null;
+        job.AvgFps = 0.0;
+        job.EtaSeconds = null;
+        job.State = UpscaleJobState.Queued;
+        return (false, true);
     }
 
     private WorkerNodeConfig ValidateBatchTargetWorker(string workerUrl, int requiredTargetHeight)
@@ -1300,32 +1268,14 @@ public sealed class JobManager
             job.EtaSeconds = evt.EtaSeconds.Value;
         }
 
-        if (!string.IsNullOrWhiteSpace(evt.ActiveBackend))
-        {
-            job.ActiveBackend = evt.ActiveBackend;
-        }
-
-        if (!string.IsNullOrWhiteSpace(evt.ActiveDevice))
-        {
-            job.ActiveDevice = evt.ActiveDevice;
-        }
-
-        if (!string.IsNullOrWhiteSpace(evt.ActivePrecision))
-        {
-            job.ActivePrecision = evt.ActivePrecision;
-        }
-
-        if (!string.IsNullOrWhiteSpace(evt.ActiveEncoder))
-        {
-            job.ActiveEncoder = evt.ActiveEncoder;
-        }
-
-        if (evt.BackendWarning is not null)
-        {
-            job.BackendWarning = evt.BackendWarning;
-        }
-
-        job.Error = evt.Error;
+        ApplyRuntimeMetadata(
+            job,
+            evt.ActiveBackend,
+            evt.ActiveDevice,
+            evt.ActivePrecision,
+            evt.ActiveEncoder,
+            evt.BackendWarning,
+            evt.Error);
 
         bool completedEvent = string.Equals(evt.Event, "job_completed", StringComparison.OrdinalIgnoreCase)
             || job.State == UpscaleJobState.Completed;
@@ -1778,32 +1728,14 @@ public sealed class JobManager
 
         job.AvgFps = remote.AvgFps;
         job.EtaSeconds = remote.EtaSeconds;
-        if (!string.IsNullOrWhiteSpace(remote.ActiveBackend))
-        {
-            job.ActiveBackend = remote.ActiveBackend;
-        }
-
-        if (!string.IsNullOrWhiteSpace(remote.ActiveDevice))
-        {
-            job.ActiveDevice = remote.ActiveDevice;
-        }
-
-        if (!string.IsNullOrWhiteSpace(remote.ActivePrecision))
-        {
-            job.ActivePrecision = remote.ActivePrecision;
-        }
-
-        if (!string.IsNullOrWhiteSpace(remote.ActiveEncoder))
-        {
-            job.ActiveEncoder = remote.ActiveEncoder;
-        }
-
-        if (remote.BackendWarning is not null)
-        {
-            job.BackendWarning = remote.BackendWarning;
-        }
-
-        job.Error = remote.Error;
+        ApplyRuntimeMetadata(
+            job,
+            remote.ActiveBackend,
+            remote.ActiveDevice,
+            remote.ActivePrecision,
+            remote.ActiveEncoder,
+            remote.BackendWarning,
+            remote.Error);
         if (!string.IsNullOrWhiteSpace(remote.WorkerName))
         {
             job.WorkerName = remote.WorkerName;
@@ -1825,6 +1757,43 @@ public sealed class JobManager
         {
             job.CompletedAtUtc = DateTime.UtcNow;
         }
+    }
+
+    private static void ApplyRuntimeMetadata(
+        UpscaleJob job,
+        string? activeBackend,
+        string? activeDevice,
+        string? activePrecision,
+        string? activeEncoder,
+        string? backendWarning,
+        string? error)
+    {
+        if (!string.IsNullOrWhiteSpace(activeBackend))
+        {
+            job.ActiveBackend = activeBackend;
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeDevice))
+        {
+            job.ActiveDevice = activeDevice;
+        }
+
+        if (!string.IsNullOrWhiteSpace(activePrecision))
+        {
+            job.ActivePrecision = activePrecision;
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeEncoder))
+        {
+            job.ActiveEncoder = activeEncoder;
+        }
+
+        if (backendWarning is not null)
+        {
+            job.BackendWarning = backendWarning;
+        }
+
+        job.Error = error;
     }
 
     private static string ResolveModelId(string? requestedModelId, PluginConfiguration config)

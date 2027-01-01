@@ -1292,7 +1292,7 @@
           <div class="aiu-header">
             <h2 class="aiu-dashboard-title">
               <span>AI Upscale</span>
-              <span class="aiu-dashboard-version" id="PluginVersionBadge">v0.2.0</span>
+              <span class="aiu-dashboard-version" id="PluginVersionBadge">v0.2.1</span>
             </h2>
             <div class="aiu-header-right">
               <div class="aiu-header-pill is-checking" id="WorkerHeaderPill">
@@ -1656,6 +1656,13 @@
                     <option value="hevc_nvenc">HEVC NVENC</option>
                     <option value="av1_nvenc">AV1 NVENC (Ada / RTX 40+)</option>
                   </select>
+                </div>
+                <div class="selectContainer">
+                  <label class="selectLabel" for="PreferredRealtimeWorkerUrl">Preferred Real-Time Worker</label>
+                  <select id="PreferredRealtimeWorkerUrl" name="PreferredRealtimeWorkerUrl" is="emby-select" class="emby-select-withcolor emby-select">
+                    <option value="">Auto (Lowest Latency Available RT Worker)</option>
+                  </select>
+                  <div class="fieldDescription">Default GPU worker host used for real-time playback when the player leaves Worker on Auto. Only workers with <strong>Real-Time</strong> enabled can be selected; if offline, playback automatically fails over to another online RT worker.</div>
                 </div>
                 <div class="selectContainer">
                   <label class="selectLabel" for="AnimationRealtimeFrameMode">Animation Partial-Frame Upscaling</label>

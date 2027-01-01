@@ -38,9 +38,8 @@ from aiupscale_worker.gpu.benchmark import (
     BenchmarkStore,
     benchmark_backend,
 )
-from aiupscale_worker.gpu.capabilities import GpuCapabilities
 from aiupscale_worker.gpu.nvml_monitor import detect_gpus
-from aiupscale_worker.gpu.scheduler import MultiGpuScheduler
+from aiupscale_worker.gpu.scheduler import MultiGpuScheduler, select_gpu_by_index
 from aiupscale_worker.logging_config import configure_logging
 from aiupscale_worker.models.downloader import ChecksumMismatchError, download_model
 from aiupscale_worker.models.engine_cache import EngineCache
@@ -98,15 +97,6 @@ class SeekSessionRequest(BaseModel):
 
 class HeartbeatSessionRequest(BaseModel):
     paused: bool = False
-
-
-def _select_gpu(gpus: list[GpuCapabilities], gpu_index: int) -> GpuCapabilities | None:
-    if not gpus:
-        return None
-    for gpu in gpus:
-        if gpu.index == gpu_index:
-            return gpu
-    return gpus[0]
 
 
 def create_app(settings: WorkerSettings | None = None) -> FastAPI:
@@ -313,7 +303,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
                 ffmpeg_path=resolved.ffmpeg_path,
                 probe_encoders=False,
             )
-            gpu = _select_gpu(gpus, req.gpu_index)
+            gpu = select_gpu_by_index(gpus, req.gpu_index)
             if gpu is None:
                 raise HTTPException(status_code=503, detail="No compatible NVIDIA GPU detected.")
             if get_tensorrt_version() is None:
@@ -359,7 +349,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
                 ffmpeg_path=resolved.ffmpeg_path,
                 probe_encoders=False,
             )
-            gpu = _select_gpu(gpus, req.gpu_index)
+            gpu = select_gpu_by_index(gpus, req.gpu_index)
             backend = create_backend(
                 model_id=spec.id,
                 model_path=model_path,
@@ -543,7 +533,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
                 ffmpeg_path=resolved.ffmpeg_path,
                 probe_encoders=False,
             )
-            gpu = _select_gpu(gpus, req.gpu_index)
+            gpu = select_gpu_by_index(gpus, req.gpu_index)
             return generate_frame_preview(
                 req,
                 registry=registry,
@@ -614,9 +604,21 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         req: HeartbeatSessionRequest | None = None,
     ) -> dict[str, Any]:
         paused = req.paused if req is not None else False
-        if not session_manager.heartbeat_session(session_id, paused=paused):
+        info = session_manager.heartbeat_session(session_id, paused=paused)
+        if info is None:
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
-        return {"session_id": session_id, "alive": True, "paused": paused}
+        return {
+            "session_id": session_id,
+            "alive": True,
+            "paused": paused,
+            "state": info.state,
+            "backend": info.backend,
+            "fps": info.fps,
+            "avg_fps": info.avg_fps,
+            "live_fps": info.live_fps,
+            "frames_processed": info.frames_processed,
+            "frames_reused": info.frames_reused,
+        }
 
     @app.delete("/sessions/{session_id}", dependencies=[Depends(verify_api_key)])
     def delete_session(session_id: str) -> dict[str, Any]:
@@ -737,7 +739,7 @@ def cli(argv: list[str] | None = None) -> None:
         ffmpeg_path=settings.ffmpeg_path,
         probe_encoders=True,
     )
-    gpu = _select_gpu(gpus, args.gpu)
+    gpu = select_gpu_by_index(gpus, args.gpu)
     spec = registry.get_spec(args.model)
     if spec is None:
         raise SystemExit(f"Unknown model ID: {args.model}")

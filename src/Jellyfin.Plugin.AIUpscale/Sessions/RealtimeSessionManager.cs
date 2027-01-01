@@ -60,12 +60,13 @@ public readonly record struct PlaybackOwnerKey(Guid UserId, string DeviceId, Gui
 public sealed class OwnerSlot
 {
     private long _generation;
+    private CancellationTokenSource? _activeCts;
 
     public SemaphoreSlim Gate { get; } = new(1, 1);
 
     public long CurrentGeneration => Interlocked.Read(ref _generation);
 
-    public CancellationTokenSource? ProvisioningCts { get; set; }
+    public CancellationTokenSource? ProvisioningCts => Volatile.Read(ref _activeCts);
 
     public long NextGeneration() => Interlocked.Increment(ref _generation);
 
@@ -73,7 +74,6 @@ public sealed class OwnerSlot
     {
         Interlocked.Increment(ref _generation);
         CancellationTokenSource? cts = Interlocked.Exchange(ref _activeCts, null);
-        ProvisioningCts = null;
         if (cts is not null)
         {
             try
@@ -85,8 +85,6 @@ public sealed class OwnerSlot
             }
         }
     }
-
-    private CancellationTokenSource? _activeCts;
 
     public CancellationTokenSource BeginProvisioningCts(CancellationToken externalToken)
     {
@@ -105,17 +103,12 @@ public sealed class OwnerSlot
 
         var linked = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
         _activeCts = linked;
-        ProvisioningCts = linked;
         return linked;
     }
 
     public void EndProvisioningCts(CancellationTokenSource cts)
     {
-        if (ReferenceEquals(Interlocked.CompareExchange(ref _activeCts, null, cts), cts))
-        {
-            ProvisioningCts = null;
-        }
-
+        Interlocked.CompareExchange(ref _activeCts, null, cts);
         cts.Dispose();
     }
 }
@@ -138,6 +131,8 @@ public sealed class StartRealtimeUpscaleRequest
     public string? Codec { get; set; }
 
     public string? Precision { get; set; }
+
+    public string? PreferredWorker { get; set; }
 
     public string? Deinterlace { get; set; }
 
@@ -187,45 +182,6 @@ public sealed class PendingRealtimePlaybackOptions
 {
     public Guid UserId { get; init; }
 
-    public string DeviceId { get; init; } = string.Empty;
-
-    public string? JellyfinSessionId { get; set; }
-
-    public string? ClientInstanceId { get; init; }
-
-    public RealtimeSessionMode Mode { get; set; } = RealtimeSessionMode.SessionSwitch;
-
-    public RealtimeSessionState State { get; set; } = RealtimeSessionState.Active;
-
-    public long Generation { get; init; }
-
-    public string? SupersededPlaySessionId { get; set; }
-
-    public string? BoundPlaySessionId { get; set; }
-
-    public bool UsesVodTimeline { get; init; }
-
-    public double SegmentSeconds { get; init; } = 2.0;
-
-    public int TotalSegments { get; init; }
-
-    public bool IsPaused { get; set; }
-
-    public DateTime LastHeartbeatUtc { get; set; } = DateTime.UtcNow;
-
-    public DateTime? TrackSwitchPendingUntilUtc { get; set; }
-
-    public DateTime? AttachDeadlineUtc { get; set; }
-
-    [JsonIgnore]
-    public long StopConfirmGeneration;
-
-    [JsonIgnore]
-    public CancellationTokenSource SessionCts { get; } = new();
-
-    [JsonIgnore]
-    public bool IsStopped => State == RealtimeSessionState.Stopped || SessionCts.IsCancellationRequested;
-
     public Guid ItemId { get; init; }
 
     public long PositionTicks { get; init; }
@@ -239,6 +195,8 @@ public sealed class PendingRealtimePlaybackOptions
     public string? Codec { get; init; }
 
     public string? Precision { get; init; }
+
+    public string? PreferredWorker { get; init; }
 
     public string? PublicBaseUrl { get; init; }
 
@@ -312,9 +270,85 @@ public sealed class RealtimeSessionRecord
     [JsonIgnore]
     public string SourcePath { get; init; } = string.Empty;
 
+    private readonly string? _workerId;
+
     public string? WorkerName { get; init; }
 
     public string? WorkerUrl { get; init; }
+
+    public string? WorkerId
+    {
+        get => !string.IsNullOrWhiteSpace(_workerId)
+            ? _workerId
+            : (string.IsNullOrWhiteSpace(WorkerUrl) ? null : WorkerNodeConfig.ComputeWorkerId(WorkerUrl));
+        init => _workerId = value;
+    }
+
+    public double SourceFps { get; set; }
+
+    public double ServiceFps { get; set; }
+
+    public double AvgFps { get; set; }
+
+    public int FramesProcessed { get; set; }
+
+    public int FramesReused { get; set; }
+
+    public string? ActiveBackend { get; set; }
+
+    public string? WorkerState { get; set; }
+
+    [JsonIgnore]
+    public DateTime LastTelemetryUtc { get; set; } = DateTime.MinValue;
+
+    /// <summary>
+    /// Applies live service FPS and worker processing telemetry from a worker session or heartbeat snapshot.
+    /// </summary>
+    public void ApplyWorkerTelemetry(WorkerRealtimeSessionInfo? info)
+    {
+        if (info is null)
+        {
+            return;
+        }
+
+        if (info.Fps > 0)
+        {
+            SourceFps = Math.Round(info.Fps, 2);
+        }
+
+        if (info.AvgFps > 0)
+        {
+            AvgFps = Math.Round(info.AvgFps, 2);
+        }
+
+        double effectiveFps = info.LiveFps > 0 ? info.LiveFps : info.AvgFps;
+        if (effectiveFps > 0)
+        {
+            ServiceFps = Math.Round(effectiveFps, 2);
+        }
+
+        if (info.FramesProcessed > 0)
+        {
+            FramesProcessed = info.FramesProcessed;
+        }
+
+        if (info.FramesReused > 0)
+        {
+            FramesReused = info.FramesReused;
+        }
+
+        if (!string.IsNullOrWhiteSpace(info.Backend))
+        {
+            ActiveBackend = info.Backend;
+        }
+
+        if (!string.IsNullOrWhiteSpace(info.State))
+        {
+            WorkerState = info.State;
+        }
+
+        LastTelemetryUtc = DateTime.UtcNow;
+    }
 
     public string? MediaSourceId { get; init; }
 
@@ -984,6 +1018,24 @@ public sealed class RealtimeSessionManager
     }
 
     /// <summary>
+    /// Maps an FFmpeg encoder codec name (e.g. <c>hevc_nvenc</c>) to Jellyfin's short codec tag (<c>h264</c>, <c>hevc</c>, <c>av1</c>).
+    /// </summary>
+    public static string ResolveVideoCodecShortName(string? encoderCodec)
+    {
+        if (string.IsNullOrWhiteSpace(encoderCodec))
+        {
+            return "h264";
+        }
+
+        if (encoderCodec.Contains("av1", StringComparison.OrdinalIgnoreCase))
+        {
+            return "av1";
+        }
+
+        return encoderCodec.Contains("hevc", StringComparison.OrdinalIgnoreCase) ? "hevc" : "h264";
+    }
+
+    /// <summary>
     /// Selects a video codec compatible with the client's supported MSE codecs when in-place Web overlay
     /// playback is requested, preventing unnecessary session-switch fallbacks.
     /// </summary>
@@ -1106,8 +1158,8 @@ public sealed class RealtimeSessionManager
                 List<WorkerBenchmarkResult> benchmarks = [];
                 try
                 {
-                    models = await _worker.GetModelsAsync(cancellationToken).ConfigureAwait(false);
-                    benchmarks = await _worker.GetBenchmarksAsync(cancellationToken).ConfigureAwait(false);
+                    models = await _worker.GetModelsAsync(request.PreferredWorker, cancellationToken).ConfigureAwait(false);
+                    benchmarks = await _worker.GetBenchmarksAsync(request.PreferredWorker, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -1186,9 +1238,9 @@ public sealed class RealtimeSessionManager
                 LookaheadSegments = Math.Clamp(request.LookaheadSegments, 1, 5)
             };
 
-            WorkerRealtimeSessionInfo info = await _worker
-                .StartRealtimeSessionAsync(workerReq, cancellationToken)
-                .ConfigureAwait(false);
+            WorkerRealtimeSessionInfo info = string.IsNullOrWhiteSpace(request.PreferredWorker)
+                ? await _worker.StartRealtimeSessionAsync(workerReq, cancellationToken).ConfigureAwait(false)
+                : await _worker.StartRealtimeSessionAsync(workerReq, request.PreferredWorker, cancellationToken).ConfigureAwait(false);
 
             RealtimeSessionMode mode = request.Mode
                 ?? (request.UsesInPlacePlayer ? RealtimeSessionMode.WebOverlay : RealtimeSessionMode.SessionSwitch);
@@ -1232,11 +1284,13 @@ public sealed class RealtimeSessionManager
                 UsesInPlacePlayer = request.UsesInPlacePlayer,
                 LastReportedAbsoluteTicks = (long)Math.Round(Math.Max(0.0, info.StartSeconds) * TimeSpan.TicksPerSecond),
                 LastHeartbeatUtc = now,
+                SourceFps = info.Fps > 0 ? Math.Round(info.Fps, 2) : Math.Round(sourceMetrics.Fps, 2),
                 StreamToken = GenerateStreamToken(),
                 SwitchGraceUntilUtc = request.UsesInPlacePlayer
                     ? now
                     : now.AddSeconds(15)
             };
+            record.ApplyWorkerTelemetry(info);
 
             _sessions[record.SessionId] = record;
             _logger.LogInformation(
@@ -1557,6 +1611,39 @@ public sealed class RealtimeSessionManager
         return stopped;
     }
 
+    public async Task RefreshSessionTelemetryAsync(
+        RealtimeSessionRecord record,
+        TimeSpan? maxAge = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        if (record.IsStopped)
+        {
+            return;
+        }
+
+        TimeSpan threshold = maxAge ?? TimeSpan.FromMilliseconds(1500);
+        if (threshold > TimeSpan.Zero && (DateTime.UtcNow - record.LastTelemetryUtc) < threshold)
+        {
+            return;
+        }
+
+        try
+        {
+            WorkerRealtimeSessionInfo? info = await _worker
+                .GetRealtimeSessionInfoAsync(record.SessionId, cancellationToken)
+                .ConfigureAwait(false);
+            if (info is not null)
+            {
+                record.ApplyWorkerTelemetry(info);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not refresh live telemetry for real-time session {SessionId}.", record.SessionId);
+        }
+    }
+
     public async Task<bool> HeartbeatSessionAsync(
         string sessionId,
         bool isPaused,
@@ -1571,13 +1658,18 @@ public sealed class RealtimeSessionManager
         rec.IsPaused = isPaused;
         try
         {
-            bool alive = await _worker
-                .HeartbeatRealtimeSessionAsync(sessionId, isPaused, cancellationToken)
+            (bool alive, WorkerRealtimeSessionInfo? telemetry) = await _worker
+                .HeartbeatRealtimeSessionWithInfoAsync(sessionId, isPaused, cancellationToken)
                 .ConfigureAwait(false);
             if (!alive)
             {
                 MarkSessionStoppedAndRemove(sessionId);
                 return false;
+            }
+
+            if (telemetry is not null)
+            {
+                rec.ApplyWorkerTelemetry(telemetry);
             }
 
             return true;
@@ -1782,6 +1874,7 @@ public sealed class RealtimeSessionManager
                     ModelId = existing.ModelId,
                     Codec = existing.Codec,
                     Precision = existing.Precision,
+                    PreferredWorker = existing.WorkerUrl,
                     Deinterlace = existing.Deinterlace,
                     DedupMode = existing.DedupMode,
                     AudioPolicy = overrideAudioPolicy ?? existing.AudioPolicy,

@@ -12,6 +12,19 @@ from aiupscale_worker.gpu.capabilities import GpuCapabilities
 WorkloadKind = Literal["realtime", "batch"]
 
 
+def select_gpu_by_index(
+    gpus: list[GpuCapabilities],
+    gpu_index: int,
+) -> GpuCapabilities | None:
+    """Return the GPU matching gpu_index, falling back to the first available GPU."""
+    if not gpus:
+        return None
+    for gpu in gpus:
+        if gpu.index == gpu_index:
+            return gpu
+    return gpus[0]
+
+
 @dataclass
 class GpuLease:
     """Active resource reservation on a specific NVIDIA GPU."""
@@ -181,6 +194,38 @@ class MultiGpuScheduler:
             )
             self._leases[lease.lease_id] = lease
             return selected, lease
+
+    def acquire_or_fallback(
+        self,
+        gpus: list[GpuCapabilities],
+        *,
+        kind: WorkloadKind,
+        preferred_index: int,
+        require_nvenc: bool = False,
+        allow_nvenc_fallback: bool = True,
+        required_vram_mb: int = 2048,
+    ) -> tuple[GpuCapabilities | None, GpuLease | None]:
+        """Acquire a leased GPU (relaxing NVENC if allowed) or fall back to index selection."""
+        if not gpus:
+            return None, None
+        alloc = self.acquire(
+            gpus,
+            kind=kind,
+            required_vram_mb=required_vram_mb,
+            preferred_index=preferred_index,
+            require_nvenc=require_nvenc,
+        )
+        if alloc is None and require_nvenc and allow_nvenc_fallback:
+            alloc = self.acquire(
+                gpus,
+                kind=kind,
+                required_vram_mb=required_vram_mb,
+                preferred_index=preferred_index,
+                require_nvenc=False,
+            )
+        if alloc is not None:
+            return alloc
+        return select_gpu_by_index(gpus, preferred_index), None
 
     def release(self, lease_id: str) -> bool:
         with self._lock:
