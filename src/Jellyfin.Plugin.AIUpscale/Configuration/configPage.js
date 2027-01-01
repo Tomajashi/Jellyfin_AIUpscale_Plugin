@@ -2426,6 +2426,7 @@ export default function (view) {
 
   function reassignSingleJobWorker(job, targetWorkerUrl) {
     const wasRunning = isJobRunning(job);
+    const hasProgress = wasRunning || Number(job.CompletedChunks || 0) > 0 || Number(job.TotalChunks || 0) > 0;
     const workers = getEffectiveWorkersForSelectors();
     const normTarget = normalizeWorkerUrl(targetWorkerUrl);
     const targetWorker = normTarget
@@ -2433,14 +2434,26 @@ export default function (view) {
       : null;
     const targetLabel = targetWorker ? targetWorker.Name : (targetWorkerUrl || 'Auto (Split)');
 
+    if (hasProgress && targetWorkerUrl) {
+      showQueueFeedback('info', `Moving "${job.ItemName}" and its chunk cache → ${targetLabel}...`);
+    }
+
     return apiPostJson(`AIUpscale/Jobs/${encodeURIComponent(job.Id)}/AssignWorker`, {
       WorkerUrl: targetWorkerUrl || null,
     })
-      .then(() => {
+      .then((updated) => {
         const verb = wasRunning ? 'Migrated running job' : 'Reassigned';
-        showQueueFeedback('ok', `${verb} "${job.ItemName}" → ${targetLabel}.`);
+        const doneChunks = Number(updated?.CompletedChunks ?? job.CompletedChunks ?? 0);
+        const totalChunks = Number(updated?.TotalChunks ?? job.TotalChunks ?? 0);
+        const cacheTxt = doneChunks > 0 && totalChunks > 0
+          ? ` (cache moved: ${doneChunks}/${totalChunks} chunks preserved)`
+          : (hasProgress && targetWorkerUrl ? ' (chunk cache transferred)' : '');
+        showQueueFeedback('ok', `${verb} "${job.ItemName}" → ${targetLabel}${cacheTxt}.`);
         refreshJobs();
         refreshWorkerPool(false);
+        if (workerCacheLoadedOnce) {
+          refreshWorkerCaches();
+        }
       })
       .catch((err) => {
         Dashboard.alert(`Failed to reassign worker: ${extractErrorMessage(err)}`);
@@ -2546,8 +2559,8 @@ export default function (view) {
         const sel = document.createElement('select');
         sel.className = 'aiu-queue-worker-select';
         sel.title = running
-          ? 'Reassign this running job to another worker (stops cleanly on current host and moves to chosen host)'
-          : 'Assign or reassign this job to a specific batch worker or Auto (Split)';
+          ? 'Reassign this running job to another worker (stops cleanly on current host and moves its chunk cache so progress is preserved)'
+          : 'Assign or reassign this job to a specific batch worker or Auto (moves existing chunk cache automatically)';
         buildWorkerSelectOptions(sel, enabledPool, {
           includeAuto: true,
           autoLabel: 'Auto (Split)',
@@ -3383,6 +3396,7 @@ export default function (view) {
     const includeActive = Boolean(view.querySelector('#QueueReassignIncludeActive')?.checked);
     const btn = view.querySelector('#QueueReassignBtn');
     if (btn) btn.disabled = true;
+    showQueueFeedback('info', 'Reassigning jobs and transferring chunk caches to preserve progress...');
 
     apiPostJson('AIUpscale/Jobs/ReassignWorker', {
       TargetWorkerUrl: targetUrl,
@@ -3391,15 +3405,29 @@ export default function (view) {
     })
       .then((res) => {
         const targetLabel = res.TargetWorkerName || 'Auto (Split)';
-        const migratedTxt = res.MigratedActiveCount > 0 ? ` (${res.MigratedActiveCount} running migrated)` : '';
+        const details = [];
+        if (res.MigratedActiveCount > 0) {
+          details.push(`${res.MigratedActiveCount} running migrated`);
+        }
+        if (res.CacheMovedCount > 0) {
+          const bytesTxt = res.CacheTransferredBytes > 0 ? `, ${formatBytesHuman(res.CacheTransferredBytes)}` : '';
+          details.push(`moved cache for ${res.CacheMovedCount} job${res.CacheMovedCount === 1 ? '' : 's'}${bytesTxt}`);
+        }
+        const detailTxt = details.length > 0 ? ` (${details.join(' · ')})` : '';
         const skippedTxt = res.SkippedCount > 0 ? ` · ${res.SkippedCount} skipped` : '';
+        const noteTxt = Array.isArray(res.CacheTransferNotes) && res.CacheTransferNotes.length > 0
+          ? ` · Note: ${res.CacheTransferNotes[0]}`
+          : '';
         if (res.ReassignedCount > 0) {
-          showQueueFeedback('ok', `Reassigned ${res.ReassignedCount} job(s) → ${targetLabel}${migratedTxt}${skippedTxt}.`);
+          showQueueFeedback('ok', `Reassigned ${res.ReassignedCount} job(s) → ${targetLabel}${detailTxt}${skippedTxt}${noteTxt}.`);
         } else {
           showQueueFeedback('info', `No matching jobs to reassign${skippedTxt}.`);
         }
         refreshJobs();
         refreshWorkerPool(false);
+        if (workerCacheLoadedOnce) {
+          refreshWorkerCaches();
+        }
       })
       .catch((err) => {
         Dashboard.alert(`Failed to reassign jobs: ${extractErrorMessage(err)}`);

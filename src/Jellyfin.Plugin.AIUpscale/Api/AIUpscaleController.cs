@@ -91,7 +91,7 @@ public class AIUpscaleController : ControllerBase
         Version? asmVersion = typeof(Plugin).Assembly.GetName().Version;
         string pluginVersion = asmVersion is not null
             ? (asmVersion.Revision > 0 ? asmVersion.ToString(4) : asmVersion.ToString(3))
-            : "0.2.1";
+            : "0.2.2";
         var status = new PluginStatusDto
         {
             PluginVersion = pluginVersion,

@@ -77,6 +77,10 @@ public sealed class BulkReassignWorkerResult
 
     public int MigratedActiveCount { get; init; }
 
+    public int CacheMovedCount { get; init; }
+
+    public long CacheTransferredBytes { get; init; }
+
     public int SkippedCount { get; init; }
 
     public string? TargetWorkerName { get; init; }
@@ -84,6 +88,8 @@ public sealed class BulkReassignWorkerResult
     public string? TargetWorkerUrl { get; init; }
 
     public List<string> SkippedReasons { get; init; } = [];
+
+    public List<string> CacheTransferNotes { get; init; } = [];
 }
 
 /// <summary>
@@ -837,8 +843,8 @@ public sealed class JobManager
     /// <summary>
     /// Assigns (or clears when <paramref name="workerUrl"/> is null/empty) a target batch worker host
     /// for any non-completed job, including actively running jobs (which are cleanly stopped on the
-    /// current host with chunk cache preserved and immediately queued for the new host).
-    /// Strictly rejects hosts locked to Real-Time Only.
+    /// current host, have their chunk cache transferred to the new host so completed chunks are preserved,
+    /// and are immediately queued for the new host). Strictly rejects hosts locked to Real-Time Only.
     /// </summary>
     public async Task<UpscaleJob?> AssignJobWorkerAsync(
         string jobId,
@@ -865,7 +871,10 @@ public sealed class JobManager
             targetName = target.Name;
         }
 
-        if (job.IsActiveOnWorker)
+        string? previousWorkerUrl = job.WorkerUrl?.Trim().TrimEnd('/');
+        bool wasActive = job.IsActiveOnWorker;
+
+        if (wasActive)
         {
             (bool alreadyOnTarget, _) = await MigrateActiveJobOffCurrentWorkerAsync(
                 job,
@@ -877,6 +886,14 @@ public sealed class JobManager
                 return job;
             }
         }
+
+        await RelocateJobCacheForReassignmentAsync(
+            job,
+            previousWorkerUrl,
+            targetUrl,
+            targetName,
+            wasActive,
+            cancellationToken).ConfigureAwait(false);
 
         job.PreferredWorkerUrl = targetUrl;
         job.PreferredWorkerName = targetName;
@@ -896,7 +913,8 @@ public sealed class JobManager
 
     /// <summary>
     /// Bulk-reassigns matching jobs (by explicit <paramref name="jobIds"/> or optional <paramref name="sourceWorkerUrl"/>)
-    /// to <paramref name="targetWorkerUrl"/> (or Auto when null/empty), strictly excluding Real-Time Only hosts.
+    /// to <paramref name="targetWorkerUrl"/> (or Auto when null/empty), moving cached chunks to the new worker
+    /// so progress is preserved, and strictly excluding Real-Time Only hosts.
     /// </summary>
     public async Task<BulkReassignWorkerResult> ReassignJobsWorkerAsync(
         string? targetWorkerUrl,
@@ -957,7 +975,10 @@ public sealed class JobManager
 
         int reassigned = 0;
         int migratedActive = 0;
+        int cacheMovedCount = 0;
+        long cacheTransferredBytes = 0;
         var skippedReasons = new List<string>();
+        var cacheTransferNotes = new List<string>();
 
         foreach (UpscaleJob job in candidates)
         {
@@ -968,7 +989,10 @@ public sealed class JobManager
                 continue;
             }
 
-            if (job.IsActiveOnWorker)
+            string? previousWorkerUrl = job.WorkerUrl?.Trim().TrimEnd('/');
+            bool wasActive = job.IsActiveOnWorker;
+
+            if (wasActive)
             {
                 (bool alreadyOnTarget, bool migrated) = await MigrateActiveJobOffCurrentWorkerAsync(
                     job,
@@ -985,6 +1009,23 @@ public sealed class JobManager
                 {
                     migratedActive++;
                 }
+            }
+
+            WorkerCacheTransferResult transfer = await RelocateJobCacheForReassignmentAsync(
+                job,
+                previousWorkerUrl,
+                normalizedTargetUrl,
+                targetName,
+                wasActive,
+                cancellationToken).ConfigureAwait(false);
+            if (transfer.Transferred)
+            {
+                cacheMovedCount++;
+                cacheTransferredBytes += transfer.TransferredBytes;
+            }
+            else if (!string.IsNullOrWhiteSpace(transfer.Error))
+            {
+                cacheTransferNotes.Add($"'{job.ItemName}': {transfer.Error}");
             }
 
             job.PreferredWorkerUrl = normalizedTargetUrl;
@@ -1009,10 +1050,13 @@ public sealed class JobManager
         {
             ReassignedCount = reassigned,
             MigratedActiveCount = migratedActive,
+            CacheMovedCount = cacheMovedCount,
+            CacheTransferredBytes = cacheTransferredBytes,
             SkippedCount = skippedReasons.Count,
             TargetWorkerName = targetName,
             TargetWorkerUrl = normalizedTargetUrl,
-            SkippedReasons = skippedReasons
+            SkippedReasons = skippedReasons,
+            CacheTransferNotes = cacheTransferNotes
         };
     }
 
@@ -1050,13 +1094,154 @@ public sealed class JobManager
                 job.Id);
         }
 
-        job.WorkerUrl = null;
-        job.WorkerName = null;
         job.Error = null;
         job.AvgFps = 0.0;
         job.EtaSeconds = null;
         job.State = UpscaleJobState.Queued;
         return (false, true);
+    }
+
+    private async Task<WorkerCacheTransferResult> RelocateJobCacheForReassignmentAsync(
+        UpscaleJob job,
+        string? sourceWorkerUrl,
+        string? targetWorkerUrl,
+        string? targetWorkerName,
+        bool hadWorkerActivity,
+        CancellationToken cancellationToken)
+    {
+        string? srcNorm = string.IsNullOrWhiteSpace(sourceWorkerUrl) ? null : sourceWorkerUrl.Trim().TrimEnd('/');
+        string? dstNorm = string.IsNullOrWhiteSpace(targetWorkerUrl) ? null : targetWorkerUrl.Trim().TrimEnd('/');
+
+        if (srcNorm is null)
+        {
+            return new WorkerCacheTransferResult { JobId = job.Id, Transferred = false };
+        }
+
+        if (dstNorm is null)
+        {
+            // Reassigned to Auto: keep WorkerUrl pointing to the cache owner only when cached progress exists,
+            // so ReconcileAndDispatchAsync moves the cache once a concrete destination worker is selected.
+            if (!hadWorkerActivity && job.CompletedChunks <= 0 && job.TotalChunks <= 0)
+            {
+                job.WorkerUrl = null;
+                job.WorkerName = null;
+            }
+
+            return new WorkerCacheTransferResult { JobId = job.Id, Transferred = false };
+        }
+
+        if (string.Equals(srcNorm, dstNorm, StringComparison.OrdinalIgnoreCase))
+        {
+            return new WorkerCacheTransferResult { JobId = job.Id, Transferred = false };
+        }
+
+        if (!hadWorkerActivity && job.CompletedChunks <= 0 && job.TotalChunks <= 0)
+        {
+            job.WorkerUrl = null;
+            job.WorkerName = null;
+            return new WorkerCacheTransferResult { JobId = job.Id, Transferred = false };
+        }
+
+        WorkerCacheTransferResult result = await TryTransferJobCacheAsync(
+            job,
+            srcNorm,
+            dstNorm,
+            targetWorkerName,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!result.Transferred)
+        {
+            // Clear stale source pointer so dispatch to targetWorkerUrl proceeds cleanly without re-attempting.
+            job.WorkerUrl = null;
+            job.WorkerName = null;
+        }
+
+        return result;
+    }
+
+    private async Task<WorkerCacheTransferResult> TryTransferJobCacheAsync(
+        UpscaleJob job,
+        string sourceWorkerUrl,
+        string targetWorkerUrl,
+        string? targetWorkerName,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            WorkerCacheTransferResult result = await _worker
+                .TransferBatchJobCacheAsync(
+                    job.Id,
+                    sourceWorkerUrl,
+                    targetWorkerUrl,
+                    job.SourcePath,
+                    job.OutputPath,
+                    deleteSourceAfterTransfer: true,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (result.Transferred)
+            {
+                job.WorkerUrl = targetWorkerUrl;
+                job.WorkerName = string.IsNullOrWhiteSpace(targetWorkerName) ? targetWorkerUrl : targetWorkerName;
+                if (result.TotalChunks > 0)
+                {
+                    job.CompletedChunks = result.CompletedChunks;
+                    job.TotalChunks = result.TotalChunks;
+                    job.ProgressPercent = result.ProgressPercent;
+                }
+
+                _logger.LogInformation(
+                    "Moved chunk cache for job {JobId} ({Done}/{Total} chunks, {Bytes} bytes) from {OldWorker} to {NewWorker}.",
+                    job.Id,
+                    result.CompletedChunks,
+                    result.TotalChunks,
+                    result.TransferredBytes,
+                    sourceWorkerUrl,
+                    targetWorkerUrl);
+            }
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Cache transfer for job {JobId} from {OldWorker} to {NewWorker} failed; continuing reassignment without moving cache.",
+                job.Id,
+                sourceWorkerUrl,
+                targetWorkerUrl);
+            return new WorkerCacheTransferResult
+            {
+                JobId = job.Id,
+                Transferred = false,
+                Error = ex.Message
+            };
+        }
+    }
+
+    private async Task EnsureCacheOnTargetWorkerBeforeDispatchAsync(
+        UpscaleJob job,
+        WorkerNodeConfig targetNode,
+        CancellationToken cancellationToken)
+    {
+        string targetUrl = targetNode.GetEffectiveUrl();
+        string? currentCacheUrl = job.WorkerUrl?.Trim().TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(currentCacheUrl) ||
+            string.Equals(currentCacheUrl, targetUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        WorkerCacheTransferResult transfer = await TryTransferJobCacheAsync(
+            job,
+            currentCacheUrl,
+            targetUrl,
+            targetNode.Name,
+            cancellationToken).ConfigureAwait(false);
+        if (transfer.Transferred)
+        {
+            _store.Upsert(job);
+        }
     }
 
     private WorkerNodeConfig ValidateBatchTargetWorker(string workerUrl, int requiredTargetHeight)
@@ -1308,6 +1493,13 @@ public sealed class JobManager
             }
         }
 
+        if (job.State == UpscaleJobState.Queued &&
+            !string.IsNullOrWhiteSpace(evt.State) &&
+            UpscaleJob.ParseWorkerState(evt.State) is UpscaleJobState.Cancelled or UpscaleJobState.Paused or UpscaleJobState.Failed)
+        {
+            return false;
+        }
+
         if (!string.IsNullOrWhiteSpace(evt.State))
         {
             job.State = UpscaleJob.ParseWorkerState(evt.State);
@@ -1541,6 +1733,7 @@ public sealed class JobManager
 
                             try
                             {
+                                await EnsureCacheOnTargetWorkerBeforeDispatchAsync(job, pinnedNode, cancellationToken).ConfigureAwait(false);
                                 WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config, pinnedNode);
                                 WorkerJobManifest submitted = await _worker
                                     .SubmitBatchJobAsync(createReq, pinnedNode, cancellationToken)
@@ -1595,6 +1788,7 @@ public sealed class JobManager
                         string nodeUrl = targetNode.GetEffectiveUrl();
                         try
                         {
+                            await EnsureCacheOnTargetWorkerBeforeDispatchAsync(job, targetNode, cancellationToken).ConfigureAwait(false);
                             WorkerCreateJobRequest createReq = BuildCreateJobRequest(job, config, targetNode);
                             WorkerJobManifest submitted = await _worker
                                 .SubmitBatchJobAsync(createReq, targetNode, cancellationToken)

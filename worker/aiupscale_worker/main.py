@@ -10,13 +10,14 @@ import platform
 import secrets
 import shutil
 import threading
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from aiupscale_worker import __version__
@@ -26,7 +27,12 @@ from aiupscale_worker.backends.tensorrt_backend import (
     create_backend,
     get_tensorrt_version,
 )
-from aiupscale_worker.batch.job_runner import BatchJobManager, EventBus, validate_job_id
+from aiupscale_worker.batch.job_runner import (
+    BatchJobManager,
+    EventBus,
+    iter_cache_tar_stream,
+    validate_job_id,
+)
 from aiupscale_worker.batch.manifest import JobManifest, JobSettings
 from aiupscale_worker.config import WorkerSettings, get_settings, validate_media_path
 from aiupscale_worker.detection.visual_classifier import (
@@ -452,11 +458,69 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         total_bytes = sum(int(e.get("cache_size_bytes", 0)) for e in entries)
         return {"entries": entries, "total_bytes": total_bytes}
 
-    @app.delete("/cache/{job_id}", dependencies=[Depends(verify_api_key)])
-    def delete_cache_entry(job_id: str) -> dict[str, Any]:
+    @app.get("/cache/{job_id}/export", dependencies=[Depends(verify_api_key)])
+    def export_cache_entry(job_id: str) -> StreamingResponse:
+        try:
+            _, files = batch_manager.collect_exportable_cache_files(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return StreamingResponse(
+            iter_cache_tar_stream(files),
+            media_type="application/x-tar",
+            headers={"Content-Disposition": f'attachment; filename="{job_id}.tar"'},
+        )
+
+    @app.post("/cache/{job_id}/import", dependencies=[Depends(verify_api_key)])
+    async def import_cache_entry(
+        job_id: str,
+        request: Request,
+        source_path: str | None = None,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
         try:
             validate_job_id(job_id)
-            deleted = batch_manager.delete_cache_entry(job_id)
+            if source_path:
+                validate_media_path(source_path, resolved.allowed_media_roots)
+            if output_path:
+                validate_media_path(output_path, resolved.allowed_media_roots)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved.cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_archive = resolved.cache_dir / f".import_{job_id}_{uuid.uuid4().hex[:8]}.tar.tmp"
+        try:
+            with tmp_archive.open("wb") as fp:
+                async for chunk in request.stream():
+                    if chunk:
+                        fp.write(chunk)
+            return await asyncio.to_thread(
+                batch_manager.import_cache_archive,
+                job_id,
+                tmp_archive,
+                source_path=source_path,
+                output_path=output_path,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_archive.unlink(missing_ok=True)
+
+    @app.delete("/cache/{job_id}", dependencies=[Depends(verify_api_key)])
+    def delete_cache_entry(job_id: str, exclude_nonce: str | None = None) -> dict[str, Any]:
+        try:
+            validate_job_id(job_id)
+            deleted = batch_manager.delete_cache_entry(job_id, exclude_nonce=exclude_nonce)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:

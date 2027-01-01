@@ -8,10 +8,11 @@ import logging
 import os
 import re
 import shutil
+import tarfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 ChunkHook = Callable[[JobManifest, ChunkSpec], None]
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+CACHE_CHUNK_FILENAME_PATTERN = re.compile(r"^chunk_\d+\.[A-Za-z0-9]{1,8}$")
+TRANSFER_NONCE_FILENAME = ".transfer_nonce"
 
 
 def validate_job_id(job_id: str) -> str:
@@ -54,6 +57,40 @@ def validate_job_id(job_id: str) -> str:
             f"Invalid job_id {job_id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$."
         )
     return job_id
+
+
+def is_safe_cache_member(filename: str) -> bool:
+    """Allow only manifest.json and flat chunk_<n>.<ext> files inside a transferred cache."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return False
+    return filename == "manifest.json" or bool(CACHE_CHUNK_FILENAME_PATTERN.match(filename))
+
+
+def iter_cache_tar_stream(
+    files: list[tuple[str, Path]],
+    chunk_size: int = 262144,
+) -> Iterator[bytes]:
+    """Stream an uncompressed PAX tar archive of cache files with O(chunk_size) RAM usage."""
+    for arcname, path in files:
+        st = path.stat()
+        info = tarfile.TarInfo(name=arcname)
+        info.size = st.st_size
+        info.mtime = int(st.st_mtime)
+        info.mode = 0o644
+        info.type = tarfile.REGTYPE
+        yield info.tobuf(format=tarfile.PAX_FORMAT)
+        remaining = info.size
+        with path.open("rb") as handle:
+            while remaining > 0:
+                data = handle.read(min(chunk_size, remaining))
+                if not data:
+                    raise OSError(f"Unexpected EOF while streaming cache file {path.name}")
+                remaining -= len(data)
+                yield data
+        pad = (-info.size) % tarfile.BLOCKSIZE
+        if pad:
+            yield b"\0" * pad
+    yield b"\0" * (tarfile.BLOCKSIZE * 2)
 
 
 def check_disk_space(paths: list[Path], min_free_gb: float) -> tuple[bool, str | None]:
@@ -200,7 +237,7 @@ class BatchJobManager:
 
         with self._lock:
             for entry in sorted(self._cache_dir.iterdir()):
-                if not entry.is_dir():
+                if not entry.is_dir() or entry.name.startswith("."):
                     continue
                 mpath = entry / "manifest.json"
                 if not mpath.is_file():
@@ -246,7 +283,7 @@ class BatchJobManager:
 
         with self._lock:
             for entry_dir in sorted(self._cache_dir.iterdir()):
-                if not entry_dir.is_dir():
+                if not entry_dir.is_dir() or entry_dir.name.startswith("."):
                     continue
                 mpath = entry_dir / "manifest.json"
                 if not mpath.is_file():
@@ -323,28 +360,197 @@ class BatchJobManager:
         entries.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
         return entries
 
-    def delete_cache_entry(self, job_id: str) -> bool:
+    def _is_job_running_locked(self, job_id: str) -> bool:
+        thread = self._threads.get(job_id)
+        manifest = self._manifests.get(job_id)
+        return bool(
+            (thread is not None and thread.is_alive())
+            or (
+                manifest is not None
+                and manifest.state in ("analyzing", "processing", "muxing", "finalizing")
+            )
+        )
+
+    def collect_exportable_cache_files(
+        self,
+        job_id: str,
+    ) -> tuple[JobManifest, list[tuple[str, Path]]]:
+        """Validate and collect manifest.json plus completed chunk files for cache export."""
+        validate_job_id(job_id)
+        jdir = self.job_dir(job_id)
+        mpath = self.manifest_path(job_id)
+        with self._lock:
+            if self._is_job_running_locked(job_id):
+                raise RuntimeError(
+                    f"Cannot export cache for active job '{job_id}'; pause or stop it first."
+                )
+            if not mpath.is_file():
+                raise FileNotFoundError(f"Cache for job '{job_id}' not found.")
+            cleanup_orphan_parts(jdir)
+            manifest = load_manifest(mpath)
+            files: list[tuple[str, Path]] = [("manifest.json", mpath)]
+            for chunk in manifest.chunks:
+                if chunk.status != "done" or not chunk.file:
+                    continue
+                if not is_safe_cache_member(chunk.file):
+                    continue
+                chunk_path = jdir / chunk.file
+                if chunk_path.is_file():
+                    files.append((chunk.file, chunk_path))
+            return manifest.model_copy(deep=True), files
+
+    def import_cache_archive(
+        self,
+        job_id: str,
+        archive_path: Path,
+        *,
+        source_path: str | None = None,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Safely extract and register a transferred job cache tar archive from another worker."""
+        validate_job_id(job_id)
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+
+        ok_space, space_warning = check_disk_space([self._cache_dir], self._min_free_gb)
+        if not ok_space:
+            raise RuntimeError(space_warning or "Insufficient disk space to import job cache.")
+
+        with self._lock:
+            if self._is_job_running_locked(job_id):
+                raise RuntimeError(
+                    f"Cannot import cache for active job '{job_id}' on target worker."
+                )
+
+        stage_dir = self._cache_dir / f".stage_{job_id}_{uuid.uuid4().hex[:8]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        transferred_files = 0
+        transferred_bytes = 0
+
+        try:
+            try:
+                with tarfile.open(archive_path, mode="r:*") as tar:
+                    for member in tar.getmembers():
+                        if not member.isfile():
+                            raise ValueError(
+                                f"Unsupported tar entry type in cache archive: {member.name!r}"
+                            )
+                        if not is_safe_cache_member(member.name):
+                            raise ValueError(
+                                f"Disallowed file name in cache archive: {member.name!r}"
+                            )
+                        extracted = tar.extractfile(member)
+                        if extracted is None:
+                            continue
+                        dest = stage_dir / member.name
+                        with extracted, dest.open("wb") as out_fp:
+                            shutil.copyfileobj(extracted, out_fp, length=262144)
+                        transferred_files += 1
+                        transferred_bytes += dest.stat().st_size
+            except tarfile.TarError as exc:
+                raise ValueError(f"Invalid cache archive for job '{job_id}': {exc}") from exc
+
+            staged_manifest_path = stage_dir / "manifest.json"
+            if not staged_manifest_path.is_file():
+                raise ValueError(f"Cache archive for job '{job_id}' is missing manifest.json.")
+
+            manifest = load_manifest(staged_manifest_path)
+            if manifest.job_id != job_id:
+                raise ValueError(
+                    f"Cache archive job_id '{manifest.job_id}' does not match route '{job_id}'."
+                )
+
+            if source_path:
+                target_src = Path(source_path)
+                if not target_src.is_file():
+                    raise FileNotFoundError(
+                        f"Source video file not found on target worker: {source_path}"
+                    )
+                target_fp = compute_source_fingerprint(target_src)
+                if (
+                    target_fp.size != manifest.source.size
+                    or target_fp.partial_sha256 != manifest.source.partial_sha256
+                ):
+                    raise RuntimeError(
+                        "Source video on target worker does not match cached source fingerprint."
+                    )
+                # Refresh worker-local source path & filesystem mtime_ns so is_cache_valid passes
+                manifest.source = target_fp
+
+            if output_path:
+                manifest.output_path = output_path
+
+            for chunk in manifest.chunks:
+                missing_done = chunk.status == "done" and (
+                    not chunk.file
+                    or not is_safe_cache_member(chunk.file)
+                    or not (stage_dir / chunk.file).is_file()
+                )
+                if chunk.status == "processing" or missing_done:
+                    chunk.status = "pending"
+                    chunk.error = None
+
+            if manifest.state != "completed":
+                manifest.state = "interrupted"
+            manifest.error = None
+            manifest.recalculate_progress()
+
+            transfer_nonce = uuid.uuid4().hex
+            (stage_dir / TRANSFER_NONCE_FILENAME).write_text(transfer_nonce, encoding="utf-8")
+            save_manifest_atomic(manifest, staged_manifest_path)
+
+            target_dir = self.job_dir(job_id)
+            with self._lock:
+                if self._is_job_running_locked(job_id):
+                    raise RuntimeError(
+                        f"Cannot import cache for active job '{job_id}' on target worker."
+                    )
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                stage_dir.rename(target_dir)
+                self._manifests[job_id] = manifest
+                self._pause_flags[job_id] = threading.Event()
+                self._cancel_flags[job_id] = threading.Event()
+                self._paused_for_realtime.pop(job_id, None)
+
+            return {
+                "job_id": job_id,
+                "state": manifest.state,
+                "completed_chunks": manifest.completed_chunks(),
+                "total_chunks": len(manifest.chunks),
+                "progress_percent": manifest.progress_percent,
+                "transferred_files": transferred_files,
+                "transferred_bytes": transferred_bytes,
+                "transfer_nonce": transfer_nonce,
+            }
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def delete_cache_entry(self, job_id: str, *, exclude_nonce: str | None = None) -> bool:
         """Delete a non-running cached job directory from disk and memory."""
         validate_job_id(job_id)
         target_dir = self.job_dir(job_id)
+        preserve_shared_disk = False
         with self._lock:
-            thread = self._threads.get(job_id)
             manifest = self._manifests.get(job_id)
-            if (thread is not None and thread.is_alive()) or (
-                manifest is not None
-                and manifest.state in ("analyzing", "processing", "muxing", "finalizing")
-            ):
+            if self._is_job_running_locked(job_id):
                 raise RuntimeError(
                     f"Cannot delete cache for active job '{job_id}'; pause or cancel it first."
                 )
             existed = target_dir.is_dir() or manifest is not None
             if not existed:
                 return False
+            if exclude_nonce and target_dir.is_dir():
+                nonce_path = target_dir / TRANSFER_NONCE_FILENAME
+                if nonce_path.is_file():
+                    with contextlib.suppress(OSError):
+                        if nonce_path.read_text(encoding="utf-8").strip() == exclude_nonce.strip():
+                            preserve_shared_disk = True
             self._manifests.pop(job_id, None)
             self._pause_flags.pop(job_id, None)
             self._cancel_flags.pop(job_id, None)
             self._paused_for_realtime.pop(job_id, None)
-        if target_dir.is_dir():
+        if target_dir.is_dir() and not preserve_shared_disk:
             shutil.rmtree(target_dir, ignore_errors=True)
         return True
 
