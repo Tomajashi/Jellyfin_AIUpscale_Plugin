@@ -1,6 +1,6 @@
 name: "AI Upscale"
 guid: "e9d4f2a8-6b3c-4f91-9e5a-2c8d1f7b4a03"
-version: "0.2.1.0"
+version: "0.2.2.0"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 overview: "Server-side NVIDIA GPU AI video upscaling (real-time and resumable pre-upscaling) for Jellyfin."
@@ -19,6 +19,7 @@ artifacts:
   - "SQLitePCLRaw.core.dll"
   - "SQLitePCLRaw.provider.e_sqlite3.dll"
 changelog: |-
+  - v0.2.2: Automatic chunk cache migration when reassigning pre-upscaling jobs between workers (preserving completed chunks and progress), dedicated Completed tab in Queue with automatic transfer, live RT FPS in Playback Info, compact vertical RT UI, and RT worker settings.
   - v0.2.1: Live AI real-time upscaling FPS in Playback Info, compact vertical RT AI Upscale playback controls with no horizontal scroll, real-time worker selector and preferred worker settings, and codebase-wide cleanup and abstraction.
   - v0.2.0: Full-timeline virtual-VOD HLS worker, zero-hijack seamless Web MSE overlay, queue-preserving JMP handoff, instant multi-layer playback teardown, graceful language/subtitle switching, responsive settings page, and multi-worker cache recovery.
   - v0.1.9: Full FFmpeg GPU offload (NV12 end-to-end + overlay_cuda PGS burn-in), native FP16 TensorRT I/O, ultra-fast 2x real-time models, animation partial-frame upscaling, 4x batch VRAM OOM fix, Clear Failed/Cancelled Queue button, and client overlay GPU-RAM hardening. (Increment plugin version on major feature releases.)

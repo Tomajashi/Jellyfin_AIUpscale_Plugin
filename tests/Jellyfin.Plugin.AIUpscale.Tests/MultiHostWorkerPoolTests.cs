@@ -1175,6 +1175,204 @@ public class MultiHostWorkerPoolTests : IDisposable
         Assert.Equal(180, hbInfo.FramesProcessed);
     }
 
+    [Fact]
+    public async Task AssignJobWorkerAsync_AndBulkReassign_MoveChunkCacheAcrossWorkersPreservingProgress()
+    {
+        byte[] fakeTarPayload = Encoding.UTF8.GetBytes("PAX-TAR-CACHE-STREAM-WITH-COMPLETED-CHUNKS");
+        var exportedByHost = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var importedByHost = new Dictionary<string, (string Query, byte[] Body)>(StringComparer.OrdinalIgnoreCase);
+        var deletedCaches = new List<(string Host, string PathAndQuery)>();
+        var jobsByHost = new Dictionary<string, Dictionary<string, WorkerJobManifest>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["worker-a"] = new(StringComparer.Ordinal),
+            ["worker-b"] = new(StringComparer.Ordinal)
+        };
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            string path = req.RequestUri.AbsolutePath;
+
+            if (path == "/health")
+            {
+                return JsonResponse("""{"status":"ok","version":"0.2.2","runtime_tier":"modern"}""");
+            }
+
+            Dictionary<string, WorkerJobManifest> hostStore = jobsByHost[host];
+            if (path == "/jobs" && req.Method == HttpMethod.Get)
+            {
+                return JsonResponse(JsonSerializer.Serialize(new { jobs = hostStore.Values.ToList() }));
+            }
+
+            if (path == "/jobs" && req.Method == HttpMethod.Post)
+            {
+                string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                using JsonDocument doc = JsonDocument.Parse(body);
+                string jid = doc.RootElement.GetProperty("job_id").GetString()!;
+                bool hasImportedCache = importedByHost.ContainsKey($"{host}:{jid}");
+                var manifest = new WorkerJobManifest
+                {
+                    JobId = jid,
+                    State = "processing",
+                    ProgressPercent = hasImportedCache ? 50.0 : 0.0,
+                    Chunks = hasImportedCache
+                        ? Enumerable.Range(0, 24).Select(i => new WorkerChunkSpec
+                        {
+                            Index = i,
+                            Status = i < 12 ? "done" : "pending"
+                        }).ToList()
+                        : []
+                };
+                hostStore[jid] = manifest;
+                return JsonResponse(JsonSerializer.Serialize(manifest), HttpStatusCode.Accepted);
+            }
+
+            if (path.StartsWith("/jobs/", StringComparison.Ordinal) && req.Method == HttpMethod.Delete)
+            {
+                string jid = path["/jobs/".Length..];
+                if (hostStore.TryGetValue(jid, out WorkerJobManifest? existing))
+                {
+                    existing.State = "cancelled";
+                }
+
+                return JsonResponse($$"""{"job_id":"{{jid}}","cancelled":true}""");
+            }
+
+            if (path.StartsWith("/cache/", StringComparison.Ordinal) && path.EndsWith("/export", StringComparison.Ordinal) && req.Method == HttpMethod.Get)
+            {
+                string jid = path["/cache/".Length..^"/export".Length];
+                if (exportedByHost.TryGetValue($"{host}:{jid}", out byte[]? tar))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new ByteArrayContent(tar)
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            if (path.StartsWith("/cache/", StringComparison.Ordinal) && path.EndsWith("/import", StringComparison.Ordinal) && req.Method == HttpMethod.Post)
+            {
+                string jid = path["/cache/".Length..^"/import".Length];
+                byte[] received = req.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                importedByHost[$"{host}:{jid}"] = (req.RequestUri.Query, received);
+                return JsonResponse($$"""
+                    {
+                      "job_id": "{{jid}}",
+                      "state": "interrupted",
+                      "completed_chunks": 12,
+                      "total_chunks": 24,
+                      "progress_percent": 50.0,
+                      "transferred_files": 13,
+                      "transferred_bytes": {{received.Length}},
+                      "transfer_nonce": "nonce-{{host}}-{{jid}}"
+                    }
+                    """);
+            }
+
+            if (path.StartsWith("/cache/", StringComparison.Ordinal) && req.Method == HttpMethod.Delete)
+            {
+                string jid = path["/cache/".Length..];
+                exportedByHost.Remove($"{host}:{jid}");
+                deletedCaches.Add((host, req.RequestUri.PathAndQuery));
+                return JsonResponse($$"""{"job_id":"{{jid}}","deleted":true}""");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            Workers =
+            [
+                new WorkerNodeConfig
+                {
+                    Name = "Worker A",
+                    Url = "http://worker-a:7865",
+                    Priority = 0,
+                    MaxConcurrentJobs = 2,
+                    AllowBatch = true,
+                    PathMappings = [new WorkerPathMapping { FromPrefix = "/media", ToPrefix = "/mnt/a" }]
+                },
+                new WorkerNodeConfig
+                {
+                    Name = "Worker B",
+                    Url = "http://worker-b:7865",
+                    Priority = 1,
+                    MaxConcurrentJobs = 2,
+                    AllowBatch = true,
+                    PathMappings = [new WorkerPathMapping { FromPrefix = "/media", ToPrefix = "/mnt/b" }]
+                }
+            ]
+        };
+
+        var factory = new HandlerClientFactory(handler);
+        var router = new WorkerPoolRouter(factory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var client = new WorkerClient(factory, () => config, NullLogger<WorkerClient>.Instance, router);
+        var store = new JobStore(Path.Combine(_tempDir, "cache_move.db"));
+        var manager = new JobManager(
+            store,
+            client,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance,
+            poolRouter: router);
+
+        // 1. Single running job on Worker A with 12/24 cached chunks -> reassign to Worker B moves cache & preserves progress
+        UpscaleJob runningJob = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Cache Move Ep 1",
+            "/media/shows/ep1.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest { TargetHeight = 1080, PreferredWorkerUrl = "http://worker-a:7865" });
+        await manager.ReconcileAndDispatchAsync();
+        exportedByHost[$"worker-a:{runningJob.Id}"] = fakeTarPayload;
+
+        UpscaleJob? migrated = await manager.AssignJobWorkerAsync(runningJob.Id, "http://worker-b:7865");
+        Assert.NotNull(migrated);
+        Assert.Equal("http://worker-b:7865", migrated!.WorkerUrl);
+        Assert.Equal(UpscaleJobState.Processing, migrated.State);
+        Assert.Equal(12, migrated.CompletedChunks);
+        Assert.Equal(24, migrated.TotalChunks);
+        Assert.Equal(50.0, migrated.ProgressPercent);
+
+        // Worker B received exact tar bytes and translated /mnt/b paths; Worker A cache was cleaned with exclude_nonce
+        Assert.True(importedByHost.TryGetValue($"worker-b:{runningJob.Id}", out (string Query, byte[] Body) imported1));
+        Assert.Equal(fakeTarPayload, imported1.Body);
+        Assert.Contains(Uri.EscapeDataString("/mnt/b/shows/ep1.mkv"), imported1.Query, StringComparison.Ordinal);
+        Assert.Contains(
+            deletedCaches,
+            d => d.Host == "worker-a" && d.PathAndQuery.Contains($"exclude_nonce=nonce-worker-b-{runningJob.Id}", StringComparison.Ordinal));
+
+        // 2. Bulk reassign paused job with cached chunks on Worker A -> moves cache and reports CacheMovedCount
+        UpscaleJob pausedJob = manager.EnqueueJob(
+            Guid.NewGuid(),
+            "Paused Cached Ep 2",
+            "/media/shows/ep2.mkv",
+            Guid.NewGuid(),
+            new EnqueueJobRequest { TargetHeight = 1080, PreferredWorkerUrl = "http://worker-a:7865" });
+        pausedJob.State = UpscaleJobState.Paused;
+        pausedJob.WorkerUrl = "http://worker-a:7865";
+        pausedJob.WorkerName = "Worker A";
+        pausedJob.CompletedChunks = 12;
+        pausedJob.TotalChunks = 24;
+        pausedJob.ProgressPercent = 50.0;
+        store.Upsert(pausedJob);
+        exportedByHost[$"worker-a:{pausedJob.Id}"] = fakeTarPayload;
+
+        BulkReassignWorkerResult bulk = await manager.ReassignJobsWorkerAsync(
+            targetWorkerUrl: "http://worker-b:7865",
+            sourceWorkerUrl: "http://worker-a:7865",
+            includeActive: false);
+        Assert.Equal(1, bulk.ReassignedCount);
+        Assert.Equal(1, bulk.CacheMovedCount);
+        Assert.Equal(fakeTarPayload.Length, bulk.CacheTransferredBytes);
+        Assert.Empty(bulk.CacheTransferNotes);
+        Assert.True(importedByHost.ContainsKey($"worker-b:{pausedJob.Id}"));
+        Assert.Equal("http://worker-b:7865", manager.GetJob(pausedJob.Id)!.WorkerUrl);
+    }
+
     private static HttpResponseMessage JsonResponse(string json, HttpStatusCode status = HttpStatusCode.OK)
         => new(status)
         {

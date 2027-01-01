@@ -932,16 +932,27 @@ public sealed class WorkerClient : IWorkerClient
     }
 
     /// <inheritdoc />
-    public async Task<bool> DeleteWorkerCacheAsync(
+    public Task<bool> DeleteWorkerCacheAsync(
         string jobId,
         string? workerUrl,
         CancellationToken cancellationToken = default)
+        => DeleteWorkerCacheAsync(jobId, workerUrl, excludeNonce: null, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<bool> DeleteWorkerCacheAsync(
+        string jobId,
+        string? workerUrl,
+        string? excludeNonce,
+        CancellationToken cancellationToken = default)
     {
         WorkerNodeConfig? node = await ResolveControlNodeAsync(workerUrl, cancellationToken).ConfigureAwait(false);
+        string path = string.IsNullOrWhiteSpace(excludeNonce)
+            ? $"cache/{Uri.EscapeDataString(jobId)}"
+            : $"cache/{Uri.EscapeDataString(jobId)}?exclude_nonce={Uri.EscapeDataString(excludeNonce)}";
         using HttpClient client = CreateClient(TimeSpan.FromSeconds(30));
         using HttpRequestMessage req = CreateRequest(
             HttpMethod.Delete,
-            $"cache/{Uri.EscapeDataString(jobId)}",
+            path,
             targetNode: node);
         using HttpResponseMessage res = await client.SendAsync(req, cancellationToken).ConfigureAwait(false);
         if (res.StatusCode == HttpStatusCode.NotFound)
@@ -951,6 +962,122 @@ public sealed class WorkerClient : IWorkerClient
 
         await EnsureSuccessWithDetailAsync(res, cancellationToken).ConfigureAwait(false);
         return true;
+    }
+
+    /// <inheritdoc />
+    public async Task<WorkerCacheTransferResult> TransferBatchJobCacheAsync(
+        string jobId,
+        string sourceWorkerUrl,
+        string targetWorkerUrl,
+        string sourcePath,
+        string outputPath,
+        bool deleteSourceAfterTransfer = true,
+        CancellationToken cancellationToken = default)
+    {
+        string srcNorm = (sourceWorkerUrl ?? string.Empty).Trim().TrimEnd('/');
+        string dstNorm = (targetWorkerUrl ?? string.Empty).Trim().TrimEnd('/');
+        if (string.IsNullOrWhiteSpace(jobId) ||
+            string.IsNullOrWhiteSpace(srcNorm) ||
+            string.IsNullOrWhiteSpace(dstNorm) ||
+            string.Equals(srcNorm, dstNorm, StringComparison.OrdinalIgnoreCase))
+        {
+            return new WorkerCacheTransferResult { JobId = jobId, Transferred = false };
+        }
+
+        WorkerNodeConfig? sourceNode = ResolveNodeByUrl(srcNorm);
+        WorkerNodeConfig? targetNode = ResolveNodeByUrl(dstNorm);
+
+        TimeSpan transferTimeout = TimeSpan.FromMinutes(30);
+        using HttpClient exportClient = CreateClient(transferTimeout);
+        using HttpRequestMessage exportReq = CreateRequest(
+            HttpMethod.Get,
+            $"cache/{Uri.EscapeDataString(jobId)}/export",
+            targetNode: sourceNode);
+        using HttpResponseMessage exportRes = await exportClient
+            .SendAsync(exportReq, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (exportRes.StatusCode == HttpStatusCode.NotFound)
+        {
+            return new WorkerCacheTransferResult
+            {
+                JobId = jobId,
+                Transferred = false,
+                SourceHadNoCache = true
+            };
+        }
+
+        await EnsureSuccessWithDetailAsync(exportRes, cancellationToken).ConfigureAwait(false);
+
+        string translatedSource = WorkerPathMapping.TranslatePath(sourcePath, targetNode?.PathMappings);
+        string translatedOutput = WorkerPathMapping.TranslatePath(outputPath, targetNode?.PathMappings);
+        var queryParts = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(translatedSource))
+        {
+            queryParts.Add($"source_path={Uri.EscapeDataString(translatedSource)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(translatedOutput))
+        {
+            queryParts.Add($"output_path={Uri.EscapeDataString(translatedOutput)}");
+        }
+
+        string importPath = queryParts.Count > 0
+            ? $"cache/{Uri.EscapeDataString(jobId)}/import?{string.Join("&", queryParts)}"
+            : $"cache/{Uri.EscapeDataString(jobId)}/import";
+
+        await using Stream exportStream = await exportRes.Content
+            .ReadAsStreamAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        using HttpClient importClient = CreateClient(transferTimeout);
+        using HttpRequestMessage importReq = CreateRequest(
+            HttpMethod.Post,
+            importPath,
+            targetNode: targetNode);
+        var streamContent = new StreamContent(exportStream, 262144);
+        streamContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-tar");
+        importReq.Content = streamContent;
+
+        using HttpResponseMessage importRes = await importClient
+            .SendAsync(importReq, cancellationToken)
+            .ConfigureAwait(false);
+        await EnsureSuccessWithDetailAsync(importRes, cancellationToken).ConfigureAwait(false);
+
+        WorkerCacheTransferResult result = await importRes.Content
+            .ReadFromJsonAsync<WorkerCacheTransferResult>(JsonOptions, cancellationToken)
+            .ConfigureAwait(false)
+            ?? new WorkerCacheTransferResult { JobId = jobId };
+        result.JobId = string.IsNullOrWhiteSpace(result.JobId) ? jobId : result.JobId;
+        result.Transferred = true;
+
+        if (targetNode is not null)
+        {
+            _jobWorkerMap[jobId] = targetNode;
+        }
+
+        if (deleteSourceAfterTransfer)
+        {
+            try
+            {
+                await DeleteWorkerCacheAsync(
+                    jobId,
+                    srcNorm,
+                    excludeNonce: result.TransferNonce,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Transferred cache for job {JobId} to {Target}, but cleanup of old cache on {Source} failed.",
+                    jobId,
+                    dstNorm,
+                    srcNorm);
+            }
+        }
+
+        return result;
     }
 
     /// <inheritdoc />

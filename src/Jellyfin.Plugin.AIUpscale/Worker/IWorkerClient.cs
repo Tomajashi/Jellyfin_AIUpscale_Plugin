@@ -174,6 +174,23 @@ public interface IWorkerClient
         CancellationToken cancellationToken = default)
         => CancelBatchJobAsync(jobId, deleteCache: true, workerUrl, cancellationToken);
 
+    Task<bool> DeleteWorkerCacheAsync(
+        string jobId,
+        string? workerUrl,
+        string? excludeNonce,
+        CancellationToken cancellationToken = default)
+        => DeleteWorkerCacheAsync(jobId, workerUrl, cancellationToken);
+
+    Task<WorkerCacheTransferResult> TransferBatchJobCacheAsync(
+        string jobId,
+        string sourceWorkerUrl,
+        string targetWorkerUrl,
+        string sourcePath,
+        string outputPath,
+        bool deleteSourceAfterTransfer = true,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult(new WorkerCacheTransferResult { JobId = jobId, Transferred = false });
+
     Task<WorkerVisualClassificationResult> ClassifyVisualAsync(
         string videoPath,
         int numSamples = 8,
