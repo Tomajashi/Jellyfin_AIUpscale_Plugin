@@ -8,10 +8,11 @@ import logging
 import os
 import re
 import shutil
+import tarfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 ChunkHook = Callable[[JobManifest, ChunkSpec], None]
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+CACHE_CHUNK_FILENAME_PATTERN = re.compile(r"^chunk_\d+\.[A-Za-z0-9]{1,8}$")
+TRANSFER_NONCE_FILENAME = ".transfer_nonce"
 
 
 def validate_job_id(job_id: str) -> str:
@@ -54,6 +57,40 @@ def validate_job_id(job_id: str) -> str:
             f"Invalid job_id {job_id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$."
         )
     return job_id
+
+
+def is_safe_cache_member(filename: str) -> bool:
+    """Allow only manifest.json and flat chunk_<n>.<ext> files inside a transferred cache."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return False
+    return filename == "manifest.json" or bool(CACHE_CHUNK_FILENAME_PATTERN.match(filename))
+
+
+def iter_cache_tar_stream(
+    files: list[tuple[str, Path]],
+    chunk_size: int = 262144,
+) -> Iterator[bytes]:
+    """Stream an uncompressed PAX tar archive of cache files with O(chunk_size) RAM usage."""
+    for arcname, path in files:
+        st = path.stat()
+        info = tarfile.TarInfo(name=arcname)
+        info.size = st.st_size
+        info.mtime = int(st.st_mtime)
+        info.mode = 0o644
+        info.type = tarfile.REGTYPE
+        yield info.tobuf(format=tarfile.PAX_FORMAT)
+        remaining = info.size
+        with path.open("rb") as handle:
+            while remaining > 0:
+                data = handle.read(min(chunk_size, remaining))
+                if not data:
+                    raise OSError(f"Unexpected EOF while streaming cache file {path.name}")
+                remaining -= len(data)
+                yield data
+        pad = (-info.size) % tarfile.BLOCKSIZE
+        if pad:
+            yield b"\0" * pad
+    yield b"\0" * (tarfile.BLOCKSIZE * 2)
 
 
 def check_disk_space(paths: list[Path], min_free_gb: float) -> tuple[bool, str | None]:
@@ -134,6 +171,7 @@ class BatchJobManager:
         on_chunk_start: ChunkHook | None = None,
         gpu_scheduler: MultiGpuScheduler | None = None,
         min_free_gb: float = 0.0,
+        stage_source_mode: str = "auto",
     ) -> None:
         self._cache_dir = cache_dir
         self._registry = registry
@@ -146,11 +184,19 @@ class BatchJobManager:
         self._on_chunk_start = on_chunk_start
         self._gpu_scheduler = gpu_scheduler
         self._min_free_gb = max(0.0, min_free_gb)
+        self._stage_source_mode = (
+            stage_source_mode if stage_source_mode in ("auto", "always", "never") else "auto"
+        )
 
         self._lock = threading.RLock()
+        self._io_cond = threading.Condition()
+        self._active_mux_count = 0
+        self._stage_lock = threading.Lock()
+        self._mux_lock = threading.Lock()
         self._manifests: dict[str, JobManifest] = {}
         self._pause_flags: dict[str, threading.Event] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._promote_flags: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._active_job_gpus: dict[str, int] = {}
         self._paused_for_realtime: dict[str, int | None] = {}
@@ -200,7 +246,7 @@ class BatchJobManager:
 
         with self._lock:
             for entry in sorted(self._cache_dir.iterdir()):
-                if not entry.is_dir():
+                if not entry.is_dir() or entry.name.startswith("."):
                     continue
                 mpath = entry / "manifest.json"
                 if not mpath.is_file():
@@ -217,8 +263,20 @@ class BatchJobManager:
                         if chunk.status == "processing" or missing_done:
                             chunk.status = "pending"
                             dirty = True
-                    if manifest.state in ("analyzing", "processing", "muxing", "finalizing"):
+                    if manifest.state in (
+                        "staging",
+                        "analyzing",
+                        "processing",
+                        "muxing",
+                        "finalizing",
+                    ):
                         manifest.state = "interrupted"
+                        dirty = True
+                    if (
+                        manifest.staged_source_path
+                        and not Path(manifest.staged_source_path).is_file()
+                    ):
+                        manifest.staged_source_path = None
                         dirty = True
                     manifest.recalculate_progress()
                     if dirty:
@@ -246,7 +304,7 @@ class BatchJobManager:
 
         with self._lock:
             for entry_dir in sorted(self._cache_dir.iterdir()):
-                if not entry_dir.is_dir():
+                if not entry_dir.is_dir() or entry_dir.name.startswith("."):
                     continue
                 mpath = entry_dir / "manifest.json"
                 if not mpath.is_file():
@@ -323,28 +381,335 @@ class BatchJobManager:
         entries.sort(key=lambda e: str(e.get("updated_at") or ""), reverse=True)
         return entries
 
-    def delete_cache_entry(self, job_id: str) -> bool:
+    def _is_job_running_locked(self, job_id: str) -> bool:
+        thread = self._threads.get(job_id)
+        manifest = self._manifests.get(job_id)
+        return bool(
+            (thread is not None and thread.is_alive())
+            or (
+                manifest is not None
+                and manifest.state in ("staging", "analyzing", "processing", "muxing", "finalizing")
+            )
+        )
+
+    @staticmethod
+    def _cleanup_staged_source(manifest: JobManifest, jdir: Path) -> None:
+        if jdir.is_dir():
+            for item in jdir.iterdir():
+                if item.is_file() and item.name.startswith("source_stage"):
+                    item.unlink(missing_ok=True)
+        manifest.staged_source_path = None
+
+    def _should_stage_source_locally(self, src: Path, jdir: Path) -> bool:
+        if self._stage_source_mode == "never":
+            return False
+        if self._stage_source_mode == "auto":
+            try:
+                src_dev = src.stat().st_dev
+                cache_dev = jdir.stat().st_dev
+                if src_dev == cache_dev:
+                    return False
+            except OSError:
+                return False
+        try:
+            src_size = src.stat().st_size
+            usage = shutil.disk_usage(jdir)
+            min_bytes = int(self._min_free_gb * (1024**3))
+            cushion = 256 * 1024 * 1024
+            if usage.free < min_bytes + src_size + cushion:
+                logger.info(
+                    "Skipping local source staging for %s: %.1f GB free, need %.1f GB headroom.",
+                    src.name,
+                    usage.free / (1024**3),
+                    (min_bytes + src_size + cushion) / (1024**3),
+                )
+                return False
+        except OSError:
+            return False
+        return True
+
+    def _wait_for_mux_priority(
+        self,
+        cancel_flag: threading.Event,
+        pause_flag: threading.Event,
+        promote_flag: threading.Event | None,
+    ) -> bool:
+        """Yield NAS read bandwidth to active mux writes while staging in the background."""
+        with self._io_cond:
+            while self._active_mux_count > 0:
+                if cancel_flag.is_set() or pause_flag.is_set():
+                    return False
+                if promote_flag is not None and promote_flag.is_set():
+                    return True
+                self._io_cond.wait(timeout=0.25)
+        return not (cancel_flag.is_set() or pause_flag.is_set())
+
+    def _ensure_source_staged(
+        self,
+        manifest: JobManifest,
+        jdir: Path,
+        mpath: Path,
+        cancel_flag: threading.Event,
+        pause_flag: threading.Event,
+        *,
+        wait_for_mux: bool,
+        promote_flag: threading.Event | None = None,
+    ) -> str | None:
+        """Return local staged copy path when enabled and feasible, else direct source path."""
+        src = Path(manifest.source.path)
+        jdir.mkdir(parents=True, exist_ok=True)
+
+        if manifest.staged_source_path:
+            existing = Path(manifest.staged_source_path)
+            with contextlib.suppress(OSError):
+                if existing.is_file() and existing.stat().st_size == manifest.source.size:
+                    return str(existing)
+            manifest.staged_source_path = None
+
+        suffix = src.suffix if src.suffix and len(src.suffix) <= 10 else ".mkv"
+        staged_path = jdir / f"source_stage{suffix}"
+        with contextlib.suppress(OSError):
+            if staged_path.is_file() and staged_path.stat().st_size == manifest.source.size:
+                manifest.staged_source_path = str(staged_path)
+                save_manifest_atomic(manifest, mpath)
+                return str(staged_path)
+
+        if not self._should_stage_source_locally(src, jdir):
+            return str(src)
+
+        part_path = jdir / f"source_stage{suffix}.part"
+        with self._stage_lock:
+            if wait_for_mux and not self._wait_for_mux_priority(
+                cancel_flag, pause_flag, promote_flag
+            ):
+                return None
+
+            with contextlib.suppress(OSError):
+                if staged_path.is_file() and staged_path.stat().st_size == manifest.source.size:
+                    manifest.staged_source_path = str(staged_path)
+                    save_manifest_atomic(manifest, mpath)
+                    return str(staged_path)
+
+            part_path.unlink(missing_ok=True)
+            try:
+                with src.open("rb") as in_fp, part_path.open("wb") as out_fp:
+                    while True:
+                        if cancel_flag.is_set() or pause_flag.is_set():
+                            part_path.unlink(missing_ok=True)
+                            return None
+                        if (
+                            wait_for_mux
+                            and self._active_mux_count > 0
+                            and not (promote_flag is not None and promote_flag.is_set())
+                            and not self._wait_for_mux_priority(
+                                cancel_flag, pause_flag, promote_flag
+                            )
+                        ):
+                            part_path.unlink(missing_ok=True)
+                            return None
+                        buf = in_fp.read(1024 * 1024)
+                        if not buf:
+                            break
+                        out_fp.write(buf)
+                os.replace(part_path, staged_path)
+                manifest.staged_source_path = str(staged_path)
+                save_manifest_atomic(manifest, mpath)
+                logger.info(
+                    "Staged source for job %s to local cache %s (%.1f MB).",
+                    manifest.job_id,
+                    staged_path.name,
+                    staged_path.stat().st_size / (1024 * 1024),
+                )
+                return str(staged_path)
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                logger.warning(
+                    "Local source staging failed for job %s (%s); falling back to direct read.",
+                    manifest.job_id,
+                    exc,
+                )
+                return str(src)
+
+    def collect_exportable_cache_files(
+        self,
+        job_id: str,
+    ) -> tuple[JobManifest, list[tuple[str, Path]]]:
+        """Validate and collect manifest.json plus completed chunk files for cache export."""
+        validate_job_id(job_id)
+        jdir = self.job_dir(job_id)
+        mpath = self.manifest_path(job_id)
+        with self._lock:
+            if self._is_job_running_locked(job_id):
+                raise RuntimeError(
+                    f"Cannot export cache for active job '{job_id}'; pause or stop it first."
+                )
+            if not mpath.is_file():
+                raise FileNotFoundError(f"Cache for job '{job_id}' not found.")
+            cleanup_orphan_parts(jdir)
+            manifest = load_manifest(mpath)
+            files: list[tuple[str, Path]] = [("manifest.json", mpath)]
+            for chunk in manifest.chunks:
+                if chunk.status != "done" or not chunk.file:
+                    continue
+                if not is_safe_cache_member(chunk.file):
+                    continue
+                chunk_path = jdir / chunk.file
+                if chunk_path.is_file():
+                    files.append((chunk.file, chunk_path))
+            return manifest.model_copy(deep=True), files
+
+    def import_cache_archive(
+        self,
+        job_id: str,
+        archive_path: Path,
+        *,
+        source_path: str | None = None,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Safely extract and register a transferred job cache tar archive from another worker."""
+        validate_job_id(job_id)
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+
+        ok_space, space_warning = check_disk_space([self._cache_dir], self._min_free_gb)
+        if not ok_space:
+            raise RuntimeError(space_warning or "Insufficient disk space to import job cache.")
+
+        with self._lock:
+            if self._is_job_running_locked(job_id):
+                raise RuntimeError(
+                    f"Cannot import cache for active job '{job_id}' on target worker."
+                )
+
+        stage_dir = self._cache_dir / f".stage_{job_id}_{uuid.uuid4().hex[:8]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        transferred_files = 0
+        transferred_bytes = 0
+
+        try:
+            try:
+                with tarfile.open(archive_path, mode="r:*") as tar:
+                    for member in tar.getmembers():
+                        if not member.isfile():
+                            raise ValueError(
+                                f"Unsupported tar entry type in cache archive: {member.name!r}"
+                            )
+                        if not is_safe_cache_member(member.name):
+                            raise ValueError(
+                                f"Disallowed file name in cache archive: {member.name!r}"
+                            )
+                        extracted = tar.extractfile(member)
+                        if extracted is None:
+                            continue
+                        dest = stage_dir / member.name
+                        with extracted, dest.open("wb") as out_fp:
+                            shutil.copyfileobj(extracted, out_fp, length=262144)
+                        transferred_files += 1
+                        transferred_bytes += dest.stat().st_size
+            except tarfile.TarError as exc:
+                raise ValueError(f"Invalid cache archive for job '{job_id}': {exc}") from exc
+
+            staged_manifest_path = stage_dir / "manifest.json"
+            if not staged_manifest_path.is_file():
+                raise ValueError(f"Cache archive for job '{job_id}' is missing manifest.json.")
+
+            manifest = load_manifest(staged_manifest_path)
+            if manifest.job_id != job_id:
+                raise ValueError(
+                    f"Cache archive job_id '{manifest.job_id}' does not match route '{job_id}'."
+                )
+
+            if source_path:
+                target_src = Path(source_path)
+                if not target_src.is_file():
+                    raise FileNotFoundError(
+                        f"Source video file not found on target worker: {source_path}"
+                    )
+                target_fp = compute_source_fingerprint(target_src)
+                if (
+                    target_fp.size != manifest.source.size
+                    or target_fp.partial_sha256 != manifest.source.partial_sha256
+                ):
+                    raise RuntimeError(
+                        "Source video on target worker does not match cached source fingerprint."
+                    )
+                # Refresh worker-local source path & filesystem mtime_ns so is_cache_valid passes
+                manifest.source = target_fp
+
+            if output_path:
+                manifest.output_path = output_path
+
+            for chunk in manifest.chunks:
+                missing_done = chunk.status == "done" and (
+                    not chunk.file
+                    or not is_safe_cache_member(chunk.file)
+                    or not (stage_dir / chunk.file).is_file()
+                )
+                if chunk.status == "processing" or missing_done:
+                    chunk.status = "pending"
+                    chunk.error = None
+
+            if manifest.state != "completed":
+                manifest.state = "interrupted"
+            manifest.error = None
+            manifest.recalculate_progress()
+
+            transfer_nonce = uuid.uuid4().hex
+            (stage_dir / TRANSFER_NONCE_FILENAME).write_text(transfer_nonce, encoding="utf-8")
+            save_manifest_atomic(manifest, staged_manifest_path)
+
+            target_dir = self.job_dir(job_id)
+            with self._lock:
+                if self._is_job_running_locked(job_id):
+                    raise RuntimeError(
+                        f"Cannot import cache for active job '{job_id}' on target worker."
+                    )
+                if target_dir.exists():
+                    shutil.rmtree(target_dir)
+                stage_dir.rename(target_dir)
+                self._manifests[job_id] = manifest
+                self._pause_flags[job_id] = threading.Event()
+                self._cancel_flags[job_id] = threading.Event()
+                self._paused_for_realtime.pop(job_id, None)
+
+            return {
+                "job_id": job_id,
+                "state": manifest.state,
+                "completed_chunks": manifest.completed_chunks(),
+                "total_chunks": len(manifest.chunks),
+                "progress_percent": manifest.progress_percent,
+                "transferred_files": transferred_files,
+                "transferred_bytes": transferred_bytes,
+                "transfer_nonce": transfer_nonce,
+            }
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def delete_cache_entry(self, job_id: str, *, exclude_nonce: str | None = None) -> bool:
         """Delete a non-running cached job directory from disk and memory."""
         validate_job_id(job_id)
         target_dir = self.job_dir(job_id)
+        preserve_shared_disk = False
         with self._lock:
-            thread = self._threads.get(job_id)
             manifest = self._manifests.get(job_id)
-            if (thread is not None and thread.is_alive()) or (
-                manifest is not None
-                and manifest.state in ("analyzing", "processing", "muxing", "finalizing")
-            ):
+            if self._is_job_running_locked(job_id):
                 raise RuntimeError(
                     f"Cannot delete cache for active job '{job_id}'; pause or cancel it first."
                 )
             existed = target_dir.is_dir() or manifest is not None
             if not existed:
                 return False
+            if exclude_nonce and target_dir.is_dir():
+                nonce_path = target_dir / TRANSFER_NONCE_FILENAME
+                if nonce_path.is_file():
+                    with contextlib.suppress(OSError):
+                        if nonce_path.read_text(encoding="utf-8").strip() == exclude_nonce.strip():
+                            preserve_shared_disk = True
             self._manifests.pop(job_id, None)
             self._pause_flags.pop(job_id, None)
             self._cancel_flags.pop(job_id, None)
             self._paused_for_realtime.pop(job_id, None)
-        if target_dir.is_dir():
+        if target_dir.is_dir() and not preserve_shared_disk:
             shutil.rmtree(target_dir, ignore_errors=True)
         return True
 
@@ -356,8 +721,9 @@ class BatchJobManager:
         settings: JobSettings,
         job_id: str | None = None,
         auto_start: bool = True,
+        stage_only: bool = False,
     ) -> JobManifest:
-        """Create a new batch job or resume an existing matching job from its chunk cache."""
+        """Create a new batch job, pre-stage it on local cache, or resume an existing job."""
         src = Path(source_path)
         if not src.is_file():
             raise FileNotFoundError(f"Source video file not found: {source_path}")
@@ -379,17 +745,52 @@ class BatchJobManager:
             if existing is None and mpath.is_file():
                 existing = load_manifest(mpath)
 
+            existing_thread = self._threads.get(resolved_id)
+            existing_alive = existing_thread is not None and existing_thread.is_alive()
+
+            # Promote an actively staging job straight into GPU processing without restarting copy
+            if (
+                existing is not None
+                and existing_alive
+                and existing.state == "staging"
+                and auto_start
+                and not stage_only
+                and is_cache_valid(existing, fingerprint, settings_hash)
+            ):
+                self._promote_flags.setdefault(resolved_id, threading.Event()).set()
+                with self._io_cond:
+                    self._io_cond.notify_all()
+                return existing.model_copy(deep=True)
+
+            if (
+                existing is not None
+                and stage_only
+                and not auto_start
+                and existing.state in (
+                    "staging",
+                    "staged",
+                    "processing",
+                    "analyzing",
+                    "muxing",
+                    "completed",
+                )
+                and is_cache_valid(existing, fingerprint, settings_hash)
+            ):
+                return existing.model_copy(deep=True)
+
             if existing is not None and is_cache_valid(existing, fingerprint, settings_hash):
                 cleanup_orphan_parts(jdir)
                 manifest = existing
                 manifest.output_path = output_path
                 if manifest.state in ("interrupted", "paused", "failed", "cancelled"):
-                    manifest.state = "queued"
+                    manifest.state = "staging" if stage_only and not auto_start else "queued"
                     manifest.error = None
                     for chunk in manifest.chunks:
                         if chunk.status in ("processing", "failed"):
                             chunk.status = "pending"
                             chunk.error = None
+                elif stage_only and not auto_start and manifest.state == "queued":
+                    manifest.state = "staging"
                 save_manifest_atomic(manifest, mpath)
             else:
                 if existing is not None:
@@ -401,17 +802,20 @@ class BatchJobManager:
                     settings_hash=settings_hash,
                     settings=settings,
                     output_path=output_path,
-                    state="queued",
+                    state="staging" if stage_only and not auto_start else "queued",
                 )
                 save_manifest_atomic(manifest, mpath)
 
             self._manifests[resolved_id] = manifest
             self._pause_flags[resolved_id] = threading.Event()
             self._cancel_flags[resolved_id] = threading.Event()
-            self._emit("job_queued", manifest)
+            self._promote_flags[resolved_id] = threading.Event()
+            self._emit("job_staging" if manifest.state == "staging" else "job_queued", manifest)
 
             if auto_start and manifest.state != "completed":
                 self._spawn_worker_thread(resolved_id)
+            elif stage_only and manifest.state not in ("completed", "staged"):
+                self._spawn_stage_thread(resolved_id)
 
             return manifest.model_copy(deep=True)
 
@@ -428,6 +832,114 @@ class BatchJobManager:
         self._threads[job_id] = t
         t.start()
 
+    def _spawn_stage_thread(self, job_id: str) -> None:
+        existing_t = self._threads.get(job_id)
+        if existing_t is not None and existing_t.is_alive():
+            return
+        t = threading.Thread(
+            target=self._run_stage_safe,
+            args=(job_id,),
+            name=f"aiupscale-stage-{job_id[:8]}",
+            daemon=True,
+        )
+        self._threads[job_id] = t
+        t.start()
+
+    def _run_stage_safe(self, job_id: str) -> None:
+        try:
+            promoted = self.stage_job_sync(job_id)
+            if promoted:
+                self.run_job_sync(job_id)
+        except Exception as exc:
+            logger.exception("Prefetch staging for job %s failed: %s", job_id, exc)
+            with self._lock:
+                manifest = self._manifests.get(job_id)
+                if manifest is not None and manifest.state not in ("cancelled", "paused"):
+                    manifest.state = "queued"
+                    manifest.error = None
+                    save_manifest_atomic(manifest, self.manifest_path(job_id))
+                    self._emit("job_queued", manifest)
+
+    def stage_job_sync(self, job_id: str) -> bool:
+        """Pre-stage source video locally and build chunk plan without touching the GPU.
+
+        Returns True if the job was promoted to active GPU execution during staging.
+        """
+        jdir = self.job_dir(job_id)
+        mpath = self.manifest_path(job_id)
+        with self._lock:
+            manifest = self._manifests[job_id]
+            pause_flag = self._pause_flags.setdefault(job_id, threading.Event())
+            cancel_flag = self._cancel_flags.setdefault(job_id, threading.Event())
+            promote_flag = self._promote_flags.setdefault(job_id, threading.Event())
+
+        if cancel_flag.is_set() or pause_flag.is_set():
+            return False
+
+        manifest.state = "staging"
+        save_manifest_atomic(manifest, mpath)
+        self._emit("job_staging", manifest)
+
+        effective_source = self._ensure_source_staged(
+            manifest,
+            jdir,
+            mpath,
+            cancel_flag,
+            pause_flag,
+            wait_for_mux=True,
+            promote_flag=promote_flag,
+        )
+        if effective_source is None:
+            if cancel_flag.is_set():
+                manifest.state = "cancelled"
+                save_manifest_atomic(manifest, mpath)
+                self._emit("job_cancelled", manifest)
+            elif pause_flag.is_set():
+                manifest.state = "paused"
+                save_manifest_atomic(manifest, mpath)
+                self._emit("job_paused", manifest)
+            return False
+
+        if not manifest.chunks:
+            source_meta, chunks = build_chunk_plan(
+                effective_source,
+                target_chunk_seconds=manifest.settings.chunk_seconds,
+                ffprobe_path=self._ffprobe_path,
+            )
+            out_w, out_h = compute_target_dimensions(
+                source_meta.width,
+                source_meta.height,
+                target_height=manifest.settings.target_height,
+                target_width=manifest.settings.target_width,
+            )
+            manifest.source_width = source_meta.width
+            manifest.source_height = source_meta.height
+            manifest.output_width = out_w
+            manifest.output_height = out_h
+            manifest.fps = source_meta.fps
+            manifest.chunks = chunks
+
+        if cancel_flag.is_set():
+            self._cleanup_staged_source(manifest, jdir)
+            manifest.state = "cancelled"
+            save_manifest_atomic(manifest, mpath)
+            self._emit("job_cancelled", manifest)
+            return False
+
+        if pause_flag.is_set():
+            manifest.state = "paused"
+            save_manifest_atomic(manifest, mpath)
+            self._emit("job_paused", manifest)
+            return False
+
+        if promote_flag.is_set():
+            return True
+
+        manifest.state = "staged"
+        save_manifest_atomic(manifest, mpath)
+        self._emit("job_staged", manifest)
+        return False
+
     def pause_job(self, job_id: str) -> JobManifest | None:
         with self._lock:
             manifest = self._manifests.get(job_id)
@@ -435,7 +947,9 @@ class BatchJobManager:
                 return None
             flag = self._pause_flags.setdefault(job_id, threading.Event())
             flag.set()
-            if manifest.state == "queued":
+            with self._io_cond:
+                self._io_cond.notify_all()
+            if manifest.state in ("queued", "staged"):
                 manifest.state = "paused"
                 save_manifest_atomic(manifest, self.manifest_path(job_id))
                 self._emit("job_paused", manifest)
@@ -468,6 +982,8 @@ class BatchJobManager:
             if manifest is None:
                 return False
             self._cancel_flags.setdefault(job_id, threading.Event()).set()
+            with self._io_cond:
+                self._io_cond.notify_all()
             thread = self._threads.get(job_id)
             manifest.state = "cancelled"
             save_manifest_atomic(manifest, self.manifest_path(job_id))
@@ -476,11 +992,17 @@ class BatchJobManager:
         if thread is not None and thread.is_alive():
             thread.join(timeout=15.0)
 
+        target_dir = self.job_dir(job_id)
         if delete_cache:
-            target_dir = self.job_dir(job_id)
             shutil.rmtree(target_dir, ignore_errors=True)
             with self._lock:
                 self._manifests.pop(job_id, None)
+        else:
+            with self._lock:
+                m = self._manifests.get(job_id)
+                if m is not None:
+                    self._cleanup_staged_source(m, target_dir)
+                    save_manifest_atomic(m, self.manifest_path(job_id))
         return True
 
     def pause_all_for_realtime(self, gpu_index: int | None = None) -> list[str]:
@@ -599,9 +1121,30 @@ class BatchJobManager:
         if not is_cache_valid(manifest, current_fp, manifest.settings_hash):
             invalidate_job_cache(jdir)
             manifest.source = current_fp
+            manifest.staged_source_path = None
             manifest.chunks = []
 
-        # Step 1: Analyze & write chunk plan once
+        # Stage source video onto local SSD cache when crossing mounts (or reuse staged copy)
+        effective_source = self._ensure_source_staged(
+            manifest,
+            jdir,
+            mpath,
+            cancel_flag,
+            pause_flag,
+            wait_for_mux=False,
+        )
+        if effective_source is None:
+            if cancel_flag.is_set():
+                manifest.state = "cancelled"
+                save_manifest_atomic(manifest, mpath)
+                self._emit("job_cancelled", manifest)
+            elif pause_flag.is_set():
+                manifest.state = "paused"
+                save_manifest_atomic(manifest, mpath)
+                self._emit("job_paused", manifest)
+            return manifest
+
+        # Step 1: Analyze & write chunk plan once (uses local staged copy when available)
         source_meta: VideoMetadata | None = None
         if not manifest.chunks:
             manifest.state = "analyzing"
@@ -609,7 +1152,7 @@ class BatchJobManager:
             self._emit("job_analyzing", manifest)
 
             source_meta, chunks = build_chunk_plan(
-                manifest.source.path,
+                effective_source,
                 target_chunk_seconds=manifest.settings.chunk_seconds,
                 ffprobe_path=self._ffprobe_path,
             )
@@ -628,7 +1171,7 @@ class BatchJobManager:
             save_manifest_atomic(manifest, mpath)
         else:
             with contextlib.suppress(Exception):
-                source_meta = probe_video(manifest.source.path, ffprobe_path=self._ffprobe_path)
+                source_meta = probe_video(effective_source, ffprobe_path=self._ffprobe_path)
 
         # Step 2: Acquire GPU lease and load inference backend once across remaining chunks
         spec = self._registry.get_spec(manifest.settings.model_id)
@@ -754,6 +1297,7 @@ class BatchJobManager:
                     cancel_flag,
                     pause_flag,
                     metadata=source_meta,
+                    source_override=effective_source,
                 )
                 if result is None:
                     # Paused or cancelled mid-chunk
@@ -779,17 +1323,29 @@ class BatchJobManager:
                 self._gpu_scheduler.release(gpu_lease.lease_id)
 
         # Step 3: Finalize (concat chunks + remux audio/subtitles/chapters/metadata)
+        # GPU is already unloaded & released above; signal active mux priority so background
+        # prefetch staging yields NAS bandwidth until this write completes.
         manifest.state = "muxing"
         save_manifest_atomic(manifest, mpath)
         self._emit("job_muxing", manifest)
 
-        finalize_upscaled_video(
-            manifest,
-            jdir,
-            ffmpeg_path=self._ffmpeg_path,
-            ffprobe_path=self._ffprobe_path,
-        )
+        with self._io_cond:
+            self._active_mux_count += 1
+        try:
+            with self._mux_lock:
+                finalize_upscaled_video(
+                    manifest,
+                    jdir,
+                    staged_source_path=manifest.staged_source_path,
+                    ffmpeg_path=self._ffmpeg_path,
+                    ffprobe_path=self._ffprobe_path,
+                )
+        finally:
+            with self._io_cond:
+                self._active_mux_count = max(0, self._active_mux_count - 1)
+                self._io_cond.notify_all()
 
+        self._cleanup_staged_source(manifest, jdir)
         manifest.state = "completed"
         manifest.progress_percent = 100.0
         manifest.eta_seconds = 0.0
@@ -809,6 +1365,7 @@ class BatchJobManager:
         cancel_flag: threading.Event,
         pause_flag: threading.Event,
         metadata: VideoMetadata | None = None,
+        source_override: str | None = None,
     ) -> PipelineResult | None:
         final_chunk_path = jdir / chunk.file
         part_chunk_path = jdir / f"{chunk.file}.part"
@@ -895,7 +1452,7 @@ class BatchJobManager:
                     else 1
                 )
                 result = run_video_pipeline(
-                    manifest.source.path,
+                    source_override or manifest.source.path,
                     part_chunk_path,
                     backend,
                     target_height=manifest.settings.target_height,

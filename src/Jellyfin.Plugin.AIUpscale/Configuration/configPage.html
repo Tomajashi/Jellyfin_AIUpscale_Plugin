@@ -1370,7 +1370,7 @@
           <div class="aiu-header">
             <h2 class="aiu-dashboard-title">
               <span>AI Upscale</span>
-              <span class="aiu-dashboard-version" id="PluginVersionBadge">v0.2.1</span>
+              <span class="aiu-dashboard-version" id="PluginVersionBadge">v0.2.3</span>
             </h2>
             <div class="aiu-header-right">
               <div class="aiu-header-pill is-checking" id="WorkerHeaderPill">
@@ -1767,6 +1767,13 @@
                   <input id="MaxConcurrentJobs" name="MaxConcurrentJobs" type="range" class="aiu-slider" min="1" max="8" step="1" value="1" />
                   <div class="aiu-slider-ticks"><span>1</span><span>2</span><span>4</span><span>6</span><span>8</span></div>
                   <div class="fieldDescription">How many pre-upscale jobs process in parallel. Set to <strong>1 per GPU</strong> for fastest single-episode completion and lowest VRAM usage.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                  <label class="emby-checkbox-label">
+                    <input id="PrefetchNextBatchJobs" name="PrefetchNextBatchJobs" type="checkbox" is="emby-checkbox" />
+                    <span>Pre-stage next jobs on worker cache (2× batch size lookahead)</span>
+                  </label>
+                  <div class="fieldDescription checkboxFieldDescription">When more jobs are queued than a worker's batch size, stages up to 1× batch size extra jobs onto local cache (2× batch size pulled total) while yielding NAS I/O to active muxing—so the GPU immediately starts the next job as soon as a running job moves to muxing.</div>
                 </div>
                 <div class="aiu-slider-field">
                   <div class="aiu-slider-header">
@@ -2182,7 +2189,7 @@
                     <select id="QueueReassignTargetWorker" class="aiu-queue-worker-select aiu-toolbar-select" aria-label="Target worker for bulk reassignment">
                       <option value="">Auto (Split Across Batch Workers)</option>
                     </select>
-                    <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.84em; cursor:pointer; color:rgba(255,255,255,0.82);" title="Also stop and migrate currently running jobs to the chosen worker (chunk cache is preserved)">
+                    <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.84em; cursor:pointer; color:rgba(255,255,255,0.82);" title="Also stop and migrate currently running jobs to the chosen worker (chunk cache is automatically transferred to the new worker so completed progress is preserved)">
                       <input type="checkbox" id="QueueReassignIncludeActive" />
                       <span>Include running</span>
                     </label>

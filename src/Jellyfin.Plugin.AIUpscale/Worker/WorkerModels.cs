@@ -306,6 +306,9 @@ public sealed class WorkerCreateJobRequest
 
     [JsonPropertyName("auto_start")]
     public bool AutoStart { get; set; } = true;
+
+    [JsonPropertyName("stage_only")]
+    public bool StageOnly { get; set; }
 }
 
 public sealed class WorkerChunkSpec
@@ -470,6 +473,42 @@ public sealed class WorkerPoolCacheSnapshot
     public int WorkersScanned { get; init; }
 
     public List<string> OfflineWorkers { get; init; } = [];
+}
+
+public sealed class WorkerCacheTransferResult
+{
+    [JsonIgnore]
+    public bool Transferred { get; set; }
+
+    [JsonIgnore]
+    public bool SourceHadNoCache { get; set; }
+
+    [JsonPropertyName("job_id")]
+    public string JobId { get; set; } = string.Empty;
+
+    [JsonPropertyName("state")]
+    public string? State { get; set; }
+
+    [JsonPropertyName("completed_chunks")]
+    public int CompletedChunks { get; set; }
+
+    [JsonPropertyName("total_chunks")]
+    public int TotalChunks { get; set; }
+
+    [JsonPropertyName("progress_percent")]
+    public double ProgressPercent { get; set; }
+
+    [JsonPropertyName("transferred_files")]
+    public int TransferredFiles { get; set; }
+
+    [JsonPropertyName("transferred_bytes")]
+    public long TransferredBytes { get; set; }
+
+    [JsonPropertyName("transfer_nonce")]
+    public string? TransferNonce { get; set; }
+
+    [JsonIgnore]
+    public string? Error { get; set; }
 }
 
 public sealed class WorkerVisualClassificationResult

@@ -137,6 +137,13 @@ class WorkerSettings(BaseSettings):
         ge=0.0,
         description="Minimum free disk space in GB required on cache_dir and output folder.",
     )
+    stage_source_mode: Literal["auto", "always", "never"] = Field(
+        default="auto",
+        description=(
+            "Local SSD staging for batch source videos: 'auto' copies across distinct mounts "
+            "(e.g. NAS -> local SSD cache), 'always' always stages locally, 'never' reads in-place."
+        ),
+    )
 
     @field_validator("port")
     @classmethod

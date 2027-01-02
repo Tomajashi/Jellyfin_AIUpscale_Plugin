@@ -16,6 +16,8 @@ from aiupscale_worker.pipeline.encoder import AllowedCodec, AllowedPreset, BitDe
 
 JobState = Literal[
     "queued",
+    "staging",
+    "staged",
     "analyzing",
     "processing",
     "paused",
@@ -87,6 +89,7 @@ class JobManifest(BaseModel):
     settings_hash: str
     settings: JobSettings
     output_path: str
+    staged_source_path: str | None = None
     state: JobState = "queued"
     chunks: list[ChunkSpec] = Field(default_factory=list)
     source_width: int = 0
@@ -201,6 +204,7 @@ def invalidate_job_cache(job_dir: Path) -> None:
     for item in job_dir.iterdir():
         if item.is_file() and (
             item.name.startswith("chunk_")
+            or item.name.startswith("source_stage")
             or item.name.endswith(".part")
             or item.name.endswith(".tmp")
             or item.name == "concat.txt"

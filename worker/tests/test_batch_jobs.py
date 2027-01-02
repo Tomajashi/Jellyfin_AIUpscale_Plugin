@@ -635,3 +635,367 @@ def test_cache_endpoints_list_inspect_and_delete_entries(tmp_path: Path) -> None
     empty_resp = client.get("/cache", headers=headers)
     assert empty_resp.status_code == 200
     assert empty_resp.json()["entries"] == []
+
+
+def test_cache_export_and_import_transfers_chunks_and_protects_shared_volume(
+    tmp_path: Path,
+) -> None:
+    import io
+    import os
+    import tarfile
+
+    media_a = tmp_path / "media_a"
+    media_b = tmp_path / "media_b"
+    cache_a = tmp_path / "cache_a"
+    cache_b = tmp_path / "cache_b"
+    media_a.mkdir()
+    media_b.mkdir()
+
+    payload = b"identical-video-media-payload-" * 4000
+    src_a = media_a / "ep01.mkv"
+    src_b = media_b / "ep01.mkv"
+    src_a.write_bytes(payload)
+    src_b.write_bytes(payload)
+    # Shift mtime on Worker B to simulate SMB/NFS/Windows timestamp rounding
+    st_a = src_a.stat()
+    os.utime(src_b, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 5_000_000_000))
+
+    job_id = "transfer-job-1"
+    job_dir_a = cache_a / job_id
+    job_dir_a.mkdir(parents=True)
+    chunk0_bytes = b"completed-chunk-zero-" * 120
+    chunk1_bytes = b"completed-chunk-one-" * 150
+    (job_dir_a / "chunk_0000.mkv").write_bytes(chunk0_bytes)
+    (job_dir_a / "chunk_0001.mkv").write_bytes(chunk1_bytes)
+    (job_dir_a / "chunk_0002.mkv.part").write_bytes(b"half-written-orphan")
+
+    job_settings = JobSettings(
+        model_id="lanczos_2x",
+        backend="lanczos",
+        precision="auto",
+        target_height=1080,
+        codec="hevc_nvenc",
+        cq=20,
+        preset="p4",
+        chunk_seconds=45,
+    )
+    manifest = JobManifest(
+        job_id=job_id,
+        source=compute_source_fingerprint(src_a),
+        settings_hash=compute_settings_hash(job_settings),
+        settings=job_settings,
+        output_path=str(media_a / "ep01 - AI 1080p.mkv"),
+        state="cancelled",
+        chunks=[
+            ChunkSpec(
+                index=0,
+                start_seconds=0.0,
+                end_seconds=45.0,
+                duration_seconds=45.0,
+                status="done",
+                file="chunk_0000.mkv",
+            ),
+            ChunkSpec(
+                index=1,
+                start_seconds=45.0,
+                end_seconds=90.0,
+                duration_seconds=45.0,
+                status="done",
+                file="chunk_0001.mkv",
+            ),
+            ChunkSpec(
+                index=2,
+                start_seconds=90.0,
+                end_seconds=135.0,
+                duration_seconds=45.0,
+                status="processing",
+                file="chunk_0002.mkv",
+            ),
+        ],
+    )
+    save_manifest_atomic(manifest, job_dir_a / "manifest.json")
+
+    key = "transfer-test-secret-1234"
+    headers = {"X-API-Key": key}
+    app_a = create_app(
+        WorkerSettings(
+            api_key=key,
+            data_dir=tmp_path / "data_a",
+            cache_dir=cache_a,
+            allowed_media_roots=[media_a],
+            runtime_tier="cpu-dev",
+        )
+    )
+    app_b = create_app(
+        WorkerSettings(
+            api_key=key,
+            data_dir=tmp_path / "data_b",
+            cache_dir=cache_b,
+            allowed_media_roots=[media_b],
+            runtime_tier="cpu-dev",
+        )
+    )
+    client_a = TestClient(app_a)
+    client_b = TestClient(app_b)
+
+    # 1. Export tar stream from Worker A
+    export_resp = client_a.get(f"/cache/{job_id}/export", headers=headers)
+    assert export_resp.status_code == 200
+    assert export_resp.headers["content-type"].startswith("application/x-tar")
+    tar_bytes = export_resp.content
+    assert not (job_dir_a / "chunk_0002.mkv.part").exists()
+
+    # 2. Import tar stream onto Worker B with Worker B's translated paths
+    out_b = media_b / "ep01 - AI 1080p.mkv"
+    import_resp = client_b.post(
+        f"/cache/{job_id}/import",
+        params={"source_path": str(src_b), "output_path": str(out_b)},
+        content=tar_bytes,
+        headers={**headers, "Content-Type": "application/x-tar"},
+    )
+    assert import_resp.status_code == 200
+    imported = import_resp.json()
+    assert imported["job_id"] == job_id
+    assert imported["completed_chunks"] == 2
+    assert imported["total_chunks"] == 3
+    assert imported["progress_percent"] == 66.67
+    assert imported["transferred_files"] == 3
+    assert imported["transferred_bytes"] > len(chunk0_bytes) + len(chunk1_bytes)
+    nonce = imported["transfer_nonce"]
+    assert nonce
+
+    # Verify imported files and cache validity on Worker B (despite different path & mtime_ns)
+    job_dir_b = cache_b / job_id
+    assert (job_dir_b / "chunk_0000.mkv").read_bytes() == chunk0_bytes
+    assert (job_dir_b / "chunk_0001.mkv").read_bytes() == chunk1_bytes
+    loaded_b = load_manifest(job_dir_b / "manifest.json")
+    assert loaded_b.output_path == str(out_b)
+    assert loaded_b.chunks[2].status == "pending"
+    assert is_cache_valid(
+        loaded_b,
+        compute_source_fingerprint(src_b),
+        compute_settings_hash(job_settings),
+    )
+
+    # 3. Deleting old cache on Worker A with Worker B's exclude_nonce deletes separate disk A
+    del_a = client_a.delete(
+        f"/cache/{job_id}", params={"exclude_nonce": nonce}, headers=headers
+    )
+    assert del_a.status_code == 200
+    assert not job_dir_a.exists()
+    assert job_dir_b.is_dir()
+
+    # 4. Calling DELETE on Worker B with matching exclude_nonce simulates shared cache volume:
+    #    files on disk must be preserved!
+    del_b_shared = client_b.delete(
+        f"/cache/{job_id}", params={"exclude_nonce": nonce}, headers=headers
+    )
+    assert del_b_shared.status_code == 200
+    assert job_dir_b.is_dir()
+    assert (job_dir_b / "chunk_0000.mkv").is_file()
+
+    # 5. Path-traversal member in tar archive must be rejected with 400
+    evil_buf = io.BytesIO()
+    with tarfile.open(fileobj=evil_buf, mode="w") as tar:
+        data = b"pwned"
+        info = tarfile.TarInfo(name="../escape.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    bad_tar = client_b.post(
+        "/cache/bad-job-1/import",
+        content=evil_buf.getvalue(),
+        headers={**headers, "Content-Type": "application/x-tar"},
+    )
+    assert bad_tar.status_code == 400
+
+    # 6. Source fingerprint mismatch on target worker must be rejected with 409
+    wrong_src = media_b / "different.mkv"
+    wrong_src.write_bytes(b"completely-different-file-contents")
+    mismatch = client_b.post(
+        f"/cache/{job_id}/import",
+        params={"source_path": str(wrong_src), "output_path": str(out_b)},
+        content=tar_bytes,
+        headers={**headers, "Content-Type": "application/x-tar"},
+    )
+    assert mismatch.status_code == 409
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for local staging & mux overlap test",
+)
+def test_stage_only_prestages_local_source_and_cleans_up_after_mux(tmp_path: Path) -> None:
+    src = tmp_path / "ep_stage.mkv"
+    out = tmp_path / "ep_stage - AI 360p.mkv"
+    cache_dir = tmp_path / "cache"
+    data_dir = tmp_path / "data"
+
+    _generate_av_sample(src, duration=2, fps=24)
+
+    mgr = BatchJobManager(
+        cache_dir=cache_dir,
+        registry=ModelRegistry(data_dir),
+        engine_cache=EngineCache(data_dir),
+        runtime_tier="cpu-dev",
+        stage_source_mode="always",
+    )
+    settings = JobSettings(
+        model_id="lanczos_2x",
+        backend="lanczos",
+        target_height=360,
+        codec="h264_nvenc",
+        cq=24,
+        chunk_seconds=1,
+    )
+
+    submitted = mgr.submit_job(
+        job_id="stage-job-1",
+        source_path=str(src),
+        output_path=str(out),
+        settings=settings,
+        auto_start=False,
+        stage_only=True,
+    )
+    assert submitted.state == "staging"
+
+    staged = mgr.wait_for_job("stage-job-1", timeout=30.0)
+    assert staged.state == "staged"
+    assert len(staged.chunks) >= 2
+    assert staged.staged_source_path is not None
+    staged_file = Path(staged.staged_source_path)
+    assert staged_file.is_file()
+    assert staged_file.stat().st_size == src.stat().st_size
+
+    # Promote staged job -> muxes from local copy and deletes staged copy on completion
+    mgr.submit_job(
+        job_id="stage-job-1",
+        source_path=str(src),
+        output_path=str(out),
+        settings=settings,
+        auto_start=True,
+        stage_only=False,
+    )
+    done = mgr.wait_for_job("stage-job-1", timeout=60.0)
+    assert done.state == "completed"
+    assert out.is_file()
+    assert not staged_file.exists()
+    assert done.staged_source_path is None
+
+
+def test_staging_yields_to_active_mux_priority_gate(tmp_path: Path) -> None:
+    import time
+
+    src = tmp_path / "mux_yield_src.mkv"
+    src.write_bytes(b"0123456789abcdef" * 4096)
+    cache_dir = tmp_path / "cache"
+    data_dir = tmp_path / "data"
+
+    mgr = BatchJobManager(
+        cache_dir=cache_dir,
+        registry=ModelRegistry(data_dir),
+        engine_cache=EngineCache(data_dir),
+        runtime_tier="cpu-dev",
+        stage_source_mode="always",
+    )
+    settings = JobSettings(model_id="lanczos_2x", backend="lanczos", target_height=360)
+
+    # Pre-populate a dummy chunk so staging does not need ffprobe on synthetic bytes
+    job_dir = cache_dir / "yield-job-1"
+    job_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        job_id="yield-job-1",
+        source=compute_source_fingerprint(src),
+        settings_hash=compute_settings_hash(settings),
+        settings=settings,
+        output_path=str(tmp_path / "out.mkv"),
+        state="queued",
+        chunks=[
+            ChunkSpec(
+                index=0,
+                start_seconds=0.0,
+                end_seconds=10.0,
+                duration_seconds=10.0,
+                file="chunk_0000.mkv",
+            )
+        ],
+    )
+    save_manifest_atomic(manifest, job_dir / "manifest.json")
+    mgr.recover_from_cache()
+
+    # Hold active muxing slot -> background staging must wait and NOT copy yet
+    with mgr._io_cond:
+        mgr._active_mux_count = 1
+
+    mgr.submit_job(
+        job_id="yield-job-1",
+        source_path=str(src),
+        output_path=str(tmp_path / "out.mkv"),
+        settings=settings,
+        auto_start=False,
+        stage_only=True,
+    )
+    time.sleep(0.35)
+    during_mux = mgr.get_job("yield-job-1")
+    assert during_mux is not None
+    assert during_mux.state == "staging"
+    assert not (job_dir / "source_stage.mkv").exists()
+
+    # Release muxing -> staging wakes immediately and completes
+    with mgr._io_cond:
+        mgr._active_mux_count = 0
+        mgr._io_cond.notify_all()
+
+    after_mux = mgr.wait_for_job("yield-job-1", timeout=10.0)
+    assert after_mux.state == "staged"
+    assert (job_dir / "source_stage.mkv").is_file()
+
+
+def test_auto_stage_mode_skips_redundant_copy_on_same_device(tmp_path: Path) -> None:
+    src = tmp_path / "local_same_dev.mkv"
+    src.write_bytes(b"local-disk-payload" * 512)
+    cache_dir = tmp_path / "cache"
+    data_dir = tmp_path / "data"
+
+    mgr = BatchJobManager(
+        cache_dir=cache_dir,
+        registry=ModelRegistry(data_dir),
+        engine_cache=EngineCache(data_dir),
+        runtime_tier="cpu-dev",
+        stage_source_mode="auto",
+    )
+    settings = JobSettings(model_id="lanczos_2x", backend="lanczos", target_height=360)
+
+    job_dir = cache_dir / "same-dev-1"
+    job_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        job_id="same-dev-1",
+        source=compute_source_fingerprint(src),
+        settings_hash=compute_settings_hash(settings),
+        settings=settings,
+        output_path=str(tmp_path / "out.mkv"),
+        state="queued",
+        chunks=[
+            ChunkSpec(
+                index=0,
+                start_seconds=0.0,
+                end_seconds=10.0,
+                duration_seconds=10.0,
+                file="chunk_0000.mkv",
+            )
+        ],
+    )
+    save_manifest_atomic(manifest, job_dir / "manifest.json")
+    mgr.recover_from_cache()
+
+    mgr.submit_job(
+        job_id="same-dev-1",
+        source_path=str(src),
+        output_path=str(tmp_path / "out.mkv"),
+        settings=settings,
+        auto_start=False,
+        stage_only=True,
+    )
+    staged = mgr.wait_for_job("same-dev-1", timeout=10.0)
+    assert staged.state == "staged"
+    assert staged.staged_source_path is None
+    assert not (job_dir / "source_stage.mkv").exists()

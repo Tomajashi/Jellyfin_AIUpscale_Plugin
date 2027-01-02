@@ -140,6 +140,8 @@ public class WebAssetsTests
         Assert.Contains("id=\"ScanModelScale\"", html);
         Assert.Contains("id=\"PreferredRealtimeWorkerUrl\"", html);
         Assert.Contains("PreferredRealtimeWorkerUrl", js);
+        Assert.Contains("id=\"PrefetchNextBatchJobs\"", html);
+        Assert.Contains("PrefetchNextBatchJobs", js);
         Assert.Contains("id=\"QueueSubTabActiveBtn\"", html);
         Assert.Contains("id=\"QueueSubTabCompletedBtn\"", html);
         Assert.Contains("id=\"QueueSubPanelActive\"", html);
