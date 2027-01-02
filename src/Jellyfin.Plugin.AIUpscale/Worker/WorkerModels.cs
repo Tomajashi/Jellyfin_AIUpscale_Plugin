@@ -306,6 +306,9 @@ public sealed class WorkerCreateJobRequest
 
     [JsonPropertyName("auto_start")]
     public bool AutoStart { get; set; } = true;
+
+    [JsonPropertyName("stage_only")]
+    public bool StageOnly { get; set; }
 }
 
 public sealed class WorkerChunkSpec

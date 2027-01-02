@@ -16,7 +16,9 @@ public enum UpscaleJobState
     Finalizing = 6,
     Completed = 7,
     Failed = 8,
-    Cancelled = 9
+    Cancelled = 9,
+    Staging = 10,
+    Staged = 11
 }
 
 /// <summary>
@@ -118,9 +120,22 @@ public sealed class UpscaleJob
 
     public bool IsActiveOnWorker => State is UpscaleJobState.Analyzing or UpscaleJobState.Processing or UpscaleJobState.Muxing or UpscaleJobState.Finalizing;
 
+    /// <summary>
+    /// Gets a value indicating whether this job currently occupies a GPU upscaling slot.
+    /// Muxing and Finalizing release the GPU so the next job can start immediately.
+    /// </summary>
+    public bool ConsumesGpuSlot => State is UpscaleJobState.Analyzing or UpscaleJobState.Processing;
+
+    /// <summary>
+    /// Gets a value indicating whether this job is being pre-staged or is already staged on a worker's local cache.
+    /// </summary>
+    public bool IsPrefetchingOrStaged => State is UpscaleJobState.Staging or UpscaleJobState.Staged;
+
     public static UpscaleJobState ParseWorkerState(string? state) => (state ?? string.Empty).ToLowerInvariant() switch
     {
         "queued" => UpscaleJobState.Queued,
+        "staging" => UpscaleJobState.Staging,
+        "staged" => UpscaleJobState.Staged,
         "analyzing" => UpscaleJobState.Analyzing,
         "processing" => UpscaleJobState.Processing,
         "paused" => UpscaleJobState.Paused,

@@ -124,6 +124,13 @@ public class PluginConfiguration : BasePluginConfiguration
     public int MaxConcurrentJobs { get; set; } = 1;
 
     /// <summary>
+    /// Gets or sets a value indicating whether workers pre-stage the next batch of queued jobs
+    /// locally (pulling up to 2x each worker's batch size) so GPU upscaling starts immediately
+    /// when a running job moves into muxing without colliding on the source NAS/storage.
+    /// </summary>
+    public bool PrefetchNextBatchJobs { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the inference precision mode ("auto", "fp16", or "fp32").
     /// </summary>
     public string Precision { get; set; } = "auto";

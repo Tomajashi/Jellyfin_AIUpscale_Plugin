@@ -818,3 +818,184 @@ def test_cache_export_and_import_transfers_chunks_and_protects_shared_volume(
         headers={**headers, "Content-Type": "application/x-tar"},
     )
     assert mismatch.status_code == 409
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe required for local staging & mux overlap test",
+)
+def test_stage_only_prestages_local_source_and_cleans_up_after_mux(tmp_path: Path) -> None:
+    src = tmp_path / "ep_stage.mkv"
+    out = tmp_path / "ep_stage - AI 360p.mkv"
+    cache_dir = tmp_path / "cache"
+    data_dir = tmp_path / "data"
+
+    _generate_av_sample(src, duration=2, fps=24)
+
+    mgr = BatchJobManager(
+        cache_dir=cache_dir,
+        registry=ModelRegistry(data_dir),
+        engine_cache=EngineCache(data_dir),
+        runtime_tier="cpu-dev",
+        stage_source_mode="always",
+    )
+    settings = JobSettings(
+        model_id="lanczos_2x",
+        backend="lanczos",
+        target_height=360,
+        codec="h264_nvenc",
+        cq=24,
+        chunk_seconds=1,
+    )
+
+    submitted = mgr.submit_job(
+        job_id="stage-job-1",
+        source_path=str(src),
+        output_path=str(out),
+        settings=settings,
+        auto_start=False,
+        stage_only=True,
+    )
+    assert submitted.state == "staging"
+
+    staged = mgr.wait_for_job("stage-job-1", timeout=30.0)
+    assert staged.state == "staged"
+    assert len(staged.chunks) >= 2
+    assert staged.staged_source_path is not None
+    staged_file = Path(staged.staged_source_path)
+    assert staged_file.is_file()
+    assert staged_file.stat().st_size == src.stat().st_size
+
+    # Promote staged job -> muxes from local copy and deletes staged copy on completion
+    mgr.submit_job(
+        job_id="stage-job-1",
+        source_path=str(src),
+        output_path=str(out),
+        settings=settings,
+        auto_start=True,
+        stage_only=False,
+    )
+    done = mgr.wait_for_job("stage-job-1", timeout=60.0)
+    assert done.state == "completed"
+    assert out.is_file()
+    assert not staged_file.exists()
+    assert done.staged_source_path is None
+
+
+def test_staging_yields_to_active_mux_priority_gate(tmp_path: Path) -> None:
+    import time
+
+    src = tmp_path / "mux_yield_src.mkv"
+    src.write_bytes(b"0123456789abcdef" * 4096)
+    cache_dir = tmp_path / "cache"
+    data_dir = tmp_path / "data"
+
+    mgr = BatchJobManager(
+        cache_dir=cache_dir,
+        registry=ModelRegistry(data_dir),
+        engine_cache=EngineCache(data_dir),
+        runtime_tier="cpu-dev",
+        stage_source_mode="always",
+    )
+    settings = JobSettings(model_id="lanczos_2x", backend="lanczos", target_height=360)
+
+    # Pre-populate a dummy chunk so staging does not need ffprobe on synthetic bytes
+    job_dir = cache_dir / "yield-job-1"
+    job_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        job_id="yield-job-1",
+        source=compute_source_fingerprint(src),
+        settings_hash=compute_settings_hash(settings),
+        settings=settings,
+        output_path=str(tmp_path / "out.mkv"),
+        state="queued",
+        chunks=[
+            ChunkSpec(
+                index=0,
+                start_seconds=0.0,
+                end_seconds=10.0,
+                duration_seconds=10.0,
+                file="chunk_0000.mkv",
+            )
+        ],
+    )
+    save_manifest_atomic(manifest, job_dir / "manifest.json")
+    mgr.recover_from_cache()
+
+    # Hold active muxing slot -> background staging must wait and NOT copy yet
+    with mgr._io_cond:
+        mgr._active_mux_count = 1
+
+    mgr.submit_job(
+        job_id="yield-job-1",
+        source_path=str(src),
+        output_path=str(tmp_path / "out.mkv"),
+        settings=settings,
+        auto_start=False,
+        stage_only=True,
+    )
+    time.sleep(0.35)
+    during_mux = mgr.get_job("yield-job-1")
+    assert during_mux is not None
+    assert during_mux.state == "staging"
+    assert not (job_dir / "source_stage.mkv").exists()
+
+    # Release muxing -> staging wakes immediately and completes
+    with mgr._io_cond:
+        mgr._active_mux_count = 0
+        mgr._io_cond.notify_all()
+
+    after_mux = mgr.wait_for_job("yield-job-1", timeout=10.0)
+    assert after_mux.state == "staged"
+    assert (job_dir / "source_stage.mkv").is_file()
+
+
+def test_auto_stage_mode_skips_redundant_copy_on_same_device(tmp_path: Path) -> None:
+    src = tmp_path / "local_same_dev.mkv"
+    src.write_bytes(b"local-disk-payload" * 512)
+    cache_dir = tmp_path / "cache"
+    data_dir = tmp_path / "data"
+
+    mgr = BatchJobManager(
+        cache_dir=cache_dir,
+        registry=ModelRegistry(data_dir),
+        engine_cache=EngineCache(data_dir),
+        runtime_tier="cpu-dev",
+        stage_source_mode="auto",
+    )
+    settings = JobSettings(model_id="lanczos_2x", backend="lanczos", target_height=360)
+
+    job_dir = cache_dir / "same-dev-1"
+    job_dir.mkdir(parents=True)
+    manifest = JobManifest(
+        job_id="same-dev-1",
+        source=compute_source_fingerprint(src),
+        settings_hash=compute_settings_hash(settings),
+        settings=settings,
+        output_path=str(tmp_path / "out.mkv"),
+        state="queued",
+        chunks=[
+            ChunkSpec(
+                index=0,
+                start_seconds=0.0,
+                end_seconds=10.0,
+                duration_seconds=10.0,
+                file="chunk_0000.mkv",
+            )
+        ],
+    )
+    save_manifest_atomic(manifest, job_dir / "manifest.json")
+    mgr.recover_from_cache()
+
+    mgr.submit_job(
+        job_id="same-dev-1",
+        source_path=str(src),
+        output_path=str(tmp_path / "out.mkv"),
+        settings=settings,
+        auto_start=False,
+        stage_only=True,
+    )
+    staged = mgr.wait_for_job("same-dev-1", timeout=10.0)
+    assert staged.state == "staged"
+    assert staged.staged_source_path is None
+    assert not (job_dir / "source_stage.mkv").exists()

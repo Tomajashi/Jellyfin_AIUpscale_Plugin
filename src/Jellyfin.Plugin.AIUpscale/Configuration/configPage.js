@@ -173,7 +173,12 @@ export default function (view) {
       }
 
       const hasLiveWork = lastJobsList.some(
-        (j) => j.State === 'Queued' || j.State === 'Interrupted' || isJobRunning(j)
+        (j) =>
+          j.State === 'Queued' ||
+          j.State === 'Interrupted' ||
+          j.State === 'Staging' ||
+          j.State === 'Staged' ||
+          isJobRunning(j)
       );
 
       if (workersActive) {
@@ -475,6 +480,10 @@ export default function (view) {
       view.querySelector('#ChunkSeconds').value = config.ChunkSeconds || 45;
       view.querySelector('#CacheRetentionDays').value = config.CacheRetentionDays ?? 7;
       view.querySelector('#MaxConcurrentJobs').value = Math.max(1, Math.min(8, config.MaxConcurrentJobs || 1));
+      const prefetchCb = view.querySelector('#PrefetchNextBatchJobs');
+      if (prefetchCb) {
+        prefetchCb.checked = config.PrefetchNextBatchJobs !== false;
+      }
       const scaleSlider = view.querySelector('#PreferredModelScale');
       if (scaleSlider) {
         scaleSlider.value = String(scaleValueToSliderIndex(config.PreferredModelScale ?? 0));
@@ -1109,6 +1118,10 @@ export default function (view) {
       const activeJobs = (lastJobsList || []).filter((j) =>
         isJobRunning(j) && normalizeWorkerUrl(j.WorkerUrl) === normUrl
       );
+      const stagedJobs = (lastJobsList || []).filter((j) =>
+        (j.State === 'Staging' || j.State === 'Staged') &&
+        normalizeWorkerUrl(j.WorkerUrl) === normUrl
+      );
       const queuedJobs = (lastJobsList || []).filter((j) =>
         ['Queued', 'Interrupted', 'Paused'].includes(j.State) &&
         normalizeWorkerUrl(j.PreferredWorkerUrl) === normUrl
@@ -1171,7 +1184,7 @@ export default function (view) {
 
       const loadMetricText = isRtOnly
         ? `Batch Blocked · ${workerSessions.length || n.ActiveRealtimeSessions || 0} RT`
-        : `${activeJobs.length} / ${n.MaxConcurrentJobs || 1} Batch${queuedJobs.length > 0 ? ` · ${queuedJobs.length} queued` : ''}`;
+        : `${activeJobs.length} / ${n.MaxConcurrentJobs || 1} Batch${stagedJobs.length > 0 ? ` · ${stagedJobs.length} staged` : ''}${queuedJobs.length > 0 ? ` · ${queuedJobs.length} queued` : ''}`;
       const loadSubText = `Priority ${n.Priority ?? 0}${n.MaxRealtimeSessions > 0 ? ` · Max ${n.MaxRealtimeSessions} RT` : ''}`;
 
       const freeGbVal = n.CacheFreeGb !== null && n.CacheFreeGb !== undefined ? Number(n.CacheFreeGb) : null;
@@ -1972,6 +1985,8 @@ export default function (view) {
   function jobStatePill(state) {
     const s = String(state || 'Unknown');
     if (s === 'Completed') return `<span class="aiu-pill aiu-pill-ok">${escapeHtml(s)}</span>`;
+    if (s === 'Staged') return '<span class="aiu-pill aiu-pill-rt">Staged · Ready</span>';
+    if (s === 'Staging') return '<span class="aiu-pill aiu-pill-rt">Staging</span>';
     if (isJobRunning(s)) {
       return `<span class="aiu-pill aiu-pill-info">${escapeHtml(s)}</span>`;
     }
@@ -2584,7 +2599,7 @@ export default function (view) {
         b.addEventListener('click', () => apiFetch(path, method).then(refreshJobs));
         actions.appendChild(b);
       };
-      if (j.State === 'Processing' || j.State === 'Queued') {
+      if (j.State === 'Processing' || j.State === 'Queued' || j.State === 'Staging' || j.State === 'Staged') {
         addBtn('Pause', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Pause`, 'POST');
       } else if (j.State === 'Paused' || j.State === 'Interrupted' || j.State === 'Cancelled') {
         addBtn('Resume', `AIUpscale/Jobs/${encodeURIComponent(j.Id)}/Resume`, 'POST', 'button-submit');
@@ -2631,7 +2646,13 @@ export default function (view) {
         jobsLoadedOnce = true;
 
         lastJobsList = list;
-        const activeCount = list.filter((j) => j.State === 'Queued' || isJobRunning(j)).length;
+        const activeCount = list.filter(
+          (j) =>
+            j.State === 'Queued' ||
+            j.State === 'Staging' ||
+            j.State === 'Staged' ||
+            isJobRunning(j)
+        ).length;
         const completedCount = completedJobs.length;
         const clearableCount = list.filter((j) => j.State === 'Failed' || j.State === 'Cancelled').length;
         const stoppableCount = list.filter((j) =>
@@ -3783,6 +3804,10 @@ export default function (view) {
       config.ChunkSeconds = parseInt(view.querySelector('#ChunkSeconds').value, 10) || 45;
       config.CacheRetentionDays = parseInt(view.querySelector('#CacheRetentionDays').value, 10) || 7;
       config.MaxConcurrentJobs = parseInt(view.querySelector('#MaxConcurrentJobs').value, 10) || 1;
+      const prefetchCb = view.querySelector('#PrefetchNextBatchJobs');
+      if (prefetchCb) {
+        config.PrefetchNextBatchJobs = Boolean(prefetchCb.checked);
+      }
       const scaleSlider = view.querySelector('#PreferredModelScale');
       if (scaleSlider) {
         config.PreferredModelScale = scaleSliderIndexToValue(scaleSlider.value);

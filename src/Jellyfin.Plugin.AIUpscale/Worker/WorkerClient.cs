@@ -669,7 +669,7 @@ public sealed class WorkerClient : IWorkerClient
         {
             "processing" or "analyzing" or "muxing" or "finalizing" => 4,
             "completed" => 3,
-            "queued" or "paused" or "interrupted" => 2,
+            "staged" or "staging" or "queued" or "paused" or "interrupted" => 2,
             _ => 1
         };
 

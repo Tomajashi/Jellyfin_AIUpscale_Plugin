@@ -104,6 +104,7 @@ def finalize_upscaled_video(
     manifest: JobManifest,
     job_dir: Path,
     *,
+    staged_source_path: Path | str | None = None,
     ffmpeg_path: str = "ffmpeg",
     ffprobe_path: str = "ffprobe",
 ) -> Path:
@@ -124,6 +125,11 @@ def finalize_upscaled_video(
 
     concat_list = write_concat_file(chunk_paths, job_dir / "concat.txt")
     source_path = Path(manifest.source.path)
+    mux_source_path = (
+        Path(staged_source_path)
+        if staged_source_path and Path(staged_source_path).is_file()
+        else source_path
+    )
     final_output = Path(manifest.output_path)
     final_output.parent.mkdir(parents=True, exist_ok=True)
     part_output = final_output.with_name(f"{final_output.name}.part")
@@ -144,7 +150,7 @@ def finalize_upscaled_video(
         "-i",
         str(concat_list),
         "-i",
-        manifest.source.path,
+        str(mux_source_path),
         "-map",
         "0:v:0",
         "-map",
@@ -177,7 +183,7 @@ def finalize_upscaled_video(
 
         if manifest.settings.replace_original:
             verify_output_parity(
-                source_path,
+                mux_source_path,
                 part_output,
                 is_ivtc=(manifest.settings.deinterlace == "ivtc"),
                 ffprobe_path=ffprobe_path,

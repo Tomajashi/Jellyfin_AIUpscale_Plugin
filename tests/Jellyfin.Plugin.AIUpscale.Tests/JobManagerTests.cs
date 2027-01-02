@@ -47,7 +47,7 @@ public class JobManagerTests : IDisposable
             {
                 JobId = request.JobId,
                 OutputPath = request.OutputPath,
-                State = "processing",
+                State = request.StageOnly && !request.AutoStart ? "staged" : "processing",
                 ProgressPercent = existing?.ProgressPercent ?? 0.0,
                 Chunks = existing?.Chunks ?? []
             };
@@ -135,7 +135,7 @@ public class JobManagerTests : IDisposable
         string dbPath = Path.Combine(_tempDir, "reconcile.db");
         var store = new JobStore(dbPath);
         var worker = new FakeWorkerClient();
-        var config = new PluginConfiguration { MaxConcurrentJobs = 1 };
+        var config = new PluginConfiguration { MaxConcurrentJobs = 1, PrefetchNextBatchJobs = false };
         List<Guid> refreshedItems = [];
 
         var manager = new JobManager(
@@ -183,7 +183,7 @@ public class JobManagerTests : IDisposable
         string dbPath = Path.Combine(_tempDir, "ws_events.db");
         var store = new JobStore(dbPath);
         var worker = new FakeWorkerClient();
-        var config = new PluginConfiguration { MaxConcurrentJobs = 1 };
+        var config = new PluginConfiguration { MaxConcurrentJobs = 1, PrefetchNextBatchJobs = false };
         List<Guid> refreshedItems = [];
 
         var manager = new JobManager(
@@ -408,6 +408,7 @@ public class JobManagerTests : IDisposable
         var config = new PluginConfiguration
         {
             MaxConcurrentJobs = 4,
+            PrefetchNextBatchJobs = false,
             DefaultTargetHeight = 1080,
             DefaultCodec = "hevc_nvenc",
             DefaultCq = 20
@@ -769,6 +770,61 @@ public class JobManagerTests : IDisposable
         Assert.True(synced.LibraryRefreshed);
         Assert.Contains(itemId, refreshed);
         Assert.Empty(worker.SubmittedRequests);
+    }
+
+    [Fact]
+    public async Task Reconcile_PrefetchesDoubleBatchSizeAndPromotesStagedJobImmediatelyOnMuxing()
+    {
+        string dbPath = Path.Combine(_tempDir, "mux_prefetch.db");
+        var store = new JobStore(dbPath);
+        var worker = new FakeWorkerClient();
+        var config = new PluginConfiguration
+        {
+            MaxConcurrentJobs = 2,
+            PrefetchNextBatchJobs = true
+        };
+
+        var manager = new JobManager(
+            store,
+            worker,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance);
+
+        UpscaleJob j1 = manager.EnqueueJob(Guid.NewGuid(), "Ep 1", "/media/ep1.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+        UpscaleJob j2 = manager.EnqueueJob(Guid.NewGuid(), "Ep 2", "/media/ep2.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+        UpscaleJob j3 = manager.EnqueueJob(Guid.NewGuid(), "Ep 3", "/media/ep3.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+        UpscaleJob j4 = manager.EnqueueJob(Guid.NewGuid(), "Ep 4", "/media/ep4.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+        UpscaleJob j5 = manager.EnqueueJob(Guid.NewGuid(), "Ep 5", "/media/ep5.mkv", Guid.NewGuid(), new EnqueueJobRequest());
+
+        await manager.ReconcileAndDispatchAsync();
+
+        // Batch size = 2 -> 2 actively processing + 2 pre-staged = 4 pulled (2x batch size), 5th remains queued
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(j1.Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(j2.Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(j3.Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(j4.Id)!.State);
+        Assert.Equal(UpscaleJobState.Queued, manager.GetJob(j5.Id)!.State);
+        Assert.Equal(2, worker.SubmittedRequests.Count(r => r.AutoStart && !r.StageOnly));
+        Assert.Equal(2, worker.SubmittedRequests.Count(r => !r.AutoStart && r.StageOnly));
+
+        // Job 1 finishes GPU upscaling and moves into Muxing -> GPU slot opens immediately!
+        worker.Jobs[j1.Id].State = "muxing";
+        bool appliedMux = await manager.ApplyWorkerEventAsync(new WorkerEventMessage
+        {
+            Event = "job_muxing",
+            JobId = j1.Id,
+            State = "muxing",
+            ProgressPercent = 99.0
+        });
+        Assert.True(appliedMux);
+
+        // Job 1 is still muxing, Job 3 immediately promoted from Staged -> Processing, and Job 5 staged ahead!
+        Assert.Equal(UpscaleJobState.Muxing, manager.GetJob(j1.Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(j2.Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(j3.Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(j4.Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(j5.Id)!.State);
     }
 
     public void Dispose()

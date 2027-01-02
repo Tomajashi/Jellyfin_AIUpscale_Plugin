@@ -395,6 +395,7 @@ public class MultiHostWorkerPoolTests : IDisposable
         var config = new PluginConfiguration
         {
             MaxConcurrentJobs = 1, // Deliberately 1 globally; pool has 1 + 2 = 3 total capacity!
+            PrefetchNextBatchJobs = false,
             Workers =
             [
                 new WorkerNodeConfig { Name = "NAS Box", Url = "http://host-a:7865", Priority = 0, MaxConcurrentJobs = 1, AllowBatch = true },
@@ -594,6 +595,7 @@ public class MultiHostWorkerPoolTests : IDisposable
         var config = new PluginConfiguration
         {
             QueueDistributionMode = "split_weighted",
+            PrefetchNextBatchJobs = false,
             Workers =
             [
                 new WorkerNodeConfig { Name = "RT Dedicated", Url = "http://rt-only:7865", Priority = 0, MaxConcurrentJobs = 4, AllowRealtime = true, AllowBatch = false },
@@ -1016,6 +1018,7 @@ public class MultiHostWorkerPoolTests : IDisposable
 
         var config = new PluginConfiguration
         {
+            PrefetchNextBatchJobs = false,
             Workers =
             [
                 new WorkerNodeConfig { Name = "Worker A (4K)", Url = "http://worker-a:7865", Priority = 0, MaxConcurrentJobs = 1, MaxTargetHeight = 2160, AllowBatch = true },
@@ -1371,6 +1374,105 @@ public class MultiHostWorkerPoolTests : IDisposable
         Assert.Empty(bulk.CacheTransferNotes);
         Assert.True(importedByHost.ContainsKey($"worker-b:{pausedJob.Id}"));
         Assert.Equal("http://worker-b:7865", manager.GetJob(pausedJob.Id)!.WorkerUrl);
+    }
+
+    [Fact]
+    public async Task MultiHostPool_PrefetchesDoubleBatchSizePerWorkerAndPromotesOnMuxing()
+    {
+        var jobsByHost = new Dictionary<string, Dictionary<string, WorkerJobManifest>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["worker-a"] = new(StringComparer.Ordinal)
+        };
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            string host = req.RequestUri!.Host;
+            string path = req.RequestUri.AbsolutePath;
+            if (path == "/health")
+            {
+                return JsonResponse("""{"status":"ok","version":"0.2.3","runtime_tier":"modern"}""");
+            }
+
+            Dictionary<string, WorkerJobManifest> hostStore = jobsByHost[host];
+            if (path == "/jobs" && req.Method == HttpMethod.Get)
+            {
+                return JsonResponse(JsonSerializer.Serialize(new { jobs = hostStore.Values.ToList() }));
+            }
+
+            if (path == "/jobs" && req.Method == HttpMethod.Post)
+            {
+                string body = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                using JsonDocument doc = JsonDocument.Parse(body);
+                string jid = doc.RootElement.GetProperty("job_id").GetString()!;
+                bool stageOnly = doc.RootElement.TryGetProperty("stage_only", out JsonElement so) && so.GetBoolean();
+                bool autoStart = !doc.RootElement.TryGetProperty("auto_start", out JsonElement a) || a.GetBoolean();
+                var manifest = new WorkerJobManifest
+                {
+                    JobId = jid,
+                    State = stageOnly && !autoStart ? "staged" : "processing"
+                };
+                hostStore[jid] = manifest;
+                return JsonResponse(JsonSerializer.Serialize(manifest), HttpStatusCode.Accepted);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var config = new PluginConfiguration
+        {
+            PrefetchNextBatchJobs = true,
+            Workers =
+            [
+                new WorkerNodeConfig { Name = "Worker A", Url = "http://worker-a:7865", Priority = 0, MaxConcurrentJobs = 2, AllowBatch = true }
+            ]
+        };
+
+        var factory = new HandlerClientFactory(handler);
+        var router = new WorkerPoolRouter(factory, () => config, NullLogger<WorkerPoolRouter>.Instance);
+        var client = new WorkerClient(factory, () => config, NullLogger<WorkerClient>.Instance, router);
+        var store = new JobStore(Path.Combine(_tempDir, "pool_prefetch_mux.db"));
+        var manager = new JobManager(
+            store,
+            client,
+            () => config,
+            (_, _) => Task.CompletedTask,
+            NullLogger<JobManager>.Instance,
+            poolRouter: router);
+
+        UpscaleJob[] jobs = Enumerable.Range(1, 5)
+            .Select(i => manager.EnqueueJob(
+                Guid.NewGuid(),
+                $"Ep {i}",
+                $"/media/ep{i}.mkv",
+                Guid.NewGuid(),
+                new EnqueueJobRequest { PreferredWorkerUrl = "http://worker-a:7865" }))
+            .ToArray();
+
+        await manager.ReconcileAndDispatchAsync();
+
+        // Worker A batch size = 2 -> pulls 4 jobs (2 processing + 2 staged), leaves 5th queued
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(jobs[0].Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(jobs[1].Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(jobs[2].Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(jobs[3].Id)!.State);
+        Assert.Equal(UpscaleJobState.Queued, manager.GetJob(jobs[4].Id)!.State);
+
+        // When Job 1 enters Muxing, Worker A frees its GPU slot -> promotes Staged Job 3 and stages Job 5!
+        jobsByHost["worker-a"][jobs[0].Id].State = "muxing";
+        await manager.ApplyWorkerEventAsync(new WorkerEventMessage
+        {
+            Event = "job_muxing",
+            JobId = jobs[0].Id,
+            State = "muxing",
+            WorkerName = "Worker A",
+            WorkerUrl = "http://worker-a:7865"
+        });
+
+        Assert.Equal(UpscaleJobState.Muxing, manager.GetJob(jobs[0].Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(jobs[1].Id)!.State);
+        Assert.Equal(UpscaleJobState.Processing, manager.GetJob(jobs[2].Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(jobs[3].Id)!.State);
+        Assert.Equal(UpscaleJobState.Staged, manager.GetJob(jobs[4].Id)!.State);
     }
 
     private static HttpResponseMessage JsonResponse(string json, HttpStatusCode status = HttpStatusCode.OK)

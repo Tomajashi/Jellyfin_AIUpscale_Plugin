@@ -83,6 +83,7 @@ class CreateJobRequest(BaseModel):
     output_path: str
     settings: JobSettings = Field(default_factory=JobSettings)
     auto_start: bool = True
+    stage_only: bool = False
 
     @field_validator("job_id")
     @classmethod
@@ -127,6 +128,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
         event_bus=event_bus,
         gpu_scheduler=gpu_scheduler,
         min_free_gb=resolved.min_free_gb,
+        stage_source_mode=resolved.stage_source_mode,
     )
     session_manager = RealtimeSessionManager(
         cache_dir=resolved.cache_dir,
@@ -392,6 +394,7 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
                 settings=req.settings,
                 job_id=req.job_id,
                 auto_start=req.auto_start,
+                stage_only=req.stage_only,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
